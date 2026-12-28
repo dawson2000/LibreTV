@@ -24,9 +24,10 @@
    - Build command: 留空
    - Build output directory: 留空
    - Root directory: 留空
-4. 如果使用 Cloudflare Pages Functions 代理，部署后验证未授权访问 `/proxy/...` 返回 401。
-5. 打开 `/diagnostics.html` 检查密码、代理、PWA 和源状态。诊断页不会显示密钥或令牌。
-6. 如需迁移浏览器配置，先在旧实例导出配置，再在维护版导入。导入器会校验格式并迁移旧配置字段。
+4. 如果使用 Cloudflare Pages Functions 代理，部署后验证未授权访问 `/proxy/...` 返回 401；鉴权已统一改为 `HttpOnly` 会话 Cookie（`/api/auth/login`），不再向 HTML 注入密码哈希或使用 `?auth=` 参数。
+5. 未验证的历史 Vercel / Netlify / Render 配置文件已移除，请使用 Cloudflare Pages、Docker 或本地 Node.js 20+ 部署。
+6. 打开 `/diagnostics.html` 检查密码、代理、PWA 和源状态。诊断页不会显示密钥或令牌。
+7. 如需迁移浏览器配置，先在旧实例导出配置，再在维护版导入。导入器会校验格式并迁移旧配置字段。
 
 如果不确定是部署配置还是代码问题，先在迁移讨论里描述平台、版本和现象；如果能稳定复现，再开 issue。
 
@@ -50,7 +51,7 @@
 
 ### 密码无效或代理返回 401
 
-确认部署平台里设置的是 `PASSWORD` 或 `PASSWORD_HASH`，并重新部署生产环境。浏览器端缓存旧配置时，可以清理站点数据或重新输入密码。
+确认部署平台里设置的是 `PASSWORD` 或 `PASSWORD_HASH`，并重新部署生产环境。升级到会话 Cookie 鉴权后，需要重新输入一次密码以签发 `HttpOnly` 会话 Cookie；浏览器端缓存旧配置时，可清理站点数据后重试。
 
 ## 本维护版不做什么
 
