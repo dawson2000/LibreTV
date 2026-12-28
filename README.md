@@ -203,17 +203,28 @@ docker compose up -d --build
 
 > 注意：`bestzwei/libretv` 是上游的旧镜像，不包含本仓库的任何新功能，请按上面的方法自己构建。
 
-### 方式三：本地运行（Node.js 20+）
+### 方式三：本地运行（Node.js 20+，零运行时依赖）
+
+`server.mjs` 基于 Node.js 原生 `http` 模块实现，运行服务**无需安装 `npm install`**（仅开发或跑 Tailwind 构建时需要）：
 
 ```bash
 git clone https://github.com/wxst/LibreTV.git
 cd LibreTV
-npm install
 cp .env.example .env   # 编辑 .env，把 PASSWORD 改成你的密码
-npm start              # 开发时用 npm run dev，改代码自动重启
+npm start              # 或直接 node server.mjs；开发时用 npm run dev
 ```
 
-打开 `http://localhost:8080`。注意要用 `npm start` / `npm run dev` 启动，普通静态服务器没有代理功能，搜索会失败。
+打开 `http://localhost:8080`。注意要用 `npm start` / `node server.mjs` 启动，普通静态服务器没有代理功能，搜索会失败。
+
+### 方式四：VPS 伪装站一键部署（systemd + Nginx 反代）
+
+在带 systemd 的 Linux VPS 上，可用仓库自带的幂等脚本把零依赖 `server.mjs` 部署到 `/opt/LibreTV`（非 root 系统用户 `libretv`、`0600` 环境文件、每日安全自动更新定时器与本地安全自检）：
+
+```bash
+scripts/deploy-vps.sh 用户名@服务器 [端口]   # 默认监听 127.0.0.1:8080
+```
+
+脚本会保留已有的 `PASSWORD_HASH` / `PASSWORD` / `API_KEY` 到 `/etc/libretv.env`（不回显密钥），移除旧版 `node_modules`，安装 `/usr/local/bin/libretv-update.sh`（自动 `flock` 互斥、语法预检、健康检查与失败回滚），并在 `127.0.0.1` 执行安全自检。
 
 ### 其他平台
 
