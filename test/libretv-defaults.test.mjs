@@ -1309,15 +1309,16 @@ test('release metadata is bumped for this update', async () => {
 
   const changelog = await readProjectFile('CHANGELOG.md');
 
-  assert.equal(packageJson.version, '1.6.0');
-  assert.equal(lockJson.version, '1.6.0');
-  assert.equal(lockJson.packages[''].version, '1.6.0');
-  assert.match(config, /version:\s*'1\.6\.0'/);
-  assert.match(serviceWorker, /const APP_VERSION = '202612282119'/);
+  assert.equal(packageJson.version, '1.7.0');
+  assert.equal(lockJson.version, '1.7.0');
+  assert.equal(lockJson.packages[''].version, '1.7.0');
+  assert.match(config, /version:\s*'1\.7\.0'/);
+  assert.match(serviceWorker, /const APP_VERSION = '202612282135'/);
   assert.match(serviceWorker, /'\/js\/player-recommendations\.js'/);
   assert.match(serviceWorker, /'\/js\/mobile-fullscreen\.js'/);
   assert.match(serviceWorker, /'\/css\/theme\.css'/);
   assert.match(serviceWorker, /'\/js\/source-speed\.js'/);
+  assert.match(changelog, /## 1\.7\.0 - 2026-12-28[\s\S]*?零运行时依赖/);
   assert.match(changelog, /## 1\.6\.0 - 2026-12-28[\s\S]*?HttpOnly/);
   assert.match(changelog, /## 1\.5\.0 - 2026-12-28[\s\S]*?自动探测能用的资源站/);
   assert.match(changelog, /## 1\.4\.0 - 2026-12-28[\s\S]*?deploy-api/);
