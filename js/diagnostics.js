@@ -8,29 +8,52 @@ function setDiagnosticStatus(id, label, state, detail) {
     `;
 }
 
-function getPasswordDiagnostic() {
-    const envPassword = window.__ENV__?.PASSWORD;
-    const hasPassword = Boolean(envPassword && envPassword !== '{{PASSWORD}}');
-    const verified = localStorage.getItem(window.PASSWORD_CONFIG?.localStorageKey || 'passwordVerified') === 'true';
-    if (hasPassword && verified) return { state: 'ok', detail: '已配置，当前浏览器已验证' };
+async function getPasswordDiagnostic() {
+    let status = null;
+    try {
+        if (window.ProxyAuth?.checkSession) {
+            status = await window.ProxyAuth.checkSession();
+        } else {
+            const response = await fetch('/api/auth/status', {
+                method: 'GET',
+                credentials: 'same-origin',
+                cache: 'no-store'
+            });
+            if (response.ok) {
+                status = await response.json();
+            }
+        }
+    } catch {
+        status = null;
+    }
+
+    const hasPassword = typeof status?.configured === 'boolean' && !status?.error
+        ? status.configured
+        : Boolean(window.isPasswordProtected?.());
+    const verified = typeof status?.authenticated === 'boolean' && !status?.error
+        ? status.authenticated
+        : Boolean(window.isPasswordVerified?.());
+    if (hasPassword && verified) return { state: 'ok', detail: '已配置，当前会话已验证' };
     if (hasPassword) return { state: 'warn', detail: '已配置，当前浏览器尚未验证' };
-    return { state: 'fail', detail: '未检测到 PASSWORD 或 PASSWORD_HASH 注入' };
+    return { state: 'fail', detail: '未检测到 PASSWORD 或 PASSWORD_HASH 配置' };
 }
 
 async function getProxyDiagnostic() {
-    if (!window.ProxyAuth?.getPasswordHash) {
-        return { state: 'fail', detail: '代理鉴权模块未加载' };
-    }
-    const hash = await window.ProxyAuth.getPasswordHash();
-    if (!hash) return { state: 'warn', detail: '缺少代理鉴权哈希，播放和图片代理可能失败' };
-
     try {
         const target = '/proxy/' + encodeURIComponent('https://example.com/');
-        const authUrl = await window.ProxyAuth.addAuthToProxyUrl(target);
-        const response = await fetch(authUrl, { method: 'GET', headers: { Accept: 'text/html' } });
-        return response.ok
-            ? { state: 'ok', detail: `代理可访问，HTTP ${response.status}` }
-            : { state: 'warn', detail: `代理返回 HTTP ${response.status}` };
+        const response = await fetch(target, {
+            method: 'GET',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: { Accept: 'text/html' }
+        });
+        if (response.ok) {
+            return { state: 'ok', detail: `代理可访问，HTTP ${response.status}` };
+        }
+        if (response.status === 401) {
+            return { state: 'warn', detail: '代理返回 HTTP 401（请先登录验证会话）' };
+        }
+        return { state: 'warn', detail: `代理返回 HTTP ${response.status}` };
     } catch (error) {
         return { state: 'fail', detail: error?.message || '代理请求失败' };
     }
@@ -65,7 +88,7 @@ function getSourceDiagnostic() {
 }
 
 async function renderDiagnostics() {
-    const password = getPasswordDiagnostic();
+    const password = await getPasswordDiagnostic();
     setDiagnosticStatus('password-status', '密码保护', password.state, password.detail);
 
     const proxy = await getProxyDiagnostic();

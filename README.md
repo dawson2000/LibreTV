@@ -217,7 +217,7 @@ npm start              # 开发时用 npm run dev，改代码自动重启
 
 ### 其他平台
 
-仓库里还保留了上游的 Vercel（`vercel.json`、`api/`）、Netlify（`netlify.toml`、`netlify/`）和 Render（`render.yaml`）配置，同样通过 `PASSWORD` 环境变量设置密码。这些平台**没有在本维护版上验证过**，推荐优先使用 Cloudflare Pages 或 Docker。
+历史遗留且未在本维护版上验证过的 Vercel、Netlify 和 Render 配置文件已移除。目前支持并持续验证的部署方式为 Cloudflare Pages、Docker 和本地 Node.js 20+。
 
 ### 环境变量
 
@@ -234,7 +234,8 @@ npm start              # 开发时用 npm run dev，改代码自动重启
 ### 部署后自检
 
 - 打开网站，页脚能看到版本号；访问 `/VERSION.txt` 返回一串 12 位数字。
-- 未登录直接访问 `/proxy/...` 应返回 **401**（说明代理受密码保护）。
+- 网页登录改用 `HttpOnly` 会话 Cookie（`/api/auth/login`、`/api/auth/status`、`/api/auth/logout`），HTML 中不再注入密码或 SHA-256 哈希。
+- 未登录直接访问 `/proxy/...` 应返回 **401**（说明代理受会话 Cookie 保护）。
 - 打开 `/diagnostics.html` 查看密码、代理、PWA 和资源站状态。
 
 ### 更新到最新版本
@@ -270,7 +271,7 @@ curl -H "Authorization: Bearer 你的key" -G "https://你的网站/api/v1/play" 
 
 **说明**：
 - 多数资源站拒绝海外访问，部署在 Cloudflare 时服务器经常取不到播放列表。这时返回 `verified: false` 和原始地址，国内设备一般能正常播放，但广告没有去掉。解决办法见下面的「境内服务器」。
-- 不包含成人资源站。Vercel、Netlify 上没有这个接口。
+- 不包含成人资源站。该接口支持 Cloudflare Pages、Node/Docker 与境内独立 API 服务。
 - 网页的观看记录保存在浏览器里，API 读不到。
 
 **境内服务器（只跑 API）**：可以把 API 单独部署到境内服务器，不需要网站，也不经过任何中转。启动时会自动探测哪些资源站能直连，之后每半小时更新一次。服务器不用预装 Node 或 Docker，只要是带 systemd 的 Linux（x86_64 / arm64）。

@@ -395,23 +395,42 @@ async function handleSpecialSourceDetail(id, sourceCode) {
 // 拦截API请求
 (function() {
     const originalFetch = window.fetch;
+    const INTERCEPTED_API_PATHS = new Set(['/api/search', '/api/detail', '/api/special']);
     
     window.fetch = async function(input, init) {
         const requestUrl = new URL(typeof Request !== 'undefined' && input instanceof Request ? input.url : String(input), window.location.origin);
 
-        // Only this site's own /api/ paths: other sites' APIs (e.g. pcw-api.iq.com/api/…) pass through.
-        if (requestUrl.origin === window.location.origin && requestUrl.pathname.startsWith('/api/')) {
+        // Only intercept exact client-side API paths; never intercept /api/auth/* or /api/v1/*.
+        if (requestUrl.origin === window.location.origin && INTERCEPTED_API_PATHS.has(requestUrl.pathname)) {
             if (window.isPasswordProtected && window.isPasswordVerified) {
                 if (window.isPasswordProtected() && !window.isPasswordVerified()) {
-                    return;
+                    return new Response(JSON.stringify({
+                        code: 401,
+                        msg: '未授权：请先完成访问验证',
+                    }), {
+                        status: 401,
+                        headers: {
+                            'Content-Type': 'application/json',
+                        },
+                    });
                 }
+            }
+            if (window.isPasswordRequired && window.isPasswordRequired()) {
+                return new Response(JSON.stringify({
+                    code: 401,
+                    msg: '未授权：请先配置访问密码',
+                }), {
+                    status: 401,
+                    headers: {
+                        'Content-Type': 'application/json',
+                    },
+                });
             }
             try {
                 const data = await handleApiRequest(requestUrl);
                 return new Response(data, {
                     headers: {
                         'Content-Type': 'application/json',
-                        'Access-Control-Allow-Origin': '*',
                     },
                 });
             } catch (error) {
