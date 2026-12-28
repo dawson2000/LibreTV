@@ -2,6 +2,14 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.4.0 - 2026-12-28
+
+### 新增
+
+- 点播 API 可以单独部署到境内服务器（`scripts/deploy-api.sh`）：搜索经海外的网站查询，播放列表和去广告由境内服务器处理，解决海外部署经常取不到播放列表、去不了广告的问题。
+  - 不含网页，不依赖 npm 包；服务器不用预装 Node 或 Docker。默认只监听本机，key 自动生成。
+  - 新增 `/api/v1/source`，供境内服务器中转查询，只能查内置的资源站，同样需要请求头里的 key。
+
 ## 1.3.0 - 2026-12-28
 
 ### 新增

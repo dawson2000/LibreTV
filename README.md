@@ -269,9 +269,20 @@ curl -H "Authorization: Bearer 你的key" -G "https://你的网站/api/v1/play" 
 | `/api/v1/openapi.json` | OpenAPI 描述，可直接生成工具 |
 
 **说明**：
-- 多数资源站拒绝海外访问，部署在 Cloudflare 时服务器经常取不到播放列表。这时返回 `verified: false` 和原始地址，国内设备一般能正常播放，但广告没有去掉。部署在国内网络的 Docker / Node 没有这个问题。
+- 多数资源站拒绝海外访问，部署在 Cloudflare 时服务器经常取不到播放列表。这时返回 `verified: false` 和原始地址，国内设备一般能正常播放，但广告没有去掉。解决办法见下面的「境内服务器」。
 - 不包含成人资源站。Vercel、Netlify 上没有这个接口。
 - 网页的观看记录保存在浏览器里，API 读不到。
+
+**境内服务器（只跑 API）**：境内往往连不上资源站的搜索接口，却能访问它们的视频服务器，海外正好相反。可以在境内服务器上单独部署 API：搜索经你海外的网站查询，播放列表和去广告由境内服务器处理。服务器不需要预装 Node 或 Docker，只要是带 systemd 的 Linux（x86_64 / arm64）。
+
+1. 先按上面的方法给网站设置 `API_KEY`。
+2. 在能 SSH 登录服务器的电脑上，进入本仓库目录运行（会提示输入网站的 `API_KEY`）：
+
+   ```bash
+   RELAY_URL=https://你的网站 scripts/deploy-api.sh 用户名@服务器
+   ```
+
+以后更新只需 `git pull` 后运行 `scripts/deploy-api.sh 用户名@服务器`。服务默认只监听 `127.0.0.1:8787`，不对外开放，也不带加密，请通过 Tailscale、WireGuard 或 HTTPS 反向代理访问；需要改监听地址时在命令前加 `HOST=`、`PORT=`。境内服务器有自己的 key，在服务器的 `/etc/libretv-api.env` 里。
 
 ## ❓ 常见问题
 
