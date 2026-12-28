@@ -5,6 +5,10 @@ import vm from 'node:vm';
 import { handleApi, ROUTES } from '../server-api/api.mjs';
 import { SITES } from '../server-api/shared.mjs';
 import * as catalog from '../server-api/catalog.mjs';
+import { fetchText as nodeFetch, isPrivateAddress } from '../server-api/node-fetch.mjs';
+import { createServer } from '../server-api/standalone.mjs';
+import http from 'node:http';
+import zlib from 'node:zlib';
 import { absolutize, loadPlaylist, pickVariant } from '../server-api/stream.mjs';
 
 const KEY = 'unit-test-key-0123456789';
@@ -168,7 +172,8 @@ test('the guide and the OpenAPI file cover every endpoint', async () => {
   const guide = (await call('/guide')).body;
   const spec = (await call('/openapi.json')).body;
   for (const path of ['/play', '/search', '/detail', '/browse']) assert.ok(guide.includes(`/api/v1${path}`), path);
-  assert.equal(Object.keys(spec.paths).length, Object.keys(ROUTES).length);
+  assert.equal(Object.keys(spec.paths).length, Object.values(ROUTES).filter(route => !route.internal).length);
+  assert.ok(!spec.paths['/api/v1/source'], '中转接口不给 agent 看');
   assert.ok(Object.values(spec.paths).every(methods => Object.keys(methods).join() === 'get'));
 });
 
@@ -181,4 +186,63 @@ test('sources and content filters stay in step with the website', async () => {
   assert.equal(catalog.BLOCKED_CATEGORIES.join(), words('YELLOW_CATEGORY_KEYWORDS'));
   assert.equal(catalog.BLOCKED_TITLES.join(), words('YELLOW_TITLE_KEYWORDS'));
   assert.equal(globalThis.window, undefined);
+});
+
+const listen = async server => {
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  return `http://127.0.0.1:${server.address().port}`;
+};
+
+test('the relay endpoint answers only for built-in sources', async () => {
+  const { fetchText } = upstream({ ffzy: [row(1, '庆余年', { vod_pic: 'x' })] });
+  const { body } = await call(`/source${q({ source: 'ffzy', wd: '庆余年' })}`, { fetchText });
+  assert.equal(body.list[0].vod_name, '庆余年');
+  assert.equal(body.list[0].vod_pic, undefined);
+  assert.equal((await call(`/source${q({ source: 'ckzy', wd: 'a' })}`)).status, 400);
+  assert.equal((await call(`/source${q({ source: 'ffzy', ids: '1&ac=x' })}`)).status, 400);
+  assert.equal((await call(`/source${q({ source: 'ffzy' })}`)).status, 400);
+});
+
+test('the standalone server searches through the relay and reads playlists itself', async t => {
+  const relayCalls = [];
+  const { fetchText } = upstream({ ffzy: [film(1, '流浪地球')] }, () => { throw new Error('中转站不该取播放列表'); });
+  const relay = http.createServer(async (req, res) => {
+    relayCalls.push(req.url);
+    const response = await handleApi(new Request(new URL(req.url, 'http://x'), { headers: { authorization: req.headers.authorization || '' } }), { apiKey: 'relay-key-0123456789', fetchText });
+    res.writeHead(response.status, { 'content-encoding': 'gzip' }).end(zlib.gzipSync(await response.text()));
+  });
+  const relayUrl = await listen(relay);
+  const directCalls = [];
+  const direct = async (url, options) => {
+    if (url.startsWith(relayUrl)) return nodeFetch(url, options);
+    directCalls.push(url);
+    return { body: PLAYLIST, url };
+  };
+  const server = createServer({ apiKey: KEY, relayUrl, relayKey: 'relay-key-0123456789', direct });
+  const base = await listen(server);
+  t.after(() => { for (const item of [relay, server]) { item.closeAllConnections(); item.close(); } });
+  const response = await fetch(`${base}/api/v1/play${q({ title: '流浪地球' })}`, { headers: { authorization: `Bearer ${KEY}` } });
+  const body = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(body.stream.verified, true);
+  assert.deepEqual(directCalls, ['https://cdn.example/f1/index.m3u8']);
+  assert.ok(relayCalls.length >= 1 && relayCalls.every(url => url.startsWith('/api/v1/source?') && !url.includes('relay-key')));
+  assert.equal((await fetch(`${base}/api/v1`)).status, 401);
+  assert.equal((await fetch(`${base}/`)).status, 404);
+});
+
+test('addresses returned by sources cannot reach the internal network', async t => {
+  for (const address of ['127.0.0.1', '10.0.0.1', '100.100.100.200', '169.254.169.254', '::1', '::ffff:10.0.0.1']) assert.ok(isPrivateAddress(address), address);
+  assert.ok(!isPrivateAddress('1.1.1.1'));
+  const server = http.createServer((req, res) => {
+    if (req.url === '/cross') return res.writeHead(302, { location: 'https://other.example/' }).end();
+    return res.end('secret');
+  });
+  const base = await listen(server);
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  for (const url of [base, base.replace('127.0.0.1', 'localhost'), 'http://100.100.100.200/latest/meta-data/', 'file:///etc/passwd']) {
+    await assert.rejects(nodeFetch(url, { timeout: 2000 }), url);
+  }
+  assert.equal((await nodeFetch(base, { timeout: 2000, allowPrivate: true })).body, 'secret');
+  await assert.rejects(nodeFetch(`${base}/cross`, { timeout: 2000, allowPrivate: true, headers: { authorization: 'x' } }), /其他站点/);
 });

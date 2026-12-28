@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# 由 deploy-api.sh 在服务器上以 root 运行：安装到 /opt/libretv-api，配置在 /etc/libretv-api.env。
+set -euo pipefail
+
+NODE_VERSION=v22.23.5
+APP=/opt/libretv-api
+CONF=/etc/libretv-api.env
+SERVICE=/etc/systemd/system/libretv-api.service
+src="$(cd "$(dirname "$0")/.." && pwd)"
+
+IFS= read -r relay_url; IFS= read -r relay_key; IFS= read -r host; IFS= read -r port
+
+case "$(uname -m)" in
+  x86_64) arch=x64; sum=c54118104acc524633b5abe106bbf44a53126ec8b4e5fa105cb92b5d7de8a1a1 ;;
+  aarch64) arch=arm64; sum=8bd3dc69eee8f3f226315a80d7d1d4faccf217a4c8fae500168ac2e38f3bdba3 ;;
+  *) echo "不支持的架构：$(uname -m)" >&2; exit 1 ;;
+esac
+
+# Node 只装在自己的目录里，不影响系统
+mkdir -p "$APP"
+if [ "$("$APP/node/bin/node" -v 2>/dev/null || true)" != "$NODE_VERSION" ]; then
+  echo "下载 Node $NODE_VERSION …"
+  archive="$src/node.tar.gz"
+  curl -fsSL --retry 2 -o "$archive" "https://registry.npmmirror.com/-/binary/node/$NODE_VERSION/node-$NODE_VERSION-linux-$arch.tar.gz"
+  echo "$sum  $archive" | sha256sum -c --quiet -
+  rm -rf "$APP/node"
+  mkdir "$APP/node"
+  tar xzf "$archive" -C "$APP/node" --strip-components=1 --no-same-owner
+fi
+
+rm -rf "$APP/app.new"
+mkdir "$APP/app.new"
+cp -r "$src/package.json" "$src/server-api" "$src/js" "$APP/app.new/"
+chmod -R u=rwX,go=rX "$APP/app.new"
+rm -rf "$APP/app"
+mv "$APP/app.new" "$APP/app"
+
+# 没传的设置沿用原来的；API_KEY 只在第一次生成
+old() { [ -f "$CONF" ] && sed -n "s/^$1=//p" "$CONF" | head -1 || true; }
+api_key="$(old API_KEY)"
+[ -n "$api_key" ] || api_key="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+relay_url="${relay_url:-$(old RELAY_URL)}"
+relay_key="${relay_key:-$(old RELAY_KEY)}"
+host="${host:-$(old HOST)}"; host="${host:-127.0.0.1}"
+port="${port:-$(old PORT)}"; port="${port:-8787}"
+umask 077
+printf 'API_KEY=%s\nRELAY_URL=%s\nRELAY_KEY=%s\nHOST=%s\nPORT=%s\n' "$api_key" "$relay_url" "$relay_key" "$host" "$port" > "$CONF.new"
+mv "$CONF.new" "$CONF"
+
+cat > "$SERVICE" <<UNIT
+[Unit]
+Description=LibreTV on-demand API
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=$CONF
+ExecStart=$APP/node/bin/node $APP/app/server-api/standalone.mjs
+DynamicUser=yes
+Restart=always
+RestartSec=5
+MemoryMax=300M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+chmod 644 "$SERVICE"
+systemctl daemon-reload
+systemctl enable -q libretv-api
+systemctl restart libretv-api
+
+echo '== 自检'
+sleep 2
+systemctl is-active --quiet libretv-api || { journalctl -u libretv-api -n 20 --no-pager; exit 1; }
+check() {
+  printf 'header = "Authorization: Bearer %s"\n' "$api_key" | curl -sS -K - -m 25 -G "http://$host:$port/api/v1/play" --data-urlencode "title=$1" || true
+}
+for title in 流浪地球2 肖申克的救赎 疯狂动物城2; do
+  result="$(check "$title")"
+  case "$result" in
+    *'"verified":true'*) echo "✓ $title：能播放，播放列表已处理" ;;
+    *'"verified":false'*) echo "△ $title：找得到，但这台服务器取不到播放列表" ;;
+    *) echo "✗ $title：$(printf '%s' "$result" | head -c 300)" ;;
+  esac
+done
+journalctl -u libretv-api --since '-40s' --no-pager -o cat | grep 中转查询失败 | tail -1 || true
+echo "服务地址：http://$host:$port/api/v1"
+echo "查看 key：sudo grep ^API_KEY $CONF"

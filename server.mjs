@@ -6,9 +6,9 @@ import { fileURLToPath } from 'url';
 import fs from 'fs';
 import crypto from 'crypto';
 import dns from 'dns';
-import net from 'net';
 import dotenv from 'dotenv';
 import { handleApi } from './server-api/api.mjs';
+import { isPrivateAddress } from './server-api/node-fetch.mjs';
 
 dotenv.config();
 
@@ -107,27 +107,6 @@ app.get('/s=:keyword', async (req, res) => {
     res.status(500).send('读取静态页面失败');
   }
 });
-
-// 内网与保留地址：代理不能被用来访问服务器所在的内网或云厂商的元数据接口。
-// 224.0.0.0/4 不在其中：设置 PROXY_URL 时 proxychains 的 proxy_dns 会把域名解析成这个网段的占位地址。
-function isPrivateAddress(address) {
-  let ip = String(address || '').toLowerCase();
-  if (ip.startsWith('::ffff:')) ip = ip.slice(7);
-  if (net.isIPv4(ip)) {
-    const [a, b] = ip.split('.').map(Number);
-    return a === 0 || a === 10 || a === 127 ||
-      (a === 100 && b >= 64 && b <= 127) ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 192 && b === 0) ||
-      (a === 198 && (b === 18 || b === 19));
-  }
-  if (net.isIPv6(ip)) {
-    return ip === '::' || ip === '::1' || /^f[cd]/.test(ip) || /^fe[89ab]/.test(ip);
-  }
-  return false;
-}
 
 const usesEnvProxy = Boolean(process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy);
 

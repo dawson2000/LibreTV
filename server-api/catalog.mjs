@@ -100,8 +100,10 @@ const notFeature = item => /解说|预告|花絮/.test(item.type_name || '');
 const cache = new Map();
 export const clearCache = () => cache.clear();
 
-async function querySource(source, params, fetchText) {
-  const url = `${SITES[source].api}?${new URLSearchParams({ ac: 'videolist', ...params })}`;
+const sourceUrl = (source, params) => `${SITES[source].api}?${new URLSearchParams({ ac: 'videolist', ...params })}`;
+
+export async function querySource(source, params, fetchText) {
+  const url = sourceUrl(source, params);
   const hit = cache.get(url);
   if (hit && hit.expires > Date.now()) return hit.list;
   const { body } = await fetchText(url, { timeout: SOURCE_TIMEOUT, accept: 'application/json' });
@@ -113,6 +115,17 @@ async function querySource(source, params, fetchText) {
   cache.set(url, { list, expires: Date.now() + CACHE_TTL });
   return list;
 }
+
+// querySource 的地址反推出资源站和参数，供经中转查询时使用（见 standalone.mjs）
+export function parseSourceUrl(url) {
+  const source = Object.keys(SITES).find(code => url.startsWith(`${SITES[code].api}?`));
+  if (!source) return null;
+  const query = new URL(url).searchParams;
+  return { source, ...(query.has('ids') ? { ids: query.get('ids') } : { wd: query.get('wd') }) };
+}
+
+const FIELDS = ['vod_id', 'vod_name', 'vod_sub', 'vod_year', 'vod_area', 'vod_class', 'type_name', 'vod_remarks', 'vod_time', 'vod_douban_score', 'vod_score', 'vod_director', 'vod_actor', 'vod_content', 'vod_blurb', 'vod_play_from', 'vod_play_url'];
+export const slim = item => Object.fromEntries(FIELDS.filter(name => item[name]).map(name => [name, item[name]]));
 
 export async function getItem(id, fetchText) {
   const { source, vodId } = parseId(id);
