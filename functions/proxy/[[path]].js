@@ -27,7 +27,17 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 // 代理返回的内容出现在本站域名下：上游网页或脚本不能在这里运行，也不能写 Cookie、注册 Service Worker。
 const ACTIVE_CONTENT = /html|xml|javascript|ecmascript/i;
-const DROPPED_HEADERS = ['set-cookie', 'service-worker-allowed', 'clear-site-data', 'refresh', 'link', 'content-security-policy', 'x-frame-options'];
+const DROPPED_HEADERS = [
+    'set-cookie',
+    'service-worker-allowed',
+    'clear-site-data',
+    'refresh',
+    'link',
+    'content-security-policy',
+    'x-frame-options',
+    'access-control-allow-origin',
+    'access-control-allow-credentials'
+];
 
 function parseIpv4Octets(hostname) {
     const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
@@ -38,11 +48,14 @@ function parseIpv4Octets(hostname) {
 }
 
 function isPrivateIpv4Octets(octets) {
-    const [a, b] = octets;
+    const [a, b, c] = octets;
     if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
     if (a === 169 && b === 254) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 0 && c === 0) return true;
     if (a === 192 && b === 168) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
     if (a >= 240) return true;
     return false;
 }
@@ -108,13 +121,25 @@ function isBlockedTargetUrl(urlStr) {
     if (hostname.includes(':')) {
         const groups = expandIpv6Groups(hostname);
         if (!groups) return true;
-        const allZero = groups.every(g => g === 0);
-        const isLoopback = groups.slice(0, 7).every(g => g === 0) && groups[7] === 1;
+        const isIpv4Compatible = groups.slice(0, 6).every(g => g === 0);
         const isUniqueLocal = (groups[0] & 0xfe00) === 0xfc00;
         const isLinkLocal = (groups[0] & 0xffc0) === 0xfe80;
+        const isSiteLocal = (groups[0] & 0xffc0) === 0xfec0;
+        const isMulticast = (groups[0] & 0xff00) === 0xff00;
         const isIpv4Mapped = groups.slice(0, 5).every(g => g === 0) && groups[5] === 0xffff;
+        const isIpv4Translated = groups.slice(0, 4).every(g => g === 0) && groups[4] === 0xffff && groups[5] === 0;
         const isNat64 = groups[0] === 0x0064 && groups[1] === 0xff9b && groups.slice(2, 6).every(g => g === 0);
-        if (allZero || isLoopback || isUniqueLocal || isLinkLocal || isIpv4Mapped || isNat64) {
+        const isNat64Local = groups[0] === 0x0064 && groups[1] === 0xff9b && groups[2] === 0x0001;
+        const is6to4Private = groups[0] === 0x2002 && isPrivateIpv4Octets([
+            (groups[1] >> 8) & 0xff,
+            groups[1] & 0xff,
+            (groups[2] >> 8) & 0xff,
+            groups[2] & 0xff
+        ]);
+        if (
+            isIpv4Compatible || isUniqueLocal || isLinkLocal || isSiteLocal || isMulticast ||
+            isIpv4Mapped || isIpv4Translated || isNat64 || isNat64Local || is6to4Private
+        ) {
             return true;
         }
     }

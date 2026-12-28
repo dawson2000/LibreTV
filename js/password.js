@@ -286,6 +286,7 @@ async function handlePasswordSubmit() {
  * 初始化密码验证系统：先向后端查询会话状态并同步前端状态
  */
 async function initPasswordProtection() {
+    const wasVerified = isPasswordVerified();
     try {
         let status;
         if (window.ProxyAuth?.checkSession) {
@@ -315,7 +316,9 @@ async function initPasswordProtection() {
             if (status.authenticated) {
                 markSessionVerified();
                 hidePasswordModal();
-                document.dispatchEvent(new CustomEvent('passwordVerified'));
+                if (!wasVerified) {
+                    document.dispatchEvent(new CustomEvent('passwordVerified'));
+                }
                 return;
             }
             clearSessionVerified();
