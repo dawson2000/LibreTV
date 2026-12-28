@@ -203,18 +203,27 @@ test('Cloudflare Pages proxy preserves binary image/media responses', async () =
   const proxy = await readProjectFile('functions/proxy/[[path]].js');
   const server = await readProjectFile('server.mjs');
   const middleware = await readProjectFile('functions/_middleware.js');
+  const dockerfile = await readProjectFile('Dockerfile');
 
   assert.match(proxy, /arrayBuffer\(\)/);
   assert.match(proxy, /isBinary/);
   assert.match(proxy, /!isBinary && kvNamespace/);
-  assert.match(proxy, /acceptedHashes/);
+  assert.match(proxy, /verifySessionToken/);
+  assert.match(proxy, /SESSION_COOKIE_NAME/);
   assert.match(proxy, /PASSWORD_HASH/);
+  assert.match(proxy, /'\.m4s'/);
+  assert.match(proxy, /'\.key'/);
+  assert.match(proxy, /application\/octet-stream/);
+  assert.match(proxy, /access-control-allow-origin/);
   assert.match(proxy, /movie\.douban\.com/);
   assert.match(server, /movie\.douban\.com/);
-  assert.match(server, /acceptedHashes/);
+  assert.match(server, /verifySessionToken/);
+  assert.match(server, /SESSION_COOKIE_NAME/);
   assert.match(server, /PASSWORD_HASH/);
   assert.match(server, /getTargetReferer\(targetUrl\)/);
   assert.match(middleware, /PASSWORD_HASH/);
+  assert.match(middleware, /renderEnvInjection/);
+  assert.match(dockerfile, /^ENV CORS_ORIGIN=$/m);
 });
 
 test('manifest exposes installable PWA metadata', async () => {
