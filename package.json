@@ -14,12 +14,7 @@
     "evaluate:sources": "node scripts/evaluate-sources.mjs",
     "build:css": "tailwindcss -c tailwind.config.cjs -i css/tailwind.src.css -o css/tailwind.css --minify"
   },
-  "dependencies": {
-    "axios": "^1.21.0",
-    "cors": "^2.8.5",
-    "dotenv": "^16.5.0",
-    "express": "^5.1.0"
-  },
+  "dependencies": {},
   "devDependencies": {
     "tailwindcss": "3.4.16"
   }
