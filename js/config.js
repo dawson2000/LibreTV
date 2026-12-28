@@ -63,7 +63,7 @@ function normalizeImageUrl(rawUrl, baseUrl = '') {
 }
 
 function createImagePlaceholder(text = '无封面') {
-    const safeText = String(text || '无封面').slice(0, 12);
+    const safeText = escapeHtmlAttr(String(text || '无封面').slice(0, 12));
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="300" height="450" viewBox="0 0 300 450"><rect width="300" height="450" fill="#111827"/><path d="M75 170h150v110H75z" fill="#1f2937" stroke="#4b5563" stroke-width="4"/><path d="m95 252 43-48 32 36 23-26 32 38" fill="none" stroke="#6b7280" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="197" cy="200" r="13" fill="#6b7280"/><text x="150" y="325" fill="#9ca3af" font-size="28" text-anchor="middle" font-family="Arial, sans-serif">${safeText}</text></svg>`;
     return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
 }

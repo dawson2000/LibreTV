@@ -18,10 +18,40 @@
 })();
 
 const VERSION_FETCH_TIMEOUT_MS = 7000;
+const VERSION_CACHE_KEY = 'libretvVersionCheckCacheV1';
+const VERSION_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
 const VERSION_URL = {
     API: 'https://api.github.com/repos/wxst/LibreTV/contents/VERSION.txt?ref=main',
     RAW: 'https://raw.githubusercontent.com/wxst/LibreTV/main/VERSION.txt'
 };
+
+function readCachedLatestVersion(now = Date.now()) {
+    try {
+        if (typeof localStorage === 'undefined') return null;
+        const raw = localStorage.getItem(VERSION_CACHE_KEY);
+        if (!raw) return null;
+        const cached = JSON.parse(raw);
+        if (!cached || typeof cached !== 'object') return null;
+        if (typeof cached.checkedAt !== 'number' || now - cached.checkedAt < 0 || now - cached.checkedAt >= VERSION_CACHE_TTL_MS) {
+            return null;
+        }
+        return normalizeVersion(String(cached.latest || ''));
+    } catch {
+        return null;
+    }
+}
+
+function writeCachedLatestVersion(latest, now = Date.now()) {
+    try {
+        if (typeof localStorage === 'undefined') return;
+        localStorage.setItem(VERSION_CACHE_KEY, JSON.stringify({
+            latest,
+            checkedAt: now
+        }));
+    } catch {
+        // 忽略存储不可用或配额已满错误
+    }
+}
 
 // 获取版本信息
 async function fetchVersion(url, errorMessage, options = {}) {
@@ -55,19 +85,28 @@ function normalizeVersion(version) {
 }
 
 async function fetchLatestVersion() {
+    const cached = readCachedLatestVersion();
+    if (cached !== null) {
+        return cached;
+    }
+
     try {
         const version = await fetchVersion(VERSION_URL.API, 'GitHub API 请求失败', {
             cache: 'no-store',
             headers: { Accept: 'application/vnd.github.raw+json' }
         });
-        return normalizeVersion(version);
+        const normalized = normalizeVersion(version);
+        writeCachedLatestVersion(normalized);
+        return normalized;
     } catch (apiError) {
         console.warn('GitHub API 版本请求失败，尝试 Raw 回退');
         try {
             const version = await fetchVersion(VERSION_URL.RAW, 'GitHub Raw 请求失败', {
                 cache: 'no-store'
             });
-            return normalizeVersion(version);
+            const normalized = normalizeVersion(version);
+            writeCachedLatestVersion(normalized);
+            return normalized;
         } catch (rawError) {
             throw new Error('无法获取最新版本信息');
         }
