@@ -2,6 +2,19 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.5.0 - 2026-12-28
+
+### 变更
+
+- 境内服务器上的点播 API 改为直连资源站，不再经海外网站中转（海外站的域名在境内常常连不上）。`scripts/deploy-api.sh 服务器` 一条命令完成安装或更新。
+  - 启动时自动探测能用的资源站，每半小时更新；每一家先用最快的一个，同一家的镜像当备用线路。
+  - 去掉 1.4.0 的 `RELAY_URL`、`RELAY_KEY` 和 `/api/v1/source`。
+- `play` 前四条线路都不行时，会接着试后面四条。
+
+### 修复
+
+- 分类为「剧情片」的电影不再被当成剧集，网页的类型筛选和 API 都受影响。
+
 ## 1.4.0 - 2026-12-28
 
 ### 新增
