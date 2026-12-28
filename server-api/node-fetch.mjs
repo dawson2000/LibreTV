@@ -83,7 +83,53 @@ export function isPrivateAddress(address) {
 const MAX_BYTES = 12 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
-const DECODERS = { gzip: zlib.createGunzip, deflate: zlib.createInflate, br: zlib.createBrotliDecompress };
+const DECODERS = {
+  gzip: zlib.createGunzip,
+  'x-gzip': zlib.createGunzip,
+  deflate: zlib.createInflate,
+  br: zlib.createBrotliDecompress
+};
+
+function combineSignal(timeout, outerSignal) {
+  const timeoutSignal = timeout ? AbortSignal.timeout(timeout) : null;
+  if (!outerSignal) return { signal: timeoutSignal || undefined, cleanup: () => {} };
+  if (!timeoutSignal) return { signal: outerSignal, cleanup: () => {} };
+  if (typeof AbortSignal.any === 'function') {
+    return { signal: AbortSignal.any([timeoutSignal, outerSignal]), cleanup: () => {} };
+  }
+  const controller = new AbortController();
+  const onTimeout = () => controller.abort(timeoutSignal.reason);
+  const onOuter = () => controller.abort(outerSignal.reason);
+  if (timeoutSignal.aborted) onTimeout();
+  else if (outerSignal.aborted) onOuter();
+  else {
+    timeoutSignal.addEventListener('abort', onTimeout, { once: true });
+    outerSignal.addEventListener('abort', onOuter, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      timeoutSignal.removeEventListener('abort', onTimeout);
+      outerSignal.removeEventListener('abort', onOuter);
+    }
+  };
+}
+
+function buildDecoderChain(response, encodingHeader) {
+  const raw = Array.isArray(encodingHeader) ? encodingHeader.join(',') : String(encodingHeader || '');
+  const codings = raw.split(',').map(part => part.toLowerCase().trim()).filter(part => part && part !== 'identity');
+  if (!codings.length) return { stream: response, decoders: [] };
+  const decoders = [];
+  let stream = response;
+  for (const coding of codings.reverse()) {
+    const create = DECODERS[coding];
+    if (!create) return { stream: response, decoders, unsupported: coding };
+    const decoder = create();
+    decoders.push(decoder);
+    stream = stream.pipe(decoder);
+  }
+  return { stream, decoders };
+}
 
 // 在建立连接时检查解析结果，域名指向内网也会被拒绝
 function publicLookup(hostname, options, callback) {
@@ -102,6 +148,19 @@ function requestOnce(target, headers, signal) {
   return new Promise((resolve, reject) => {
     const host = target.hostname.replace(/^\[|\]$/g, '');
     if (!/^https?:$/.test(target.protocol) || isPrivateAddress(host)) return reject(new Error('不允许的地址'));
+    if (signal?.aborted) return reject(signal.reason || new Error('请求已取消'));
+    let decoders = [];
+    const destroyDecoders = () => decoders.forEach(decoder => decoder.destroy());
+    const onAbort = () => destroyDecoders();
+    const finish = (fn, value) => {
+      signal?.removeEventListener('abort', onAbort);
+      fn(value);
+    };
+    const fail = error => {
+      destroyDecoders();
+      finish(reject, error);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     const request = (target.protocol === 'https:' ? https : http).get(target, { headers, signal, lookup: publicLookup }, response => {
       const { statusCode, headers: received } = response;
       if (statusCode >= 300 && statusCode < 400 && received.location) {
@@ -111,39 +170,56 @@ function requestOnce(target, headers, signal) {
           const location = Array.isArray(received.location) ? received.location[0] : received.location;
           redirect = new URL(location, target);
         } catch {
-          return reject(new Error('无效的重定向地址'));
+          return fail(new Error('无效的重定向地址'));
         }
-        return resolve({ redirect });
+        return finish(resolve, { redirect });
       }
-      const decoder = DECODERS[received['content-encoding']]?.();
-      const stream = decoder ? response.pipe(decoder) : response;
+      const chain = buildDecoderChain(response, received['content-encoding']);
+      decoders = chain.decoders;
+      if (chain.unsupported) {
+        response.resume();
+        return fail(new Error(`不支持的内容编码: ${chain.unsupported}`));
+      }
+      const { stream } = chain;
       const chunks = [];
       let size = 0;
-      response.on('error', reject);
-      stream.on('error', reject);
+      response.on('error', fail);
+      for (const decoder of decoders) decoder.on('error', fail);
       stream.on('data', chunk => {
         size += chunk.length;
-        if (size > MAX_BYTES) return request.destroy(new Error('内容过大'));
+        if (size > MAX_BYTES) {
+          destroyDecoders();
+          return request.destroy(new Error('内容过大'));
+        }
         chunks.push(chunk);
       });
-      stream.on('end', () => resolve({ status: statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+      stream.on('end', () => finish(resolve, { status: statusCode, body: Buffer.concat(chunks).toString('utf8') }));
     });
-    request.on('error', reject);
+    request.on('error', fail);
   });
 }
 
-export async function fetchText(url, { timeout, accept = '*/*', referer }) {
-  const signal = AbortSignal.timeout(timeout);
-  let target = new URL(url);
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const result = await requestOnce(target, {
-      'User-Agent': USER_AGENT, Accept: accept, 'Accept-Encoding': 'gzip, deflate, br', Referer: referer || `${target.origin}/`
-    }, signal);
-    if (!result.redirect) {
-      if (result.status !== 200) throw new Error(`HTTP ${result.status}`);
-      return { body: result.body, url: target.href };
+export async function fetchText(url, { timeout, accept = '*/*', referer, signal: outerSignal } = {}) {
+  const { signal, cleanup } = combineSignal(timeout, outerSignal);
+  try {
+    let target = new URL(url);
+    const headers = {
+      'User-Agent': USER_AGENT,
+      Accept: accept,
+      'Accept-Encoding': 'gzip, deflate, br',
+      ...(referer ? { Referer: referer } : {})
+    };
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      signal?.throwIfAborted?.();
+      const result = await requestOnce(target, headers, signal);
+      if (!result.redirect) {
+        if (result.status !== 200) throw new Error(`HTTP ${result.status}`);
+        return { body: result.body, url: target.href };
+      }
+      target = result.redirect;
     }
-    target = result.redirect;
+    throw new Error('跳转次数过多');
+  } finally {
+    cleanup();
   }
-  throw new Error('跳转次数过多');
 }

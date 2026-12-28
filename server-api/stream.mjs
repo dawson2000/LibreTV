@@ -36,9 +36,9 @@ export function absolutize(body, baseUrl) {
   }).join('\n');
 }
 
-export async function loadPlaylist(url, maxHeight, fetchText) {
+export async function loadPlaylist(url, maxHeight, fetchText, signal) {
   const get = async target => {
-    const result = await fetchText(target, { timeout: TIMEOUT, accept: '*/*' });
+    const result = await fetchText(target, { timeout: TIMEOUT, accept: '*/*', ...(signal ? { signal } : {}) });
     if (!/^\s*#EXTM3U/.test(result.body.replace(/^\uFEFF/, ''))) throw new Error('返回的不是播放列表');
     return { body: result.body.replace(/^\uFEFF/, ''), url: result.url || target };
   };
