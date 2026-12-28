@@ -23,7 +23,8 @@
         if (/动漫|动画|番剧/.test(type)) return '动漫';
         if (/综艺|晚会|真人秀/.test(type)) return '综艺';
         if (/纪录|记录/.test(type)) return '纪录片';
-        if (/剧/.test(type)) return '剧集';
+        // 「剧情片」是电影，不能因为带「剧」字算成剧集
+        if (/剧(?!情)/.test(type)) return '剧集';
         if (/片|电影/.test(type)) return '电影';
         // Short-drama sites use genre names ("古装仙侠", "年代穿越"); fall back to the episode count.
         const episodes = String(item?.vod_play_url || '').split('$$$')[0].split('#').filter(entry => entry.includes('$')).length;

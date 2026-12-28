@@ -27,11 +27,11 @@ export const ROUTES = {
   '/': {
     id: 'index', summary: '接口清单', params: {}, run: () => ({
       name: 'LibreTV 点播 API', version: 'v1', readonly: true, guide: '/api/v1/guide', openapi: '/api/v1/openapi.json',
-      endpoints: Object.entries(ROUTES).filter(([path, route]) => path !== '/' && !route.internal).map(([path, route]) => ({ path: `/api/v1${path}`, summary: route.summary }))
+      endpoints: Object.entries(ROUTES).filter(([path]) => path !== '/').map(([path, route]) => ({ path: `/api/v1${path}`, summary: route.summary }))
     })
   },
   '/guide': { id: 'guide', summary: '给 agent 看的使用说明（Markdown）', params: {}, run: () => markdown(guide()) },
-  '/openapi.json': { id: 'openapi', summary: 'OpenAPI 3.1 描述，可直接生成工具', params: {}, run: () => openapi(Object.fromEntries(Object.entries(ROUTES).filter(([, route]) => !route.internal))) },
+  '/openapi.json': { id: 'openapi', summary: 'OpenAPI 3.1 描述，可直接生成工具', params: {}, run: () => openapi(ROUTES) },
   '/search': {
     id: 'searchVideos',
     summary: '按片名搜索。用户只说了片名的一部分，或想知道有哪些版本时使用；想直接播放请用 play',
@@ -78,16 +78,6 @@ export const ROUTES = {
       page: { type: 'integer', min: 1, max: 20, default: 1, description: '第几页' }
     },
     run: browse
-  },
-  '/source': {
-    id: 'querySource', internal: true,
-    summary: '单个资源站的原始条目。供部署在境内、连不上资源站的另一台服务器中转用，agent 不需要调用',
-    params: {
-      source: { required: true, enum: Object.keys(SITES), description: '资源站代码' },
-      wd: { maxLength: 60, description: '片名。与 ids 二选一' },
-      ids: { maxLength: 40, pattern: /^[\w-]+$/, description: '片目在该资源站的编号。与 wd 二选一' }
-    },
-    run: source
   }
 };
 
@@ -112,7 +102,6 @@ function readParams(route, query) {
       values[name] = Number(raw);
     } else {
       if (spec.enum && !spec.enum.includes(raw)) fail(`只能是：${spec.enum.join('、')}`);
-      if (spec.pattern && !spec.pattern.test(raw)) fail('格式不对');
       if (spec.maxLength && raw.length > spec.maxLength) fail(`最长 ${spec.maxLength} 个字`);
       values[name] = raw;
     }
@@ -224,24 +213,23 @@ function episodeMissing(item, episodes) {
     { id: catalog.idOf(item), episode_count: episodes.length, latest: episodes.at(-1)?.name || null });
 }
 
-// 同时试前几条线路，最先确认可用的胜出。资源站可能只拦截服务器所在地区而终端能播，
+// 四条一批同时试，最先确认可用的胜出。资源站可能只拦截服务器所在地区而终端能播，
 // 所以全都连不上时仍返回第一条，并标明 verified: false。
 async function firstPlayable(lines, params, fetchText) {
-  const tries = lines.slice(0, 4).map(async line => {
-    const { url } = line.episodes[line.at];
-    if (!/\.m3u8(\?|$)/i.test(url)) throw new Error('不是播放列表');
-    return { ...line, verified: true, stream: await loadPlaylist(url, params.max_height, fetchText) };
-  });
   const fits = ready => !params.max_height || !ready.stream.height || ready.stream.height <= params.max_height;
-  try {
-    return await Promise.any(tries.map(async job => {
-      const ready = await job;
-      if (!fits(ready)) throw new Error('清晰度超过上限');
-      return ready;
-    }));
-  } catch { /* 没有完全符合的，往下降级 */ }
-  const usable = (await Promise.allSettled(tries)).filter(result => result.status === 'fulfilled').map(result => result.value);
-  return usable.sort((a, b) => a.stream.height - b.stream.height)[0] || { ...lines[0], verified: false, stream: null };
+  const tooHigh = [];
+  for (let start = 0; start < Math.min(lines.length, 8); start += 4) {
+    const tries = lines.slice(start, start + 4).map(async line => {
+      const { url } = line.episodes[line.at];
+      if (!/\.m3u8(\?|$)/i.test(url)) throw new Error('不是播放列表');
+      const ready = { ...line, verified: true, stream: await loadPlaylist(url, params.max_height, fetchText) };
+      if (fits(ready)) return ready;
+      tooHigh.push(ready);
+      throw new Error('清晰度超过上限');
+    });
+    try { return await Promise.any(tries); } catch { /* 这一批都不行，试下一批 */ }
+  }
+  return tooHigh.sort((a, b) => a.stream.height - b.stream.height)[0] || { ...lines[0], verified: false, stream: null };
 }
 
 function playback({ item, episodes, at, stream, verified }, params, excluded) {
@@ -281,14 +269,6 @@ async function playlist(params, { fetchText }) {
       { detail: String(error?.message || '').slice(0, 120) });
   }
   return new Response(result.content, { headers: { 'content-type': 'application/vnd.apple.mpegurl', 'x-ads-removed-seconds': String(result.adSeconds) } });
-}
-
-async function source(params, { fetchText }) {
-  if (Boolean(params.wd) === Boolean(params.ids)) throw new ApiError(400, 'invalid_parameter', 'wd 和 ids 要给且只能给一个');
-  try {
-    const list = await catalog.querySource(params.source, params.wd ? { wd: params.wd } : { ids: params.ids }, fetchText);
-    return { list: list.map(catalog.slim) };
-  } catch (error) { throw upstream(error); }
 }
 
 async function browse(params, { fetchText }) {

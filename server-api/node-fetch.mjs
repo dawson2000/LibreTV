@@ -40,11 +40,11 @@ function publicLookup(hostname, options, callback) {
   });
 }
 
-function requestOnce(target, headers, signal, allowPrivate) {
+function requestOnce(target, headers, signal) {
   return new Promise((resolve, reject) => {
     const host = target.hostname.replace(/^\[|\]$/g, '');
-    if (!/^https?:$/.test(target.protocol) || (!allowPrivate && isPrivateAddress(host))) return reject(new Error('不允许的地址'));
-    const request = (target.protocol === 'https:' ? https : http).get(target, { headers, signal, ...(allowPrivate ? {} : { lookup: publicLookup }) }, response => {
+    if (!/^https?:$/.test(target.protocol) || isPrivateAddress(host)) return reject(new Error('不允许的地址'));
+    const request = (target.protocol === 'https:' ? https : http).get(target, { headers, signal, lookup: publicLookup }, response => {
       const { statusCode, headers: received } = response;
       if (statusCode >= 300 && statusCode < 400 && received.location) {
         response.resume();
@@ -67,20 +67,17 @@ function requestOnce(target, headers, signal, allowPrivate) {
   });
 }
 
-// allowPrivate 只用于管理员自己配置的地址，不能用于资源站返回的地址
-export async function fetchText(url, { timeout, accept = '*/*', referer, headers = {}, allowPrivate = false }) {
+export async function fetchText(url, { timeout, accept = '*/*', referer }) {
   const signal = AbortSignal.timeout(timeout);
   let target = new URL(url);
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const result = await requestOnce(target, {
-      'User-Agent': USER_AGENT, Accept: accept, 'Accept-Encoding': 'gzip, deflate, br', Referer: referer || `${target.origin}/`, ...headers
-    }, signal, allowPrivate);
+      'User-Agent': USER_AGENT, Accept: accept, 'Accept-Encoding': 'gzip, deflate, br', Referer: referer || `${target.origin}/`
+    }, signal);
     if (!result.redirect) {
-      if (result.status !== 200) throw Object.assign(new Error(`HTTP ${result.status}`), { status: result.status });
+      if (result.status !== 200) throw new Error(`HTTP ${result.status}`);
       return { body: result.body, url: target.href };
     }
-    // 自带的请求头里可能有 key，不跟着跳到别的站点
-    if (Object.keys(headers).length && result.redirect.origin !== target.origin) throw new Error('跳转到了其他站点');
     target = result.redirect;
   }
   throw new Error('跳转次数过多');

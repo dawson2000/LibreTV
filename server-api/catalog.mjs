@@ -15,6 +15,10 @@ export const FALLBACK_SOURCES = (() => {
   });
 })();
 
+// 实际使用的资源站：独立部署时换成探测到的那些（见 probeSources）
+let sources = { first: DEFAULT_SOURCES, then: FALLBACK_SOURCES };
+export const useSources = (first, then = []) => { sources = { first, then }; };
+
 const SOURCE_TIMEOUT = 6000;
 const GRACE = 1500; // 已经有源找到完全同名的片后，最多再等其他源这么久
 const CACHE_TTL = 5 * 60 * 1000;
@@ -100,10 +104,8 @@ const notFeature = item => /解说|预告|花絮/.test(item.type_name || '');
 const cache = new Map();
 export const clearCache = () => cache.clear();
 
-const sourceUrl = (source, params) => `${SITES[source].api}?${new URLSearchParams({ ac: 'videolist', ...params })}`;
-
-export async function querySource(source, params, fetchText) {
-  const url = sourceUrl(source, params);
+async function querySource(source, params, fetchText) {
+  const url = `${SITES[source].api}?${new URLSearchParams({ ac: 'videolist', ...params })}`;
   const hit = cache.get(url);
   if (hit && hit.expires > Date.now()) return hit.list;
   const { body } = await fetchText(url, { timeout: SOURCE_TIMEOUT, accept: 'application/json' });
@@ -116,16 +118,21 @@ export async function querySource(source, params, fetchText) {
   return list;
 }
 
-// querySource 的地址反推出资源站和参数，供经中转查询时使用（见 standalone.mjs）
-export function parseSourceUrl(url) {
-  const source = Object.keys(SITES).find(code => url.startsWith(`${SITES[code].api}?`));
-  if (!source) return null;
-  const query = new URL(url).searchParams;
-  return { source, ...(query.has('ids') ? { ids: query.get('ids') } : { wd: query.get('wd') }) };
+// 哪些资源站能连上，取决于服务器在哪里。返回能用的，按快慢排，每一家先排一个，同一家的镜像放后面当备用线路
+export async function probeSources(fetchText) {
+  const usable = [];
+  await Promise.all(Object.keys(SITES).map(async source => {
+    try {
+      if ((await querySource(source, { wd: '庆余年' }, fetchText)).length) usable.push(source);
+    } catch { /* 连不上就不用 */ }
+  }));
+  const seen = new Set();
+  const firsts = usable.filter(source => {
+    const family = SITES[source].family || source;
+    return !seen.has(family) && seen.add(family);
+  });
+  return [...firsts, ...usable.filter(source => !firsts.includes(source))];
 }
-
-const FIELDS = ['vod_id', 'vod_name', 'vod_sub', 'vod_year', 'vod_area', 'vod_class', 'type_name', 'vod_remarks', 'vod_time', 'vod_douban_score', 'vod_score', 'vod_director', 'vod_actor', 'vod_content', 'vod_blurb', 'vod_play_from', 'vod_play_url'];
-export const slim = item => Object.fromEntries(FIELDS.filter(name => item[name]).map(name => [name, item[name]]));
 
 export async function getItem(id, fetchText) {
   const { source, vodId } = parseId(id);
@@ -136,14 +143,14 @@ export async function getItem(id, fetchText) {
 // 去掉「第X季」再搜：资源站的写法是「庆余年第二季」还是「庆余年 第二季」不一定
 const searchTerm = title => String(title).normalize('NFKC').replace(/\s*第\s*[\d零一二三四五六七八九十]+\s*[季部].*$/, '').trim() || String(title).trim();
 
-async function queryAll(sources, title, fetchText) {
+async function queryAll(codes, title, fetchText) {
   const wanted = normalizeTitle(title);
   const items = [];
   let failed = 0;
   let finish;
   const early = new Promise(resolve => { finish = resolve; });
   let timer = null;
-  const jobs = sources.map(async source => {
+  const jobs = codes.map(async source => {
     try {
       const list = (await querySource(source, { wd: searchTerm(title) }, fetchText)).filter(item => !notFeature(item));
       items.push(...list);
@@ -163,12 +170,12 @@ export async function searchTitles(title, fetchText) {
     const query = normalizeTitle(title);
     return items.filter(item => [item.vod_name, item.vod_sub].some(name => normalizeTitle(name).includes(query)));
   };
-  let { items, failed } = await queryAll(DEFAULT_SOURCES, title, fetchText);
+  let { items, failed } = await queryAll(sources.first, title, fetchText);
   let found = relevant(items);
   if (!found.length) {
-    const more = await queryAll(FALLBACK_SOURCES, title, fetchText);
+    const more = await queryAll(sources.then, title, fetchText);
     found = relevant(more.items);
-    if (!found.length && failed + more.failed === DEFAULT_SOURCES.length + FALLBACK_SOURCES.length) {
+    if (!found.length && failed + more.failed === sources.first.length + sources.then.length) {
       throw Object.assign(new Error('所有资源站都没有响应'), { code: 'upstream_unavailable' });
     }
   }
@@ -190,7 +197,8 @@ function sameTitle(a, b) {
 
 export function groupItems(items) {
   const groups = [];
-  const rank = item => { const all = [...DEFAULT_SOURCES, ...FALLBACK_SOURCES]; const i = all.indexOf(item.source); return i < 0 ? all.length : i; };
+  const all = [...sources.first, ...sources.then];
+  const rank = item => { const i = all.indexOf(item.source); return i < 0 ? all.length : i; };
   // 信息全的排前面做代表，避免缺年份的条目把两部不同的片粘在一起
   const score = item => (SearchFilter.yearOf(item) ? 0 : 2) + (kindFamily(item) ? 0 : 1);
   for (const item of [...items].sort((a, b) => score(a) - score(b) || rank(a) - rank(b))) {

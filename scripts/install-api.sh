@@ -8,7 +8,7 @@ CONF=/etc/libretv-api.env
 SERVICE=/etc/systemd/system/libretv-api.service
 src="$(cd "$(dirname "$0")/.." && pwd)"
 
-IFS= read -r relay_url; IFS= read -r relay_key; IFS= read -r host; IFS= read -r port
+IFS= read -r host; IFS= read -r port
 
 case "$(uname -m)" in
   x86_64) arch=x64; sum=c54118104acc524633b5abe106bbf44a53126ec8b4e5fa105cb92b5d7de8a1a1 ;;
@@ -39,12 +39,10 @@ mv "$APP/app.new" "$APP/app"
 old() { [ -f "$CONF" ] && sed -n "s/^$1=//p" "$CONF" | head -1 || true; }
 api_key="$(old API_KEY)"
 [ -n "$api_key" ] || api_key="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
-relay_url="${relay_url:-$(old RELAY_URL)}"
-relay_key="${relay_key:-$(old RELAY_KEY)}"
 host="${host:-$(old HOST)}"; host="${host:-127.0.0.1}"
 port="${port:-$(old PORT)}"; port="${port:-8787}"
 umask 077
-printf 'API_KEY=%s\nRELAY_URL=%s\nRELAY_KEY=%s\nHOST=%s\nPORT=%s\n' "$api_key" "$relay_url" "$relay_key" "$host" "$port" > "$CONF.new"
+printf 'API_KEY=%s\nHOST=%s\nPORT=%s\n' "$api_key" "$host" "$port" > "$CONF.new"
 mv "$CONF.new" "$CONF"
 
 cat > "$SERVICE" <<UNIT
@@ -75,7 +73,11 @@ systemctl enable -q libretv-api
 systemctl restart libretv-api
 
 echo '== 自检'
-sleep 2
+# 启动时要先探测资源站，最多等 20 秒
+for _ in $(seq 20); do
+  curl -s -o /dev/null -m 2 "http://$host:$port/api/v1" && break
+  sleep 1
+done
 systemctl is-active --quiet libretv-api || { journalctl -u libretv-api -n 20 --no-pager; exit 1; }
 check() {
   printf 'header = "Authorization: Bearer %s"\n' "$api_key" | curl -sS -K - -m 25 -G "http://$host:$port/api/v1/play" --data-urlencode "title=$1" || true
@@ -88,6 +90,6 @@ for title in 流浪地球2 肖申克的救赎 疯狂动物城2; do
     *) echo "✗ $title：$(printf '%s' "$result" | head -c 300)" ;;
   esac
 done
-journalctl -u libretv-api --since '-40s' --no-pager -o cat | grep 中转查询失败 | tail -1 || true
+journalctl -u libretv-api --since '-60s' --no-pager -o cat | grep 资源站 | tail -1 || true
 echo "服务地址：http://$host:$port/api/v1"
 echo "查看 key：sudo grep ^API_KEY $CONF"
