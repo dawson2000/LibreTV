@@ -107,6 +107,10 @@ function readParams(route, query) {
     }
   }
   if (values.id && !catalog.parseId(values.id)) throw new ApiError(400, 'invalid_id', '片目编号无效', id.description);
+  if (values.exclude) {
+    const invalid = values.exclude.split(',').map(value => value.trim()).filter(Boolean).find(value => !catalog.parseId(value));
+    if (invalid) throw new ApiError(400, 'invalid_parameter', '参数 exclude 包含无效片目编号', route.params.exclude.description);
+  }
   return values;
 }
 
@@ -167,8 +171,8 @@ async function play(params, { fetchText }) {
       if (ready?.verified) return playback(ready, params, excluded);
       lines = [{ item: own, episodes, at }];
     } else lines = [];
-    const group = (await findGroups(own.vod_name, {}, fetchText).catch(() => []))
-      .find(entry => entry.group.some(item => catalog.idOf(item) === params.id))?.group || [];
+    const found = await findGroups(own.vod_name, {}, fetchText).catch(() => []);
+    const group = findMatchingGroup(found, params.id, own);
     wanted = episodes[at].name;
     for (const item of group) {
       if (catalog.idOf(item) === params.id) continue;
@@ -208,28 +212,66 @@ async function play(params, { fetchText }) {
   return playback(await firstPlayable(lines, params, fetchText), params, excluded);
 }
 
+function findMatchingGroup(found, itemId, own) {
+  const exactId = found.find(entry => entry.group.some(item => catalog.idOf(item) === itemId));
+  if (exactId) return exactId.group;
+  // 原线路超时未进 GRACE 或已被下架时，退回按片名 + 类别 + 年份（±1）匹配唯一候选组
+  const ownInfo = catalog.summarize([own]);
+  const ownName = catalog.normalizeTitle(own.vod_name);
+  const ownYear = Number(ownInfo.year) || 0;
+  const sameName = found.filter(({ group }) => group.some(item => catalog.normalizeTitle(item.vod_name) === ownName));
+  const pool = ownInfo.kind ? sameName.filter(({ info }) => !info.kind || info.kind === ownInfo.kind) : sameName;
+  let matched = pool;
+  if (ownYear && pool.length) {
+    const exactYear = pool.filter(({ group }) => group.some(item => Number(SearchFilter.yearOf(item)) === ownYear));
+    const nearYear = pool.filter(({ group }) => group.some(item => {
+      const y = Number(SearchFilter.yearOf(item));
+      return !y || Math.abs(y - ownYear) <= 1;
+    }));
+    matched = exactYear.length ? exactYear : nearYear;
+  }
+  return matched.length === 1 ? matched[0].group : [];
+}
+
 function episodeMissing(item, episodes) {
   return new ApiError(404, 'episode_not_found', `《${item.vod_name}》没有这一集`, '告诉用户目前有哪些集，或用 episode=latest 播放最新一集',
     { id: catalog.idOf(item), episode_count: episodes.length, latest: episodes.at(-1)?.name || null });
 }
 
-// 四条一批同时试，最先确认可用的胜出。资源站可能只拦截服务器所在地区而终端能播，
+// 四条一批同时试，最先确认可用的胜出，同时取消同批其余请求。资源站可能只拦截服务器所在地区而终端能播，
 // 所以全都连不上时仍返回第一条，并标明 verified: false。
 async function firstPlayable(lines, params, fetchText) {
   const fits = ready => !params.max_height || !ready.stream.height || ready.stream.height <= params.max_height;
   const tooHigh = [];
   for (let start = 0; start < Math.min(lines.length, 8); start += 4) {
+    const controller = new AbortController();
     const tries = lines.slice(start, start + 4).map(async line => {
       const { url } = line.episodes[line.at];
       if (!/\.m3u8(\?|$)/i.test(url)) throw new Error('不是播放列表');
-      const ready = { ...line, verified: true, stream: await loadPlaylist(url, params.max_height, fetchText) };
+      const ready = { ...line, verified: true, stream: await loadPlaylist(url, params.max_height, fetchText, controller.signal) };
       if (fits(ready)) return ready;
       tooHigh.push(ready);
       throw new Error('清晰度超过上限');
     });
-    try { return await Promise.any(tries); } catch { /* 这一批都不行，试下一批 */ }
+    try { return await Promise.any(tries); } catch { /* 这一批都不行，试下一批 */ } finally {
+      controller.abort();
+    }
   }
   return tooHigh.sort((a, b) => a.stream.height - b.stream.height)[0] || { ...lines[0], verified: false, stream: null };
+}
+
+function buildSwitchLinePath(itemId, info, episodes, at, extra, nextExclude) {
+  const yearNum = /^\d{4}$/.test(String(info.year || '')) ? Number(info.year) : 0;
+  const validYear = yearNum >= 1900 && yearNum <= 2100 ? yearNum : null;
+  const validKind = KINDS.includes(info.kind) ? info.kind : null;
+  if (info.title && info.title.length <= 60) {
+    const episodeName = episodes[at].name;
+    const episode = episodes.length === 1
+      ? null
+      : (episodeName && episodeName !== 'latest' && episodeName.length <= 40 ? episodeName : String(at + 1));
+    return queryPath('/play', { title: info.title, year: validYear, kind: validKind, episode, ...extra, exclude: nextExclude });
+  }
+  return queryPath('/play', { id: itemId, index: at + 1, ...extra, exclude: nextExclude });
 }
 
 function playback({ item, episodes, at, stream, verified }, params, excluded) {
@@ -240,6 +282,7 @@ function playback({ item, episodes, at, stream, verified }, params, excluded) {
   const episode = index => episodes[index] && { index: index + 1, name: episodes[index].name || `第${index + 1}集` };
   const link = index => episodes[index] ? { ...episode(index), play_path: queryPath('/play', { id: itemId, index: index + 1, ...extra }) } : null;
   const { source_ids, ...info } = catalog.summarize([item]);
+  const nextExclude = [...new Set([...excluded, itemId])].join(',');
   return {
     id: itemId, title: info.title, year: info.year, kind: info.kind, source: SITES[item.source].name,
     episode: { ...episode(at), total: episodes.length },
@@ -253,7 +296,7 @@ function playback({ item, episodes, at, stream, verified }, params, excluded) {
       duration_seconds: stream?.seconds ?? null,
       height: stream?.height ?? null
     },
-    switch_line_path: queryPath('/play', { id: itemId, index: at + 1, ...extra, exclude: [...new Set([...excluded, itemId])].join(',') })
+    switch_line_path: buildSwitchLinePath(itemId, info, episodes, at, extra, nextExclude)
   };
 }
 
