@@ -2,6 +2,12 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.7.1 - 2026-12-28
+
+### 修复
+
+- 独立点播 API（`server-api/standalone.mjs`）：启动与定时探测改为向 `probeSourceTiers` 传入 `fetchText`，修复 1.7.0 中因遗漏参数导致全部资源站探测失败、回落到默认源列表的问题；补充 CLI 启动回归测试。
+
 ## 1.7.0 - 2026-12-28
 
 ### 架构与依赖精简

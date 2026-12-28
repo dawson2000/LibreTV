@@ -61,7 +61,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (closing) return;
     let delayMs = 60 * 1000;
     try {
-      const tiers = await probeSourceTiers();
+      const tiers = await probeSourceTiers(fetchText);
       const found = [...tiers.first, ...tiers.then];
       if (tiers.first.length) useSources(tiers.first, tiers.then);
       const text = found.length

@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { readFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import vm from 'node:vm';
 import { handleApi, ROUTES } from '../server-api/api.mjs';
@@ -397,4 +401,62 @@ test('Cloudflare /api/v1 fetcher omits unrequested Referer and cancels chunked r
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test('standalone.mjs CLI boot passes fetchText to probeSourceTiers and logs tiered sources', async t => {
+  const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'libretv-standalone-cli-'));
+  t.after(() => rm(tmpDir, { recursive: true, force: true }));
+
+  await cp(path.join(repoRoot, 'package.json'), path.join(tmpDir, 'package.json'));
+  await cp(path.join(repoRoot, 'server-api'), path.join(tmpDir, 'server-api'), { recursive: true });
+  await cp(path.join(repoRoot, 'js'), path.join(tmpDir, 'js'), { recursive: true });
+
+  await writeFile(path.join(tmpDir, 'server-api', 'node-fetch.mjs'), `
+import { SITES } from './shared.mjs';
+const DELAYS = { guangsu: 5, huya: 30, wujin: 15 };
+export function isPrivateAddress() { return false; }
+export async function fetchText(url) {
+  const source = Object.keys(SITES).find(code => url.startsWith(SITES[code].api + '?'));
+  if (!DELAYS[source]) throw new Error('down');
+  await new Promise(resolve => setTimeout(resolve, DELAYS[source]));
+  return {
+    body: JSON.stringify({ list: [{ vod_id: 1, vod_name: '庆余年', vod_year: '2024', type_name: '国产剧', vod_play_from: 'm3u8', vod_play_url: '第01集$https://cdn.example/1.m3u8' }] }),
+    url
+  };
+}
+`);
+
+  const child = spawn(process.execPath, [path.join(tmpDir, 'server-api', 'standalone.mjs')], {
+    env: { ...process.env, API_KEY: KEY, HOST: '127.0.0.1', PORT: '0' },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', chunk => { stdout += chunk.toString(); });
+  child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+  t.after(() => { if (child.exitCode === null) child.kill('SIGKILL'); });
+
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`standalone boot timeout\nstdout=${stdout}\nstderr=${stderr}`)), 10000);
+    const check = () => {
+      if (stdout.includes('点播 API 运行在')) {
+        clearTimeout(timer);
+        resolve();
+      }
+    };
+    child.stdout.on('data', check);
+    child.once('exit', code => {
+      clearTimeout(timer);
+      reject(new Error(`standalone exited early (${code})\nstdout=${stdout}\nstderr=${stderr}`));
+    });
+  });
+
+  assert.match(stdout, /能用的资源站（主 2 \/ 备用 1）/);
+  assert.doesNotMatch(stdout + stderr, /所有资源站都连不上|fetchText is not a function/);
+
+  const exited = new Promise(resolve => child.once('exit', (code, signal) => resolve({ code, signal })));
+  child.kill('SIGTERM');
+  const exit = await exited;
+  assert.equal(exit.code, 0);
 });
