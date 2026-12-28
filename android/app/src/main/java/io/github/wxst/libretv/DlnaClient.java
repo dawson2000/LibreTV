@@ -34,6 +34,7 @@ public final class DlnaClient {
     private static final String SSDP_ADDRESS = "239.255.255.250";
     private static final int SSDP_PORT = 1900;
     private static final int HTTP_TIMEOUT_MS = 4000;
+    private static final int MAX_HTTP_RESPONSE_BYTES = 1024 * 1024;
 
     /** 局域网里找到的一台可投屏设备。 */
     public static final class Device {
@@ -316,8 +317,15 @@ public final class DlnaClient {
     private static String readAll(InputStream in) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buffer = new byte[8192];
+        int total = 0;
         int read;
-        while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
+        while ((read = in.read(buffer)) != -1) {
+            total += read;
+            if (total > MAX_HTTP_RESPONSE_BYTES) {
+                throw new IOException("响应过大");
+            }
+            out.write(buffer, 0, read);
+        }
         return out.toString("UTF-8");
     }
 

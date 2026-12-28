@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Zero-dependency safe daily updater for LibreTV VPS deployments.
+# Checks origin/main, runs syntax preflight, restarts systemd service,
+# verifies /api/auth/status, and rolls back automatically on failure.
+set -euo pipefail
+
+APP_DIR="${APP_DIR:-/opt/LibreTV}"
+APP_USER="${APP_USER:-libretv}"
+APP_GROUP="${APP_GROUP:-libretv}"
+SERVICE_NAME="${SERVICE_NAME:-libretv}"
+ENV_FILE="${ENV_FILE:-/etc/libretv.env}"
+LOCK_FILE="${LOCK_FILE:-/run/lock/libretv-update.lock}"
+NODE_BIN="${NODE_BIN:-$(command -v node || true)}"
+
+log() {
+  printf '[libretv-update] %s\n' "$*"
+}
+
+if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then
+  log "ERROR: node binary not found" >&2
+  exit 1
+fi
+
+if [ ! -d "$APP_DIR/.git" ]; then
+  log "ERROR: $APP_DIR is not a git repository" >&2
+  exit 1
+fi
+
+lock_dir="$(dirname "$LOCK_FILE")"
+if [ ! -d "$lock_dir" ]; then
+  LOCK_FILE="/tmp/libretv-update.lock"
+fi
+
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+  log "Another update is already running; skipping."
+  exit 0
+fi
+
+# Read PORT from ENV_FILE without sourcing secrets into the shell.
+if [ -z "${PORT:-}" ] && [ -f "$ENV_FILE" ]; then
+  PORT="$(sed -n 's/^PORT=//p' "$ENV_FILE" | head -n 1 | tr -d '\r"' | tr -d "'" || true)"
+fi
+PORT="${PORT:-8080}"
+
+git_cmd() {
+  git -c safe.directory="$APP_DIR" -C "$APP_DIR" "$@"
+}
+
+restore_ownership() {
+  if [ "$(id -u)" = "0" ] && id -u "$APP_USER" >/dev/null 2>&1; then
+    chown -R "$APP_USER:$APP_GROUP" "$APP_DIR"
+  fi
+}
+
+syntax_check() {
+  local file
+  for file in "$APP_DIR"/server.mjs "$APP_DIR"/server-api/*.mjs; do
+    [ -f "$file" ] || continue
+    "$NODE_BIN" --check "$file"
+  done
+}
+
+health_check() {
+  local url="http://127.0.0.1:${PORT}/api/auth/status"
+  local attempt code
+  for attempt in $(seq 1 15); do
+    code="$(curl -s -o /dev/null -w '%{http_code}' -m 3 "$url" || true)"
+    if [ "$code" = "200" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  log "ERROR: health check failed for $url (last HTTP status: ${code:-none})" >&2
+  return 1
+}
+
+rollback() {
+  local prev_head="$1"
+  local restart_service="$2"
+  log "Rolling back to $prev_head" >&2
+  git_cmd reset --hard "$prev_head"
+  restore_ownership
+  if [ "$restart_service" = "1" ]; then
+    systemctl restart "$SERVICE_NAME" || true
+  fi
+}
+
+if [ -n "$(git_cmd status --porcelain)" ]; then
+  log "Working tree in $APP_DIR is dirty; skipping update."
+  exit 0
+fi
+
+git_cmd fetch --quiet origin
+
+LOCAL_HEAD="$(git_cmd rev-parse HEAD)"
+REMOTE_HEAD="$(git_cmd rev-parse origin/main)"
+
+if [ "$LOCAL_HEAD" = "$REMOTE_HEAD" ]; then
+  log "Already up to date (${LOCAL_HEAD:0:7})."
+  exit 0
+fi
+
+PREV_HEAD="$LOCAL_HEAD"
+log "Updating $APP_DIR: ${PREV_HEAD:0:7} -> ${REMOTE_HEAD:0:7}"
+
+if ! git_cmd pull --ff-only origin main; then
+  log "ERROR: git pull --ff-only origin main failed; leaving running service untouched." >&2
+  exit 1
+fi
+
+restore_ownership
+
+if ! syntax_check; then
+  log "ERROR: syntax preflight failed after pull." >&2
+  rollback "$PREV_HEAD" 0
+  exit 1
+fi
+
+if ! systemctl restart "$SERVICE_NAME"; then
+  log "ERROR: systemctl restart $SERVICE_NAME failed." >&2
+  rollback "$PREV_HEAD" 1
+  exit 1
+fi
+
+if ! health_check; then
+  rollback "$PREV_HEAD" 1
+  exit 1
+fi
+
+log "Update succeeded (${REMOTE_HEAD:0:7})."
