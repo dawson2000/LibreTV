@@ -219,8 +219,9 @@ function getClientIp(req) {
   if (isTrustedProxy(req)) {
     const xff = String(req.headers['x-forwarded-for'] || '').trim();
     if (xff) {
-      const leftmost = xff.split(',')[0].trim();
-      if (leftmost) return leftmost.startsWith('::ffff:') ? leftmost.slice(7) : leftmost;
+      const parts = xff.split(',').map(part => part.trim()).filter(Boolean);
+      const rightmost = parts[parts.length - 1];
+      if (rightmost) return rightmost.startsWith('::ffff:') ? rightmost.slice(7) : rightmost;
     }
   }
   const raw = String(req.socket?.remoteAddress || 'unknown').trim();
@@ -230,8 +231,10 @@ function getClientIp(req) {
 function isSecureRequest(req) {
   if (req.socket?.encrypted) return true;
   if (!isTrustedProxy(req)) return false;
-  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-  return proto === 'https';
+  const protoHeader = String(req.headers['x-forwarded-proto'] || '').trim();
+  if (!protoHeader) return false;
+  const parts = protoHeader.split(',').map(part => part.trim().toLowerCase()).filter(Boolean);
+  return parts[parts.length - 1] === 'https';
 }
 
 async function hasValidSession(req) {
@@ -770,7 +773,7 @@ function shouldRetryProxyError(error, statusCode, signal) {
 
 function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisconnected, registerCleanup }) {
   const { response: upstreamRes, destroyTransport, statusCode } = upstream;
-  const { decoders } = createDecompressPipeline(upstreamRes.headers?.['content-encoding']);
+  const { decoders, unsupported } = createDecompressPipeline(upstreamRes.headers?.['content-encoding']);
 
   let activeStream = upstreamRes;
   for (const decoder of decoders) {
@@ -794,6 +797,18 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
 
   if (isDisconnected() || controller.signal.aborted) {
     destroyAll();
+    return;
+  }
+
+  if (unsupported) {
+    finished = true;
+    controller.abort();
+    destroyAll();
+    if (!res.headersSent) {
+      sendText(req, res, 502, '不支持的内容编码');
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
     return;
   }
 
@@ -941,7 +956,12 @@ async function fetchText(url, { timeout, accept = '*/*', referer, signal: extern
       throw new Error('内容过大');
     }
 
-    const { decoders } = createDecompressPipeline(response.headers?.['content-encoding']);
+    const { decoders, unsupported } = createDecompressPipeline(response.headers?.['content-encoding']);
+    if (unsupported) {
+      response.destroy();
+      destroyTransport();
+      throw new Error('不支持的内容编码');
+    }
     let stream = response;
     for (const decoder of decoders) {
       stream = stream.pipe(decoder);
