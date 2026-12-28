@@ -2,6 +2,27 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.7.0 - 2026-12-28
+
+### 架构与依赖精简
+
+- `server.mjs` 重写为零运行时依赖实现（仅使用 Node 内置模块与 `server-api/*`），移除 `express`、`axios`、`cors`、`dotenv`（`package.json` `dependencies` 为空），同步精简 `package-lock.json` 与 `Dockerfile`（运行镜像不再执行 `npm ci` 或包含 `node_modules`）。
+- 完整保留 1.6.0 安全加固，并修复反向代理场景下 `X-Forwarded-For` / `X-Forwarded-Proto` 取最右非空项（防止伪造请求头绕过限速）、以及拒绝不支持的 `Content-Encoding`（如 `zstd` 返回 `502` / 抛错）。
+- 修复 `docker-entrypoint.sh` 的 `PROXY_URL` 解析，支持可选凭据（`user:pass@`）与方括号 IPv6 地址，错误信息不再输出凭据。
+
+### 接口稳定性与性能
+
+- `server-api/api.mjs` 改进 `switch_line_path` 为无状态 `title` + `exclude`（原源失效时仍可切换线路）并补充旧 `id` + `exclude` 回退与参数校验。
+- `server-api/node-fetch.mjs`、`server-api/catalog.mjs`、`server-api/api.mjs` 与 `functions/api/v1/[[path]].js` 支持 `AbortController` 及时取消落败探测与超时请求，仅在调用方显式指定时发送 `Referer`，规范化 `Content-Encoding` 并在流式读取时强制执行 12 MiB 上限。
+- 独立 API 启动探测拆分为主备镜像分层（`probeSourceTiers`，每家族最快源优先），并增强 `server-api/standalone.mjs` 失败重试与 `SIGTERM`/`SIGINT` 优雅退出。
+
+### 前端与运维
+
+- 统一 `source-health.js`、`source-autopilot.js`、`source-benchmark.js` 的选源写入路径，单次诊断失败不再静默修改已选源。
+- 移除 `watch.html` 的 2.8s 人为等待，点击播放直达 `player.html`，并严格校验 `watch.js` 跳转参数 `returnUrl`/`back` 同源性。
+- 修复 `createImagePlaceholder` SVG 文本转义、`api.js` 过期默认源回退、`source-hosts.js` 分流规则误标 `DIRECT`、`version-check.js` 12 小时缓存及 Service Worker `mux-mp4.min.js` 预缓存与 `event.waitUntil`。
+- 新增 `scripts/deploy-vps.sh` 与 `scripts/libretv-update.sh`（非 root `libretv` 用户、保留既有环境变量、零依赖每日安全自动更新与失败回滚）；补充动态 CI 语法检查与版本一致性校验；修复 Android `MainActivity` 子路径/端口比较与 `DlnaClient` 1 MiB 响应上限。
+
 ## 1.6.0 - 2026-12-28
 
 ### 安全加固

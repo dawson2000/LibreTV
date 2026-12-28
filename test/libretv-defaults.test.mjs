@@ -534,7 +534,7 @@ test('source health checks run with a ten source concurrency limit', async () =>
   assert.equal(maxActiveSearches, 10);
 });
 
-test('source health checks unselect failed sources for the current user', async () => {
+test('source health checks report failed sources without silently mutating selection, while explicit unselectFailedSources updates selection', async () => {
   const storage = new Map([
     ['selectedAPIs', JSON.stringify(['ok_source', 'failed_source', 'custom_0'])]
   ]);
@@ -591,9 +591,17 @@ test('source health checks unselect failed sources for the current user', async 
 
   const report = await sandbox.window.runSourceHealthCheck(['ok_source', 'failed_source', 'custom_0']);
 
+  // Diagnostics run reports failed sources without silently altering selectedAPIs
+  assert.deepEqual(JSON.parse(storage.get('selectedAPIs')), ['ok_source', 'failed_source', 'custom_0']);
+  assert.equal(checkboxState.get('api_failed_source').checked, true);
+  assert.deepEqual(Array.from(report.failedSourceIds), ['failed_source']);
+  assert.deepEqual(Array.from(report.disabledSourceIds), []);
+
+  // Explicit unselectFailedSources still removes failed sources cleanly
+  const removed = sandbox.window.unselectFailedSources(report.sources);
+  assert.deepEqual(Array.from(removed), ['failed_source']);
   assert.deepEqual(JSON.parse(storage.get('selectedAPIs')), ['ok_source', 'custom_0']);
   assert.equal(checkboxState.get('api_failed_source').checked, false);
-  assert.equal(report.disabledSourceIds.includes('failed_source'), true);
 });
 
 test('yellow content filter skips adult sources and adult-looking search results', async () => {
@@ -1301,15 +1309,16 @@ test('release metadata is bumped for this update', async () => {
 
   const changelog = await readProjectFile('CHANGELOG.md');
 
-  assert.equal(packageJson.version, '1.6.0');
-  assert.equal(lockJson.version, '1.6.0');
-  assert.equal(lockJson.packages[''].version, '1.6.0');
-  assert.match(config, /version:\s*'1\.6\.0'/);
-  assert.match(serviceWorker, /const APP_VERSION = '202612282119'/);
+  assert.equal(packageJson.version, '1.7.0');
+  assert.equal(lockJson.version, '1.7.0');
+  assert.equal(lockJson.packages[''].version, '1.7.0');
+  assert.match(config, /version:\s*'1\.7\.0'/);
+  assert.match(serviceWorker, /const APP_VERSION = '202612282135'/);
   assert.match(serviceWorker, /'\/js\/player-recommendations\.js'/);
   assert.match(serviceWorker, /'\/js\/mobile-fullscreen\.js'/);
   assert.match(serviceWorker, /'\/css\/theme\.css'/);
   assert.match(serviceWorker, /'\/js\/source-speed\.js'/);
+  assert.match(changelog, /## 1\.7\.0 - 2026-12-28[\s\S]*?零运行时依赖/);
   assert.match(changelog, /## 1\.6\.0 - 2026-12-28[\s\S]*?HttpOnly/);
   assert.match(changelog, /## 1\.5\.0 - 2026-12-28[\s\S]*?自动探测能用的资源站/);
   assert.match(changelog, /## 1\.4\.0 - 2026-12-28[\s\S]*?deploy-api/);

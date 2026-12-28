@@ -179,8 +179,13 @@
     }
 
     function applySelection(ids) {
-        if (typeof window.setSelectedApiIds === 'function') window.setSelectedApiIds(ids);
-        else write('selectedAPIs', ids);
+        const normalized = [...new Set(Array.from(ids || []))];
+        if (typeof window.setSelectedApiIds === 'function') {
+            window.setSelectedApiIds(normalized);
+            return;
+        }
+        write('selectedAPIs', normalized);
+        try { if (typeof selectedAPIs !== 'undefined' && Array.isArray(selectedAPIs)) selectedAPIs = [...normalized]; } catch { /* app.js not loaded */ }
     }
 
     function nameOf(id) {

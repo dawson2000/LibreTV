@@ -104,11 +104,11 @@ const notFeature = item => /解说|预告|花絮/.test(item.type_name || '');
 const cache = new Map();
 export const clearCache = () => cache.clear();
 
-async function querySource(source, params, fetchText) {
+async function querySource(source, params, fetchText, signal) {
   const url = `${SITES[source].api}?${new URLSearchParams({ ac: 'videolist', ...params })}`;
   const hit = cache.get(url);
   if (hit && hit.expires > Date.now()) return hit.list;
-  const { body } = await fetchText(url, { timeout: SOURCE_TIMEOUT, accept: 'application/json' });
+  const { body } = await fetchText(url, { timeout: SOURCE_TIMEOUT, accept: 'application/json', ...(signal ? { signal } : {}) });
   const data = JSON.parse(body);
   if (!Array.isArray(data?.list)) throw new Error('资源站返回的数据格式无效');
   const list = data.list.filter(item => item?.vod_id && !blocked(item)).map(item => ({ ...item, source }));
@@ -118,20 +118,37 @@ async function querySource(source, params, fetchText) {
   return list;
 }
 
-// 哪些资源站能连上，取决于服务器在哪里。返回能用的，按快慢排，每一家先排一个，同一家的镜像放后面当备用线路
-export async function probeSources(fetchText) {
+// 哪些资源站能连上，取决于服务器在哪里。按实测耗时从快到慢排，
+// 每一家先放最快的一个进 first，同一家的其余镜像放进 then 当备用线路。
+export async function probeSourceTiers(fetchText) {
   const usable = [];
   await Promise.all(Object.keys(SITES).map(async source => {
+    const started = performance.now();
     try {
-      if ((await querySource(source, { wd: '庆余年' }, fetchText)).length) usable.push(source);
+      if ((await querySource(source, { wd: '庆余年' }, fetchText)).length) {
+        usable.push({ source, ms: performance.now() - started });
+      }
     } catch { /* 连不上就不用 */ }
   }));
+  usable.sort((a, b) => a.ms - b.ms || a.source.localeCompare(b.source));
   const seen = new Set();
-  const firsts = usable.filter(source => {
+  const first = [];
+  const then = [];
+  for (const { source } of usable) {
     const family = SITES[source].family || source;
-    return !seen.has(family) && seen.add(family);
-  });
-  return [...firsts, ...usable.filter(source => !firsts.includes(source))];
+    if (!seen.has(family)) {
+      seen.add(family);
+      first.push(source);
+    } else {
+      then.push(source);
+    }
+  }
+  return { first, then };
+}
+
+export async function probeSources(fetchText) {
+  const { first, then } = await probeSourceTiers(fetchText);
+  return [...first, ...then];
 }
 
 export async function getItem(id, fetchText) {
@@ -145,6 +162,7 @@ const searchTerm = title => String(title).normalize('NFKC').replace(/\s*第\s*[\
 
 async function queryAll(codes, title, fetchText) {
   const wanted = normalizeTitle(title);
+  const controller = new AbortController();
   const items = [];
   let failed = 0;
   let finish;
@@ -152,15 +170,24 @@ async function queryAll(codes, title, fetchText) {
   let timer = null;
   const jobs = codes.map(async source => {
     try {
-      const list = (await querySource(source, { wd: searchTerm(title) }, fetchText)).filter(item => !notFeature(item));
-      items.push(...list);
-      if (!timer && list.some(item => normalizeTitle(item.vod_name) === wanted)) timer = setTimeout(finish, GRACE);
+      const list = (await querySource(source, { wd: searchTerm(title) }, fetchText, controller.signal)).filter(item => !notFeature(item));
+      if (!controller.signal.aborted) items.push(...list);
+      if (!timer && list.some(item => normalizeTitle(item.vod_name) === wanted)) {
+        timer = setTimeout(() => {
+          controller.abort();
+          finish();
+        }, GRACE);
+      }
     } catch {
-      failed++;
+      if (!controller.signal.aborted) failed++;
     }
   });
-  await Promise.race([Promise.all(jobs), early]);
-  clearTimeout(timer);
+  try {
+    await Promise.race([Promise.all(jobs), early]);
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
   return { items: [...items], failed };
 }
 

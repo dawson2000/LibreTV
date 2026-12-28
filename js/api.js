@@ -57,7 +57,8 @@ function extractPlayableEpisodes(videoDetail) {
 async function handleApiRequest(url) {
     const customApi = url.searchParams.get('customApi') || '';
     const customDetail = url.searchParams.get('customDetail') || '';
-    const source = url.searchParams.get('source') || 'heimuer';
+    const defaultSource = (window.DEFAULT_SELECTED_APIS && window.DEFAULT_SELECTED_APIS[0]) || Object.keys(window.API_SITES || {})[0] || '';
+    const source = url.searchParams.get('source') || defaultSource;
     
     try {
         if (url.pathname === '/api/search') {
@@ -130,7 +131,7 @@ async function handleApiRequest(url) {
         // 详情处理
         if (url.pathname === '/api/detail') {
             const id = url.searchParams.get('id');
-            const sourceCode = url.searchParams.get('source') || 'heimuer'; // 获取源代码
+            const sourceCode = url.searchParams.get('source') || defaultSource; // 获取源代码
             
             if (!id) {
                 throw new Error('缺少视频ID参数');

@@ -1,12 +1,12 @@
-import path from 'path';
-import express from 'express';
-import axios from 'axios';
-import cors from 'cors';
-import { fileURLToPath } from 'url';
-import fs from 'fs';
-import dns from 'dns';
-import { Transform } from 'stream';
-import dotenv from 'dotenv';
+import http from 'node:http';
+import https from 'node:https';
+import fs from 'node:fs';
+import path from 'node:path';
+import dns from 'node:dns';
+import net from 'node:net';
+import tls from 'node:tls';
+import zlib from 'node:zlib';
+import { fileURLToPath } from 'node:url';
 import { handleApi } from './server-api/api.mjs';
 import { isPrivateAddress } from './server-api/node-fetch.mjs';
 import {
@@ -21,11 +21,47 @@ import {
   renderEnvInjection
 } from './server-api/auth.mjs';
 
-dotenv.config();
-
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_REALPATH = fs.realpathSync(__dirname);
+
+// 零依赖最小 .env 加载器：忽略注释与空行，剥离成对引号，绝不覆盖已有 process.env 键
+function loadEnvFile(envPath) {
+  let content;
+  try {
+    content = fs.readFileSync(envPath, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return;
+    console.warn('读取 .env 失败:', error?.message || 'Unknown error');
+    return;
+  }
+
+  for (const rawLine of content.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const entry = trimmed.startsWith('export ') ? trimmed.slice(7).trim() : trimmed;
+    const eq = entry.indexOf('=');
+    if (eq <= 0) continue;
+    const key = entry.slice(0, eq).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    if (Object.hasOwn(process.env, key)) continue;
+
+    let value = entry.slice(eq + 1).trim();
+    if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+      value = value.slice(1, -1)
+        .replace(/\\n/g, '\n')
+        .replace(/\\r/g, '\r')
+        .replace(/\\t/g, '\t')
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, '\\');
+    } else if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
+      value = value.slice(1, -1);
+    }
+    process.env[key] = value;
+  }
+}
+
+loadEnvFile(path.join(__dirname, '.env'));
 
 function parseNonNegativeInt(raw, fallback) {
   const value = Number.parseInt(String(raw ?? ''), 10);
@@ -35,6 +71,36 @@ function parseNonNegativeInt(raw, fallback) {
 function parsePositiveInt(raw, fallback) {
   const value = Number.parseInt(String(raw ?? ''), 10);
   return Number.isInteger(value) && value > 0 ? value : fallback;
+}
+
+function parseTrustProxySetting(raw) {
+  const value = String(raw ?? '').trim().toLowerCase();
+  if (!value) return 'auto';
+  if (['1', 'true', 'yes', 'on'].includes(value)) return 'always';
+  if (['0', 'false', 'no', 'off'].includes(value)) return 'never';
+  return 'auto';
+}
+
+function parseCacheMaxAgeSeconds(raw, fallbackSeconds = 86400) {
+  const text = String(raw ?? '').trim().toLowerCase();
+  if (!text) return fallbackSeconds;
+  if (/^\d+$/.test(text)) {
+    const secs = Number(text);
+    return Number.isSafeInteger(secs) && secs >= 0 ? secs : fallbackSeconds;
+  }
+  const match = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d|w|y)$/.exec(text);
+  if (!match) return fallbackSeconds;
+  const amount = Number(match[1]);
+  const unitSeconds = {
+    ms: 0.001,
+    s: 1,
+    m: 60,
+    h: 3600,
+    d: 86400,
+    w: 604800,
+    y: 31557600
+  }[match[2]];
+  return Math.max(0, Math.floor(amount * unitSeconds));
 }
 
 const config = {
@@ -48,14 +114,39 @@ const config = {
   cacheMaxAge: process.env.CACHE_MAX_AGE || '1d',
   proxyRateLimit: parsePositiveInt(process.env.PROXY_RATE_LIMIT, 300),
   proxyMaxBytes: parsePositiveInt(process.env.PROXY_MAX_BYTES, 50 * 1024 * 1024),
+  trustProxy: parseTrustProxySetting(process.env.TRUST_PROXY),
   userAgent: process.env.USER_AGENT || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
   debug: process.env.DEBUG === 'true'
 };
+
+const CACHE_MAX_AGE_SECONDS = parseCacheMaxAgeSeconds(config.cacheMaxAge, 86400);
+const AUTH_BODY_LIMIT_BYTES = 4 * 1024;
+const API_FETCH_MAX_BYTES = 12 * 1024 * 1024;
+const MAX_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const SENSITIVE_QUERY_PARAM_RE = /^(?:x[-_]?)?(?:api[-_]?key|key|token|access[-_]?token|auth|authorization|secret|password|passwd|sig|signature)$/i;
 
 const canonicalHash = await resolvePasswordHash({
   password: config.password,
   passwordHash: config.passwordHash
 });
+
+function sanitizeUrlForLog(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username) parsed.username = '***';
+    if (parsed.password) parsed.password = '***';
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      if (SENSITIVE_QUERY_PARAM_RE.test(key)) {
+        parsed.searchParams.set(key, '***');
+      }
+    }
+    return parsed.href;
+  } catch {
+    return '[invalid-url]';
+  }
+}
 
 const log = (...args) => {
   if (config.debug) {
@@ -116,15 +207,34 @@ const proxyRateLimiter = createRateLimiter({
   max: config.proxyRateLimit
 });
 
+// 仅在显式开启 TRUST_PROXY 或来自本机回环反代连接时信任转发头，避免公网直连伪造
+function isTrustedProxy(req) {
+  if (config.trustProxy === 'always') return true;
+  if (config.trustProxy === 'never') return false;
+  const remote = String(req.socket?.remoteAddress || '').trim().toLowerCase();
+  return LOOPBACK_ADDRESSES.has(remote);
+}
+
 function getClientIp(req) {
-  const raw = String(req.ip || req.socket?.remoteAddress || 'unknown').trim();
+  if (isTrustedProxy(req)) {
+    const xff = String(req.headers['x-forwarded-for'] || '').trim();
+    if (xff) {
+      const parts = xff.split(',').map(part => part.trim()).filter(Boolean);
+      const rightmost = parts[parts.length - 1];
+      if (rightmost) return rightmost.startsWith('::ffff:') ? rightmost.slice(7) : rightmost;
+    }
+  }
+  const raw = String(req.socket?.remoteAddress || 'unknown').trim();
   return raw.startsWith('::ffff:') ? raw.slice(7) : raw;
 }
 
 function isSecureRequest(req) {
-  if (req.secure) return true;
-  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-  return proto === 'https';
+  if (req.socket?.encrypted) return true;
+  if (!isTrustedProxy(req)) return false;
+  const protoHeader = String(req.headers['x-forwarded-proto'] || '').trim();
+  if (!protoHeader) return false;
+  const parts = protoHeader.split(',').map(part => part.trim().toLowerCase()).filter(Boolean);
+  return parts[parts.length - 1] === 'https';
 }
 
 async function hasValidSession(req) {
@@ -135,108 +245,133 @@ async function hasValidSession(req) {
   return verifySessionToken(token, canonicalHash);
 }
 
-const app = express();
-app.disable('x-powered-by');
-app.set('trust proxy', 1);
-
-app.use((req, res, next) => {
+function applySecurityHeaders(res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('X-XSS-Protection', '1; mode=block');
-  next();
-});
+}
+
+function sendBody(req, res, statusCode, body, headers = {}) {
+  if (res.writableEnded || res.destroyed) return;
+  for (const [key, value] of Object.entries(headers)) {
+    if (value !== undefined) res.setHeader(key, value);
+  }
+  const buffer = Buffer.isBuffer(body) ? body : Buffer.from(String(body ?? ''), 'utf8');
+  if (!res.hasHeader('Content-Length')) {
+    res.setHeader('Content-Length', String(buffer.length));
+  }
+  res.statusCode = statusCode;
+  if (req.method === 'HEAD') {
+    res.end();
+  } else {
+    res.end(buffer);
+  }
+}
+
+function sendJson(req, res, statusCode, payload, headers = {}) {
+  sendBody(req, res, statusCode, JSON.stringify(payload), {
+    'Content-Type': 'application/json; charset=utf-8',
+    ...headers
+  });
+}
+
+function sendText(req, res, statusCode, text, headers = {}) {
+  sendBody(req, res, statusCode, text, {
+    'Content-Type': 'text/plain; charset=utf-8',
+    ...headers
+  });
+}
+
+function sendHtml(req, res, statusCode, html, headers = {}) {
+  sendBody(req, res, statusCode, html, {
+    'Content-Type': 'text/html; charset=utf-8',
+    ...headers
+  });
+}
 
 function renderPage(filePath) {
   const content = fs.readFileSync(filePath, 'utf8');
   return renderEnvInjection(content, { passwordConfigured: Boolean(canonicalHash) });
 }
 
-// 页面每次都向服务器确认，发版后不会拿到旧页面配新脚本
-function sendPage(res, content) {
-  res.setHeader('Cache-Control', 'no-cache');
-  res.send(content);
+function createHttpError(status, message) {
+  const err = new Error(message);
+  err.httpStatus = status;
+  return err;
 }
 
-app.get(['/', '/index.html', '/player.html', '/diagnostics.html'], (req, res) => {
-  try {
-    let filePath;
-    switch (req.path) {
-      case '/player.html':
-        filePath = path.join(__dirname, 'player.html');
-        break;
-      case '/diagnostics.html':
-        filePath = path.join(__dirname, 'diagnostics.html');
-        break;
-      default: // '/' 和 '/index.html'
-        filePath = path.join(__dirname, 'index.html');
-        break;
+function isJsonContentType(rawHeader) {
+  const mediaType = String(rawHeader || '').split(';')[0].trim().toLowerCase();
+  return mediaType === 'application/json' || /^application\/[a-z0-9.+-]+\+json$/.test(mediaType);
+}
+
+function readJsonBody(req, limitBytes = AUTH_BODY_LIMIT_BYTES) {
+  return new Promise((resolve, reject) => {
+    const rawLength = req.headers['content-length'];
+    if (rawLength !== undefined) {
+      const parsedLength = Number(rawLength);
+      if (Number.isFinite(parsedLength) && parsedLength > limitBytes) {
+        return reject(createHttpError(413, '请求体过大'));
+      }
     }
 
-    const content = renderPage(filePath);
-    sendPage(res, content);
-  } catch (error) {
-    console.error('页面渲染错误:', error.message);
-    res.status(500).send('读取静态页面失败');
-  }
-});
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
 
-app.get('/s=:keyword', (req, res) => {
-  try {
-    const filePath = path.join(__dirname, 'index.html');
-    const content = renderPage(filePath);
-    sendPage(res, content);
-  } catch (error) {
-    console.error('搜索页面渲染错误:', error.message);
-    res.status(500).send('读取静态页面失败');
-  }
-});
+    const cleanup = () => {
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('error', onError);
+      req.removeListener('aborted', onAborted);
+    };
 
-// 会话鉴权接口：使用 HttpOnly Cookie，绝不向页面注入密码或哈希
-const authJsonParser = express.json({ limit: '4kb' });
+    const fail = err => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
 
-app.get('/api/auth/status', async (req, res) => {
-  res.setHeader('Cache-Control', 'no-store');
-  const configured = Boolean(canonicalHash);
-  const authenticated = configured ? await hasValidSession(req) : false;
-  res.status(200).json({ configured, authenticated });
-});
+    const onData = chunk => {
+      totalBytes += chunk.length;
+      if (totalBytes > limitBytes) {
+        req.pause();
+        fail(createHttpError(413, '请求体过大'));
+        return;
+      }
+      chunks.push(chunk);
+    };
 
-app.post('/api/auth/login', authJsonParser, async (req, res) => {
-  res.setHeader('Cache-Control', 'no-store');
-  if (!canonicalHash) {
-    return res.status(503).json({ ok: false, error: '服务器未配置访问密码' });
-  }
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const rawText = Buffer.concat(chunks).toString('utf8').trim();
+      if (!rawText) {
+        return reject(createHttpError(400, '无效的请求体'));
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        return reject(createHttpError(400, '无效的请求体'));
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return reject(createHttpError(400, '无效的请求体'));
+      }
+      resolve(parsed);
+    };
 
-  const clientIp = getClientIp(req);
-  const limitState = loginFailureLimiter.check(clientIp);
-  if (limitState.blocked) {
-    res.setHeader('Retry-After', String(limitState.retryAfter));
-    return res.status(429).json({ ok: false, error: '登录尝试过于频繁，请稍后再试' });
-  }
+    const onError = () => fail(createHttpError(400, '无效的请求体'));
+    const onAborted = () => fail(createHttpError(400, '请求已中断'));
 
-  const body = req.body && typeof req.body === 'object' ? req.body : {};
-  const password = typeof body.password === 'string' ? body.password : '';
-  const hash = typeof body.hash === 'string' ? body.hash : '';
-
-  const valid = await verifyPasswordInput({ password, hash }, canonicalHash);
-  if (!valid) {
-    loginFailureLimiter.record(clientIp);
-    return res.status(401).json({ ok: false, error: '密码错误' });
-  }
-
-  loginFailureLimiter.reset(clientIp);
-  const token = await createSessionToken(canonicalHash);
-  res.setHeader('Set-Cookie', buildSetCookieHeader(token, { secure: isSecureRequest(req) }));
-  return res.status(200).json({ ok: true });
-});
-
-app.post('/api/auth/logout', (req, res) => {
-  res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Set-Cookie', buildClearCookieHeader({ secure: isSecureRequest(req) }));
-  res.status(200).json({ ok: true });
-});
-
-const usesEnvProxy = Boolean(process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy);
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+  });
+}
 
 function createSsrfError(message) {
   const err = new Error(message);
@@ -250,6 +385,15 @@ function isSsrfError(error, depth = 0) {
   if (error.cause && isSsrfError(error.cause, depth + 1)) return true;
   if (Array.isArray(error.errors) && error.errors.some(item => isSsrfError(item, depth + 1))) return true;
   return false;
+}
+
+function isAbortError(error, signal) {
+  return Boolean(
+    signal?.aborted ||
+    error?.name === 'AbortError' ||
+    error?.code === 'ABORT_ERR' ||
+    error?.code === 'ERR_CANCELED'
+  );
 }
 
 // 每次建立连接（包括跳转后的地址）都检查解析出的 IP，域名指向内网或跳转到内网都会被拒绝
@@ -266,39 +410,6 @@ function safeLookup(hostname, options, callback) {
     if (options.all) return callback(null, addresses);
     return callback(null, addresses[0].address, addresses[0].family);
   });
-}
-
-// 代理返回的内容出现在本站域名下：上游网页或脚本不能在这里运行，也不能写 Cookie、注册
-// Service Worker。网页 / 脚本类内容改成纯文本（前端用 fetch 读取不受影响），并统一加上沙箱。
-const DROPPED_PROXY_HEADERS = new Set([
-  'set-cookie', 'service-worker-allowed', 'clear-site-data', 'refresh', 'link',
-  'content-security-policy', 'x-frame-options', 'access-control-allow-origin',
-  'access-control-allow-credentials',
-  // 上游压缩过的内容已被解压、改成分块传输，原来的长度与编码不再适用
-  'content-length', 'content-encoding', 'transfer-encoding', 'connection', 'keep-alive'
-]);
-
-function proxyResponseHeaders(upstreamHeaders) {
-  const extra = (process.env.FILTERED_HEADERS || '').split(',').map(name => name.trim().toLowerCase()).filter(Boolean);
-  const headers = {};
-  for (const [key, value] of Object.entries(upstreamHeaders || {})) {
-    const lowerKey = key.toLowerCase();
-    if (DROPPED_PROXY_HEADERS.has(lowerKey) || extra.includes(lowerKey) || value === undefined) continue;
-    headers[lowerKey] = value;
-  }
-  const contentType = String(headers['content-type'] || '');
-  if (/html|xml|javascript|ecmascript/i.test(contentType) && !/svg/i.test(contentType)) {
-    headers['content-type'] = 'text/plain; charset=utf-8';
-  }
-  headers['x-content-type-options'] = 'nosniff';
-  headers['content-security-policy'] = "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'";
-  if (config.corsOrigin) {
-    headers['access-control-allow-origin'] = config.corsOrigin;
-    if (config.corsOrigin !== '*') {
-      headers['vary'] = headers['vary'] ? `${headers['vary']}, Origin` : 'Origin';
-    }
-  }
-  return headers;
 }
 
 function isValidUrl(urlString) {
@@ -342,115 +453,762 @@ function getTargetReferer(targetUrl) {
   return `${target.origin}/`;
 }
 
-function shouldRetryProxyError(error, signal) {
+function shouldBypassProxy(hostname) {
+  const raw = process.env.NO_PROXY || process.env.no_proxy || '';
+  if (!raw) return false;
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  for (const entry of raw.split(',')) {
+    const item = entry.trim().toLowerCase();
+    if (!item) continue;
+    if (item === '*') return true;
+    const normalized = item.startsWith('.') ? item.slice(1) : item;
+    if (host === normalized || host.endsWith(`.${normalized}`)) return true;
+  }
+  return false;
+}
+
+function getEnvProxyUrl(targetUrl) {
+  if (shouldBypassProxy(targetUrl.hostname)) return null;
+  const raw = targetUrl.protocol === 'https:'
+    ? (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy)
+    : (process.env.HTTP_PROXY || process.env.http_proxy);
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildProxyAuthHeader(proxyUrl) {
+  if (!proxyUrl.username && !proxyUrl.password) return null;
+  const user = decodeURIComponent(proxyUrl.username || '');
+  const pass = decodeURIComponent(proxyUrl.password || '');
+  return `Basic ${Buffer.from(`${user}:${pass}`, 'utf8').toString('base64')}`;
+}
+
+function createCombinedSignal(timeoutMs, externalSignal) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!externalSignal) {
+    return { signal: timeoutSignal, cleanup() {} };
+  }
+  if (typeof AbortSignal.any === 'function') {
+    return { signal: AbortSignal.any([externalSignal, timeoutSignal]), cleanup() {} };
+  }
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(externalSignal.reason);
+  const onTimeout = () => controller.abort(timeoutSignal.reason);
+  if (externalSignal.aborted) {
+    controller.abort(externalSignal.reason);
+  } else {
+    externalSignal.addEventListener('abort', onAbort, { once: true });
+    timeoutSignal.addEventListener('abort', onTimeout, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    cleanup() {
+      externalSignal.removeEventListener('abort', onAbort);
+      timeoutSignal.removeEventListener('abort', onTimeout);
+    }
+  };
+}
+
+function createDecompressPipeline(rawEncoding) {
+  const encodings = String(rawEncoding || '')
+    .split(',')
+    .map(part => part.trim().toLowerCase())
+    .filter(part => part && part !== 'identity');
+  if (encodings.length === 0) return { decoders: [], unsupported: false };
+
+  const decoders = [];
+  for (let i = encodings.length - 1; i >= 0; i--) {
+    const enc = encodings[i];
+    if (enc === 'gzip' || enc === 'x-gzip') {
+      decoders.push(zlib.createGunzip());
+    } else if (enc === 'deflate') {
+      decoders.push(zlib.createInflate());
+    } else if (enc === 'br') {
+      decoders.push(zlib.createBrotliDecompress());
+    } else {
+      for (const decoder of decoders) decoder.destroy();
+      return { decoders: [], unsupported: true };
+    }
+  }
+  return { decoders, unsupported: false };
+}
+
+function openSingleUpstreamRequest(targetUrl, { headers, timeout, signal, registerCleanup }) {
+  return new Promise((resolve, reject) => {
+    if (!isValidUrl(targetUrl.href)) {
+      return reject(createSsrfError('不允许的地址'));
+    }
+    if (signal?.aborted) {
+      return reject(Object.assign(new Error('请求已取消'), { name: 'AbortError', code: 'ERR_CANCELED' }));
+    }
+
+    const proxyUrl = getEnvProxyUrl(targetUrl);
+    let settled = false;
+    let activeReq = null;
+    let tunnelReq = null;
+    let tunnelSocket = null;
+
+    const destroyTransport = () => {
+      if (activeReq && !activeReq.destroyed) activeReq.destroy();
+      if (tunnelReq && !tunnelReq.destroyed) tunnelReq.destroy();
+      if (tunnelSocket && !tunnelSocket.destroyed) tunnelSocket.destroy();
+    };
+
+    const onAbort = () => {
+      destroyTransport();
+      fail(Object.assign(new Error('请求已取消'), { name: 'AbortError', code: 'ERR_CANCELED' }));
+    };
+
+    const finish = fn => {
+      if (settled) return;
+      settled = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      fn();
+    };
+
+    const fail = err => finish(() => reject(err));
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const attachRequestHandlers = req => {
+      activeReq = req;
+      if (typeof registerCleanup === 'function') {
+        registerCleanup(destroyTransport);
+      }
+      req.setTimeout(timeout, () => {
+        req.destroy(Object.assign(new Error(`timeout of ${timeout}ms exceeded`), { code: 'ETIMEDOUT' }));
+      });
+      req.on('error', fail);
+    };
+
+    const handleResponse = response => {
+      finish(() => resolve({ request: activeReq, response, destroyTransport }));
+    };
+
+    // 通过 HTTP(S)_PROXY 出站时目标由代理解析，这里仍已校验目标 URL 与每一跳重定向地址
+    if (proxyUrl) {
+      const proxyAuth = buildProxyAuthHeader(proxyUrl);
+      const proxyTransport = proxyUrl.protocol === 'https:' ? https : http;
+      const proxyPort = Number(proxyUrl.port) || (proxyUrl.protocol === 'https:' ? 443 : 80);
+      const proxyHost = proxyUrl.hostname.replace(/^\[|\]$/g, '');
+
+      if (targetUrl.protocol === 'http:') {
+        const reqHeaders = { ...headers, Host: targetUrl.host };
+        if (proxyAuth) reqHeaders['Proxy-Authorization'] = proxyAuth;
+        const req = proxyTransport.request({
+          protocol: proxyUrl.protocol,
+          hostname: proxyHost,
+          port: proxyPort,
+          method: 'GET',
+          path: targetUrl.href,
+          headers: reqHeaders
+        }, handleResponse);
+        attachRequestHandlers(req);
+        req.end();
+        return;
+      }
+
+      // HTTPS 目标经 HTTP(S) 代理走 CONNECT 隧道
+      const connectPort = Number(targetUrl.port) || 443;
+      const connectAuthority = `${targetUrl.hostname}:${connectPort}`;
+      const connectHeaders = { Host: connectAuthority };
+      if (proxyAuth) connectHeaders['Proxy-Authorization'] = proxyAuth;
+
+      tunnelReq = proxyTransport.request({
+        protocol: proxyUrl.protocol,
+        hostname: proxyHost,
+        port: proxyPort,
+        method: 'CONNECT',
+        path: connectAuthority,
+        headers: connectHeaders
+      });
+      tunnelReq.setTimeout(timeout, () => {
+        tunnelReq.destroy(Object.assign(new Error(`timeout of ${timeout}ms exceeded`), { code: 'ETIMEDOUT' }));
+      });
+      tunnelReq.on('error', fail);
+      tunnelReq.on('connect', (connectRes, socket) => {
+        tunnelSocket = socket;
+        socket.on('error', fail);
+        if (settled || signal?.aborted) {
+          socket.destroy();
+          return;
+        }
+        if (connectRes.statusCode !== 200) {
+          socket.destroy();
+          return fail(new Error(`代理隧道建立失败: HTTP ${connectRes.statusCode}`));
+        }
+        const targetHost = targetUrl.hostname.replace(/^\[|\]$/g, '');
+        const req = https.request({
+          hostname: targetHost,
+          port: connectPort,
+          method: 'GET',
+          path: `${targetUrl.pathname}${targetUrl.search}`,
+          headers: { ...headers, Host: targetUrl.host },
+          agent: false,
+          createConnection: () => tls.connect({
+            socket,
+            ...(net.isIP(targetHost) ? {} : { servername: targetHost })
+          })
+        }, handleResponse);
+        attachRequestHandlers(req);
+        req.end();
+      });
+      tunnelReq.end();
+      return;
+    }
+
+    const transport = targetUrl.protocol === 'https:' ? https : http;
+    const req = transport.request(targetUrl, {
+      method: 'GET',
+      headers,
+      lookup: safeLookup
+    }, handleResponse);
+    attachRequestHandlers(req);
+    req.end();
+  });
+}
+
+async function fetchUpstreamWithRedirects(initialUrl, { headersBuilder, timeout, signal, registerCleanup }) {
+  let currentUrl;
+  try {
+    currentUrl = new URL(initialUrl);
+  } catch {
+    throw createSsrfError('无效的 URL');
+  }
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    if (!isValidUrl(currentUrl.href)) {
+      throw createSsrfError(hop === 0 ? '无效的 URL' : '跳转到了不允许的地址');
+    }
+
+    const result = await openSingleUpstreamRequest(currentUrl, {
+      headers: headersBuilder(currentUrl),
+      timeout,
+      signal,
+      registerCleanup
+    });
+
+    const { response, destroyTransport } = result;
+    const statusCode = Number(response.statusCode) || 0;
+    const rawLocation = response.headers?.location;
+
+    if (REDIRECT_STATUSES.has(statusCode) && rawLocation) {
+      response.resume();
+      response.destroy();
+      destroyTransport();
+
+      if (hop >= MAX_REDIRECTS) {
+        throw new Error('跳转次数过多');
+      }
+
+      const location = Array.isArray(rawLocation) ? rawLocation[0] : rawLocation;
+      let nextUrl;
+      try {
+        nextUrl = new URL(location, currentUrl);
+      } catch {
+        throw new Error('无效的重定向地址');
+      }
+      if (!isValidUrl(nextUrl.href)) {
+        throw createSsrfError('跳转到了不允许的地址');
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    return { ...result, finalUrl: currentUrl.href, statusCode };
+  }
+
+  throw new Error('跳转次数过多');
+}
+
+// 代理返回的内容出现在本站域名下：上游网页或脚本不能在这里运行，也不能写 Cookie、注册
+// Service Worker。网页 / 脚本类内容改成纯文本（前端用 fetch 读取不受影响），并统一加上沙箱。
+const DROPPED_PROXY_HEADERS = new Set([
+  'set-cookie', 'service-worker-allowed', 'clear-site-data', 'refresh', 'link',
+  'content-security-policy', 'x-frame-options', 'access-control-allow-origin',
+  'access-control-allow-credentials',
+  // 上游压缩过的内容已被解压、改成分块传输，原来的长度与编码不再适用
+  'content-length', 'content-encoding', 'transfer-encoding', 'connection', 'keep-alive'
+]);
+
+function proxyResponseHeaders(upstreamHeaders) {
+  const extra = (process.env.FILTERED_HEADERS || '').split(',').map(name => name.trim().toLowerCase()).filter(Boolean);
+  const headers = {};
+  for (const [key, value] of Object.entries(upstreamHeaders || {})) {
+    const lowerKey = key.toLowerCase();
+    if (DROPPED_PROXY_HEADERS.has(lowerKey) || extra.includes(lowerKey) || value === undefined) continue;
+    headers[lowerKey] = value;
+  }
+  const contentType = String(headers['content-type'] || '');
+  if (/html|xml|javascript|ecmascript/i.test(contentType) && !/svg/i.test(contentType)) {
+    headers['content-type'] = 'text/plain; charset=utf-8';
+  }
+  headers['x-content-type-options'] = 'nosniff';
+  headers['content-security-policy'] = "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'";
+  if (config.corsOrigin) {
+    headers['access-control-allow-origin'] = config.corsOrigin;
+    if (config.corsOrigin !== '*') {
+      headers['vary'] = headers['vary'] ? `${headers['vary']}, Origin` : 'Origin';
+    }
+  }
+  return headers;
+}
+
+function shouldRetryProxyError(error, statusCode, signal) {
   if (signal?.aborted) return false;
-  if (axios.isCancel(error) || error?.code === 'ERR_CANCELED') return false;
+  if (isAbortError(error, signal)) return false;
   if (isSsrfError(error)) return false;
-  if (error?.response) {
-    const status = Number(error.response.status);
-    return status >= 500 && status < 600;
+  if (Number.isInteger(statusCode) && statusCode > 0) {
+    return statusCode >= 500 && statusCode < 600;
   }
   return true;
 }
 
-function streamUpstreamResponse(upstreamResponse, { res, controller, probe, isDisconnected, registerCleanup }) {
-  const upstreamStream = upstreamResponse.data;
-  if (typeof registerCleanup === 'function') {
-    registerCleanup(() => {
-      if (upstreamStream && !upstreamStream.destroyed) upstreamStream.destroy();
-    });
+function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisconnected, registerCleanup }) {
+  const { response: upstreamRes, destroyTransport, statusCode } = upstream;
+  const { decoders, unsupported } = createDecompressPipeline(upstreamRes.headers?.['content-encoding']);
+
+  let activeStream = upstreamRes;
+  for (const decoder of decoders) {
+    activeStream = activeStream.pipe(decoder);
   }
 
+  let finished = false;
+  let headersWritten = false;
+  let exceeded = false;
+  let streamedBytes = 0;
+
+  const destroyAll = () => {
+    for (const decoder of decoders) {
+      if (!decoder.destroyed) decoder.destroy();
+    }
+    if (!upstreamRes.destroyed) upstreamRes.destroy();
+    destroyTransport();
+  };
+
+  registerCleanup(destroyAll);
+
   if (isDisconnected() || controller.signal.aborted) {
-    upstreamStream?.destroy?.();
+    destroyAll();
     return;
   }
 
-  const declaredLength = Number(upstreamResponse.headers?.['content-length']);
-  if (Number.isFinite(declaredLength) && declaredLength > config.proxyMaxBytes) {
+  if (unsupported) {
+    finished = true;
     controller.abort();
-    upstreamStream?.destroy?.();
+    destroyAll();
     if (!res.headersSent) {
-      res.status(413).set('Cache-Control', 'no-store').send('响应内容超过大小限制');
-    } else {
+      sendText(req, res, 502, '不支持的内容编码');
+    } else if (!res.destroyed) {
       res.destroy();
     }
     return;
   }
 
-  const headers = proxyResponseHeaders(upstreamResponse.headers);
-  if (probe) headers['cache-control'] = 'no-store';
-  res.status(upstreamResponse.status || 500);
-  res.set(headers);
+  const declaredLength = Number(upstreamRes.headers?.['content-length']);
+  if (Number.isFinite(declaredLength) && declaredLength > config.proxyMaxBytes) {
+    finished = true;
+    controller.abort();
+    destroyAll();
+    if (!res.headersSent) {
+      sendText(req, res, 413, '响应内容超过大小限制', { 'Cache-Control': 'no-store' });
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+    return;
+  }
 
-  if (!upstreamStream || typeof upstreamStream.pipe !== 'function') {
+  const headers = proxyResponseHeaders(upstreamRes.headers);
+  if (probe) headers['cache-control'] = 'no-store';
+
+  const writeResponseHeaders = () => {
+    if (headersWritten || res.headersSent) return;
+    headersWritten = true;
+    for (const [key, value] of Object.entries(headers)) {
+      res.setHeader(key, value);
+    }
+    res.writeHead(statusCode || 500);
+  };
+
+  const handleExceed = () => {
+    if (finished) return;
+    finished = true;
+    exceeded = true;
+    controller.abort();
+    destroyAll();
+    // 首包即超限时尚未写头，确保完整返回 413 且后续上游 error 事件不会中途销毁连接
+    if (!res.headersSent) {
+      sendText(req, res, 413, '响应内容超过大小限制', { 'Cache-Control': 'no-store' });
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+  };
+
+  const handleStreamError = () => {
+    if (finished || exceeded) return;
+    finished = true;
+    controller.abort();
+    destroyAll();
+    if (isDisconnected()) return;
+    if (!res.headersSent) {
+      sendText(req, res, 502, '上游响应流中断');
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+  };
+
+  upstreamRes.on('error', handleStreamError);
+  for (const decoder of decoders) {
+    decoder.on('error', handleStreamError);
+  }
+  activeStream.on('error', handleStreamError);
+
+  res.on('error', () => {
+    if (finished) return;
+    finished = true;
+    controller.abort();
+    destroyAll();
+  });
+
+  if (req.method === 'HEAD') {
+    finished = true;
+    writeResponseHeaders();
+    res.end();
+    destroyAll();
+    return;
+  }
+
+  const onDrain = () => {
+    if (!finished && !isDisconnected()) {
+      activeStream.resume();
+    }
+  };
+
+  activeStream.on('data', chunk => {
+    if (finished || isDisconnected() || controller.signal.aborted) {
+      destroyAll();
+      return;
+    }
+    streamedBytes += chunk.length;
+    if (streamedBytes > config.proxyMaxBytes) {
+      handleExceed();
+      return;
+    }
+    writeResponseHeaders();
+    if (!res.write(chunk)) {
+      activeStream.pause();
+      res.once('drain', onDrain);
+    }
+  });
+
+  activeStream.on('end', () => {
+    if (finished || exceeded || isDisconnected()) return;
+    finished = true;
+    res.removeListener('drain', onDrain);
+    writeResponseHeaders();
+    res.end();
+  });
+}
+
+// 点播 API 取资源站数据用：拒绝内网地址与跳转，12 MiB 上限，仅在调用方显式传入时携带 Referer
+async function fetchText(url, { timeout, accept = '*/*', referer, signal: externalSignal } = {}) {
+  const effectiveTimeout = parsePositiveInt(timeout, config.timeout);
+  const { signal, cleanup: cleanupSignal } = createCombinedSignal(effectiveTimeout, externalSignal);
+  const cleanups = [];
+  const registerCleanup = fn => cleanups.push(fn);
+
+  try {
+    if (!isValidUrl(url)) throw createSsrfError('无效的 URL');
+
+    const upstream = await fetchUpstreamWithRedirects(url, {
+      headersBuilder: () => {
+        const headers = {
+          'User-Agent': config.userAgent,
+          Accept: accept,
+          'Accept-Encoding': 'gzip, deflate, br'
+        };
+        if (referer) headers.Referer = referer;
+        return headers;
+      },
+      timeout: effectiveTimeout,
+      signal,
+      registerCleanup
+    });
+
+    const { response, destroyTransport, statusCode, finalUrl } = upstream;
+    if (statusCode !== 200) {
+      response.resume();
+      destroyTransport();
+      throw new Error(`HTTP ${statusCode}`);
+    }
+
+    const declaredLength = Number(response.headers?.['content-length']);
+    if (Number.isFinite(declaredLength) && declaredLength > API_FETCH_MAX_BYTES) {
+      response.destroy();
+      destroyTransport();
+      throw new Error('内容过大');
+    }
+
+    const { decoders, unsupported } = createDecompressPipeline(response.headers?.['content-encoding']);
+    if (unsupported) {
+      response.destroy();
+      destroyTransport();
+      throw new Error('不支持的内容编码');
+    }
+    let stream = response;
+    for (const decoder of decoders) {
+      stream = stream.pipe(decoder);
+    }
+
+    const body = await new Promise((resolve, reject) => {
+      const chunks = [];
+      let size = 0;
+      let settled = false;
+
+      const destroyAll = () => {
+        for (const decoder of decoders) {
+          if (!decoder.destroyed) decoder.destroy();
+        }
+        if (!response.destroyed) response.destroy();
+        destroyTransport();
+      };
+
+      const onAbort = () => fail(signal.reason || new Error('请求已取消'));
+      const fail = err => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        destroyAll();
+        reject(err);
+      };
+
+      signal.addEventListener('abort', onAbort, { once: true });
+      response.on('error', fail);
+      for (const decoder of decoders) decoder.on('error', fail);
+      stream.on('error', fail);
+
+      stream.on('data', chunk => {
+        size += chunk.length;
+        if (size > API_FETCH_MAX_BYTES) {
+          fail(new Error('内容过大'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+
+      stream.on('end', () => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(Buffer.concat(chunks).toString('utf8'));
+      });
+    });
+
+    return { body, url: finalUrl };
+  } finally {
+    cleanupSignal();
+    for (const fn of cleanups.splice(0)) {
+      fn();
+    }
+  }
+}
+
+// 严格静态资源白名单：仅允许显式公开的目录与根文件，拒绝路径穿越、点文件及服务端源码/配置。
+const ALLOWED_STATIC_DIRS = new Set(['css', 'js', 'libs', 'image', 'download']);
+const LONG_CACHE_DIRS = new Set(['libs', 'image']);
+const ALLOWED_ROOT_FILES = new Set([
+  'about.html',
+  'cast.html',
+  'watch.html',
+  'offline.html',
+  'manifest.json',
+  'service-worker.js',
+  'robots.txt',
+  'VERSION.txt'
+]);
+
+const MIME_TYPES = {
+  '.apk': 'application/vnd.android.package-archive',
+  '.css': 'text/css; charset=utf-8',
+  '.gif': 'image/gif',
+  '.html': 'text/html; charset=utf-8',
+  '.ico': 'image/x-icon',
+  '.jpeg': 'image/jpeg',
+  '.jpg': 'image/jpeg',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.txt': 'text/plain; charset=utf-8',
+  '.webp': 'image/webp',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2'
+};
+
+function getContentType(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  return MIME_TYPES[ext] || 'application/octet-stream';
+}
+
+const STATIC_DIR_REALPATHS = new Map();
+for (const dir of ALLOWED_STATIC_DIRS) {
+  const fullDir = path.join(__dirname, dir);
+  if (fs.existsSync(fullDir)) {
+    STATIC_DIR_REALPATHS.set(dir, fs.realpathSync(fullDir));
+  }
+}
+
+function serveStaticFile(req, res, realFile, cacheControl) {
+  let stat;
+  try {
+    stat = fs.statSync(realFile);
+    if (!stat.isFile()) {
+      sendText(req, res, 404, '页面未找到');
+      return;
+    }
+  } catch {
+    sendText(req, res, 404, '页面未找到');
+    return;
+  }
+
+  res.setHeader('Content-Type', getContentType(realFile));
+  res.setHeader('Content-Length', String(stat.size));
+  res.setHeader('Cache-Control', cacheControl);
+  res.setHeader('Last-Modified', stat.mtime.toUTCString());
+  res.statusCode = 200;
+
+  if (req.method === 'HEAD') {
     res.end();
     return;
   }
 
-  let streamedBytes = 0;
-  let exceeded = false;
-
-  const limiter = new Transform({
-    transform(chunk, _encoding, callback) {
-      streamedBytes += chunk.length;
-      if (streamedBytes > config.proxyMaxBytes) {
-        exceeded = true;
-        controller.abort();
-        upstreamStream.destroy();
-        callback(new Error('PROXY_MAX_BYTES_EXCEEDED'));
-        return;
-      }
-      callback(null, chunk);
+  const stream = fs.createReadStream(realFile);
+  res.on('close', () => {
+    if (!stream.destroyed) stream.destroy();
+  });
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      sendText(req, res, 404, '页面未找到');
+    } else if (!res.destroyed) {
+      res.destroy();
     }
   });
-
-  if (typeof registerCleanup === 'function') {
-    registerCleanup(() => {
-      limiter.unpipe(res);
-      if (!limiter.destroyed) limiter.destroy();
-    });
-  }
-
-  let handledError = false;
-  const handleStreamError = () => {
-    if (handledError) return;
-    handledError = true;
-    controller.abort();
-    limiter.unpipe(res);
-    if (!upstreamStream.destroyed) upstreamStream.destroy();
-    if (!limiter.destroyed) limiter.destroy();
-    if (exceeded) {
-      if (!res.headersSent) {
-        res.status(413).set('Cache-Control', 'no-store').send('响应内容超过大小限制');
-      } else if (!res.destroyed) {
-        res.destroy();
-      }
-      return;
-    }
-    if (!isDisconnected()) {
-      if (!res.headersSent) {
-        res.status(502).send('上游响应流中断');
-      } else if (!res.destroyed) {
-        res.destroy();
-      }
-    }
-  };
-
-  upstreamStream.on('error', handleStreamError);
-  limiter.on('error', handleStreamError);
-  res.on('error', () => {
-    handledError = true;
-    controller.abort();
-    limiter.unpipe(res);
-    if (!upstreamStream.destroyed) upstreamStream.destroy();
-    if (!limiter.destroyed) limiter.destroy();
-  });
-
-  upstreamStream.pipe(limiter).pipe(res);
+  stream.pipe(res);
 }
 
-app.get('/proxy/:encodedUrl', async (req, res) => {
+function tryServeAllowlistedStatic(req, res, rawPathname) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return false;
+
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(rawPathname);
+  } catch {
+    sendText(req, res, 404, '页面未找到');
+    return true;
+  }
+
+  if (!decodedPath || decodedPath.includes('\0') || decodedPath.includes('\\')) {
+    sendText(req, res, 404, '页面未找到');
+    return true;
+  }
+
+  const segments = decodedPath.split('/').filter(Boolean);
+  if (segments.length === 0) return false;
+
+  // 拒绝任何点文件或相对路径段（. / .. / .git / .env 等）
+  if (segments.some(seg => seg.startsWith('.'))) {
+    sendText(req, res, 404, '页面未找到');
+    return true;
+  }
+
+  // 显式允许的根目录文件
+  if (segments.length === 1 && decodedPath === `/${segments[0]}` && ALLOWED_ROOT_FILES.has(segments[0])) {
+    const candidate = path.resolve(__dirname, segments[0]);
+    if (path.dirname(candidate) !== __dirname) {
+      sendText(req, res, 404, '页面未找到');
+      return true;
+    }
+    let realFile;
+    try {
+      const stat = fs.statSync(candidate);
+      if (!stat.isFile()) {
+        sendText(req, res, 404, '页面未找到');
+        return true;
+      }
+      realFile = fs.realpathSync(candidate);
+    } catch {
+      sendText(req, res, 404, '页面未找到');
+      return true;
+    }
+    if (path.dirname(realFile) !== ROOT_REALPATH || !ALLOWED_ROOT_FILES.has(path.basename(realFile))) {
+      sendText(req, res, 404, '页面未找到');
+      return true;
+    }
+    serveStaticFile(req, res, realFile, 'no-cache');
+    return true;
+  }
+
+  // 显式允许的静态子目录
+  const topDir = segments[0];
+  if (segments.length >= 2 && ALLOWED_STATIC_DIRS.has(topDir)) {
+    const realBase = STATIC_DIR_REALPATHS.get(topDir);
+    if (!realBase) {
+      sendText(req, res, 404, '页面未找到');
+      return true;
+    }
+    const subPath = segments.slice(1).join('/');
+    const candidate = path.resolve(realBase, subPath);
+    if (!candidate.startsWith(realBase + path.sep)) {
+      sendText(req, res, 404, '页面未找到');
+      return true;
+    }
+    let realFile;
+    try {
+      const stat = fs.statSync(candidate);
+      if (!stat.isFile()) {
+        sendText(req, res, 404, '页面未找到');
+        return true;
+      }
+      realFile = fs.realpathSync(candidate);
+    } catch {
+      sendText(req, res, 404, '页面未找到');
+      return true;
+    }
+    if (!realFile.startsWith(realBase + path.sep)) {
+      sendText(req, res, 404, '页面未找到');
+      return true;
+    }
+    const safeRelPath = path.relative(realBase, realFile).split(path.sep).join('/');
+    if (!safeRelPath || safeRelPath.startsWith('..') || safeRelPath.split('/').some(seg => seg.startsWith('.'))) {
+      sendText(req, res, 404, '页面未找到');
+      return true;
+    }
+
+    const cacheControl = LONG_CACHE_DIRS.has(topDir)
+      ? `public, max-age=${CACHE_MAX_AGE_SECONDS}`
+      : 'no-cache';
+    serveStaticFile(req, res, realFile, cacheControl);
+    return true;
+  }
+
+  return false;
+}
+
+async function handleProxyRoute(req, res, rawPathname, searchParams) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    sendText(req, res, 405, '不支持的请求方法', { Allow: 'GET, HEAD' });
+    return;
+  }
+
   const controller = new AbortController();
   const cleanups = [];
   let clientDisconnected = false;
@@ -473,6 +1231,8 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
   };
 
   const onResClose = () => {
+    req.removeListener('aborted', abortUpstream);
+    res.removeListener('close', onResClose);
     if (!res.writableEnded) {
       abortUpstream();
     }
@@ -484,82 +1244,103 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
   try {
     // 严格校验 HttpOnly 会话 Cookie（移除 ?auth= 查询参数鉴权）
     if (!(await hasValidSession(req))) {
-      return res.status(401).set('Cache-Control', 'no-store').json({
+      sendJson(req, res, 401, {
         success: false,
         error: '代理访问未授权：请先登录'
-      });
+      }, { 'Cache-Control': 'no-store' });
+      return;
     }
 
     // 单 IP 代理频率限制
     const clientIp = getClientIp(req);
     const rateState = proxyRateLimiter.consume(clientIp);
     if (rateState.blocked) {
-      res.setHeader('Retry-After', String(rateState.retryAfter));
-      return res.status(429).set('Cache-Control', 'no-store').json({
+      sendJson(req, res, 429, {
         success: false,
         error: '代理请求过于频繁，请稍后再试'
+      }, {
+        'Cache-Control': 'no-store',
+        'Retry-After': String(rateState.retryAfter)
       });
+      return;
     }
 
-    // Express 已经解码过路径参数，这里不能再解码一次，否则地址里的 %2B、%26 等会被改坏
-    const targetUrl = req.params.encodedUrl;
-    const probe = req.query.probe === '1';
+    const encodedUrl = rawPathname.slice('/proxy/'.length);
+    if (!encodedUrl || encodedUrl.includes('/')) {
+      sendText(req, res, 404, '页面未找到');
+      return;
+    }
+
+    let targetUrl;
+    try {
+      targetUrl = decodeURIComponent(encodedUrl);
+    } catch {
+      sendText(req, res, 400, '无效的 URL');
+      return;
+    }
+
+    const probe = searchParams.get('probe') === '1';
     const range = String(req.headers.range || '');
     // 测速只读开头至多 2 MiB，与 Cloudflare 版代理一致
     if (probe) {
       const rangeEnd = /^bytes=0-(\d+)$/.exec(range);
       if (!rangeEnd || Number(rangeEnd[1]) > 2097151) {
-        return res.status(400).set('Cache-Control', 'no-store').send('无效的测速范围');
+        sendText(req, res, 400, '无效的测速范围', { 'Cache-Control': 'no-store' });
+        return;
       }
     }
 
-    // 安全验证
     if (!isValidUrl(targetUrl)) {
-      return res.status(400).send('无效的 URL');
+      sendText(req, res, 400, '无效的 URL');
+      return;
     }
 
-    log(`代理请求: ${targetUrl}`);
+    log(`代理请求: ${sanitizeUrlForLog(targetUrl)}`);
 
     const maxRetries = config.maxRetries;
     let retries = 0;
 
-    const makeRequest = async () => {
+    const executeRequest = async () => {
       try {
-        return await axios({
-          method: 'get',
-          url: targetUrl,
-          responseType: 'stream',
+        const upstream = await fetchUpstreamWithRedirects(targetUrl, {
+          headersBuilder: currentUrl => {
+            const headers = {
+              'User-Agent': config.userAgent,
+              Referer: getTargetReferer(currentUrl.href),
+              Accept: '*/*',
+              'Accept-Encoding': 'gzip, deflate, br'
+            };
+            // 拖动 MP4 进度与测速都依赖分段请求
+            if (range) headers.Range = range;
+            return headers;
+          },
           timeout: config.timeout,
           signal: controller.signal,
-          // 通过 HTTP(S)_PROXY 出站时目标由代理解析，这里只能检查地址本身
-          ...(usesEnvProxy ? {} : { lookup: safeLookup }),
-          maxRedirects: 5,
-          beforeRedirect: options => {
-            if (options?.href && !isValidUrl(options.href)) {
-              throw createSsrfError('跳转到了不允许的地址');
-            }
-          },
-          headers: {
-            'User-Agent': config.userAgent,
-            'Referer': getTargetReferer(targetUrl),
-            'Accept': '*/*',
-            // 拖动 MP4 进度与测速都依赖分段请求
-            ...(range ? { Range: range } : {})
-          }
+          registerCleanup
         });
-      } catch (error) {
-        if (retries < maxRetries && shouldRetryProxyError(error, controller.signal)) {
-          error.response?.data?.destroy?.();
+
+        if (upstream.statusCode >= 500 && upstream.statusCode < 600 && retries < maxRetries && shouldRetryProxyError(null, upstream.statusCode, controller.signal)) {
+          upstream.response.resume();
+          upstream.response.destroy();
+          upstream.destroyTransport();
           retries++;
-          log(`重试请求 (${retries}/${maxRetries}): ${targetUrl}`);
-          return makeRequest();
+          log(`重试请求 (${retries}/${maxRetries}): ${sanitizeUrlForLog(targetUrl)}`);
+          return executeRequest();
+        }
+        return upstream;
+      } catch (error) {
+        if (retries < maxRetries && shouldRetryProxyError(error, 0, controller.signal)) {
+          retries++;
+          log(`重试请求 (${retries}/${maxRetries}): ${sanitizeUrlForLog(targetUrl)}`);
+          return executeRequest();
         }
         throw error;
       }
     };
 
-    const response = await makeRequest();
-    streamUpstreamResponse(response, {
+    const upstream = await executeRequest();
+    streamUpstreamResponse(upstream, {
+      req,
       res,
       controller,
       probe,
@@ -567,210 +1348,242 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
       registerCleanup
     });
   } catch (error) {
-    if (clientDisconnected || controller.signal.aborted || axios.isCancel(error)) {
-      error?.response?.data?.destroy?.();
+    if (clientDisconnected || controller.signal.aborted || isAbortError(error, controller.signal)) {
       return;
     }
     if (isSsrfError(error)) {
-      return res.status(400).send('无效的 URL');
+      sendText(req, res, 400, '无效的 URL');
+      return;
     }
-    console.error('代理请求错误:', error.message);
-    if (error.response) {
-      streamUpstreamResponse(error.response, {
-        res,
-        controller,
-        probe: false,
-        isDisconnected: () => clientDisconnected,
-        registerCleanup
-      });
-    } else if (!res.headersSent) {
-      res.status(500).send(`请求失败: ${error.message}`);
+    console.error('代理请求错误:', error?.message || 'Unknown error');
+    if (!res.headersSent) {
+      sendText(req, res, 500, `请求失败: ${error?.message || 'Unknown error'}`);
     }
   }
-});
-
-// 点播 API 取资源站数据用：同样拒绝内网地址，跳转后的地址也要检查
-async function fetchText(url, { timeout, accept, referer }) {
-  if (!isValidUrl(url)) throw new Error('无效的 URL');
-  const response = await axios({
-    method: 'get',
-    url,
-    responseType: 'text',
-    transformResponse: data => data,
-    timeout,
-    signal: AbortSignal.timeout(timeout),
-    maxContentLength: 12 * 1024 * 1024,
-    ...(usesEnvProxy ? {} : { lookup: safeLookup }),
-    maxRedirects: 5,
-    beforeRedirect: options => {
-      if (options?.href && !isValidUrl(options.href)) {
-        throw createSsrfError('跳转到了不允许的地址');
-      }
-    },
-    headers: { 'User-Agent': config.userAgent, Accept: accept, Referer: referer || getTargetReferer(url) }
-  });
-  return { body: response.data, url: response.request?.res?.responseUrl || url };
 }
 
-const apiV1Cors = cors({
-  origin: config.corsOrigin || '*',
-  methods: ['GET', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-API-Key']
-});
+async function handleApiV1Route(req, res, rawTarget) {
+  const origin = config.corsOrigin || '*';
+  const corsHeaders = {
+    'Access-Control-Allow-Origin': origin,
+    'Access-Control-Allow-Methods': 'GET, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key'
+  };
+  if (origin !== '*') {
+    corsHeaders.Vary = 'Origin';
+  }
 
-app.use('/api/v1', apiV1Cors, async (req, res) => {
-  const request = new Request(new URL(req.originalUrl, 'http://localhost'), {
+  for (const [key, value] of Object.entries(corsHeaders)) {
+    res.setHeader(key, value);
+  }
+
+  if (req.method === 'OPTIONS') {
+    res.statusCode = 204;
+    res.end();
+    return;
+  }
+
+  const request = new Request(new URL(rawTarget, 'http://localhost'), {
     method: req.method,
-    headers: { authorization: req.headers.authorization || '', 'x-api-key': String(req.headers['x-api-key'] || '') }
+    headers: {
+      authorization: req.headers.authorization || '',
+      'x-api-key': String(req.headers['x-api-key'] || '')
+    }
   });
   const response = await handleApi(request, { apiKey: process.env.API_KEY, fetchText });
-  res.status(response.status).set(Object.fromEntries(response.headers)).send(await response.text());
-});
-
-// 严格静态资源白名单：仅允许显式公开的目录与根文件，拒绝路径穿越、点文件及服务端源码/配置。
-const ALLOWED_STATIC_DIRS = new Set(['css', 'js', 'libs', 'image', 'download']);
-const LONG_CACHE_DIRS = new Set(['libs', 'image']);
-const ALLOWED_ROOT_FILES = new Set([
-  'about.html',
-  'cast.html',
-  'watch.html',
-  'offline.html',
-  'manifest.json',
-  'service-worker.js',
-  'robots.txt',
-  'VERSION.txt'
-]);
-
-const STATIC_DIR_REALPATHS = new Map();
-for (const dir of ALLOWED_STATIC_DIRS) {
-  const fullDir = path.join(__dirname, dir);
-  if (fs.existsSync(fullDir)) {
-    STATIC_DIR_REALPATHS.set(dir, fs.realpathSync(fullDir));
+  const responseHeaders = {};
+  response.headers.forEach((value, key) => {
+    responseHeaders[key] = value;
+  });
+  // 以服务端配置的 CORS_ORIGIN 为准覆盖响应头
+  for (const [key, value] of Object.entries(corsHeaders)) {
+    responseHeaders[key] = value;
   }
+  const body = Buffer.from(await response.arrayBuffer());
+  sendBody(req, res, response.status, body, responseHeaders);
 }
 
-app.use((req, res, next) => {
-  if (req.method !== 'GET' && req.method !== 'HEAD') {
-    return next();
+async function handleRequest(req, res) {
+  applySecurityHeaders(res);
+
+  const rawTarget = String(req.url || '/');
+  // 拒绝协议相对路径（如 //about.html），防止 new URL 将其解析为主机名
+  if (!rawTarget.startsWith('/') || rawTarget.startsWith('//')) {
+    sendText(req, res, 404, '页面未找到');
+    return;
   }
 
-  let decodedPath;
-  try {
-    decodedPath = decodeURIComponent(req.path);
-  } catch {
-    return res.status(404).send('页面未找到');
-  }
+  const hashIndex = rawTarget.indexOf('#');
+  const withoutHash = hashIndex === -1 ? rawTarget : rawTarget.slice(0, hashIndex);
+  const queryIndex = withoutHash.indexOf('?');
+  const rawPathname = queryIndex === -1 ? withoutHash : withoutHash.slice(0, queryIndex);
+  const rawQuery = queryIndex === -1 ? '' : withoutHash.slice(queryIndex + 1);
+  const searchParams = new URLSearchParams(rawQuery);
 
-  if (!decodedPath || decodedPath.includes('\0') || decodedPath.includes('\\')) {
-    return res.status(404).send('页面未找到');
-  }
-
-  const rawSegments = decodedPath.split('/');
-  const segments = rawSegments.filter(Boolean);
-  if (segments.length === 0) {
-    return next();
-  }
-
-  // 拒绝任何点文件或相对路径段（. / .. / .git / .env 等）
-  if (segments.some(seg => seg.startsWith('.'))) {
-    return res.status(404).send('页面未找到');
-  }
-
-  // 显式允许的根目录文件
-  if (segments.length === 1 && decodedPath === `/${segments[0]}` && ALLOWED_ROOT_FILES.has(segments[0])) {
-    const candidate = path.resolve(__dirname, segments[0]);
-    if (path.dirname(candidate) !== __dirname) {
-      return res.status(404).send('页面未找到');
-    }
-    let realFile;
+  // 页面渲染路由：每次向服务器确认，绝不注入密码或 64 位哈希
+  if ((req.method === 'GET' || req.method === 'HEAD') && (
+    rawPathname === '/' ||
+    rawPathname === '/index.html' ||
+    rawPathname === '/player.html' ||
+    rawPathname === '/diagnostics.html' ||
+    (rawPathname.startsWith('/s=') && rawPathname.length > 3 && !rawPathname.slice(3).includes('/'))
+  )) {
     try {
-      const stat = fs.statSync(candidate);
-      if (!stat.isFile()) return res.status(404).send('页面未找到');
-      realFile = fs.realpathSync(candidate);
-    } catch {
-      return res.status(404).send('页面未找到');
-    }
-    if (path.dirname(realFile) !== ROOT_REALPATH) {
-      return res.status(404).send('页面未找到');
-    }
-    const safeFileName = path.basename(realFile);
-    if (!ALLOWED_ROOT_FILES.has(safeFileName)) {
-      return res.status(404).send('页面未找到');
-    }
-    return res.sendFile(safeFileName, {
-      root: ROOT_REALPATH,
-      dotfiles: 'deny',
-      cacheControl: false,
-      headers: { 'Cache-Control': 'no-cache' }
-    }, err => {
-      if (err && !res.headersSent) {
-        res.status(404).send('页面未找到');
+      let filePath;
+      switch (rawPathname) {
+        case '/player.html':
+          filePath = path.join(__dirname, 'player.html');
+          break;
+        case '/diagnostics.html':
+          filePath = path.join(__dirname, 'diagnostics.html');
+          break;
+        default:
+          filePath = path.join(__dirname, 'index.html');
+          break;
       }
-    });
+      sendHtml(req, res, 200, renderPage(filePath), { 'Cache-Control': 'no-cache' });
+    } catch (error) {
+      console.error('页面渲染错误:', error?.message || 'Unknown error');
+      sendText(req, res, 500, '读取静态页面失败');
+    }
+    return;
   }
 
-  // 显式允许的静态子目录
-  const topDir = segments[0];
-  if (segments.length >= 2 && ALLOWED_STATIC_DIRS.has(topDir)) {
-    const realBase = STATIC_DIR_REALPATHS.get(topDir);
-    if (!realBase) {
-      return res.status(404).send('页面未找到');
+  // 会话鉴权接口：使用 HttpOnly Cookie，绝不向页面注入密码或哈希
+  if (rawPathname === '/api/auth/status') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      sendJson(req, res, 405, { ok: false, error: '不支持的请求方法' }, { 'Cache-Control': 'no-store', Allow: 'GET, HEAD' });
+      return;
     }
-    const subPath = segments.slice(1).join('/');
-    const candidate = path.resolve(realBase, subPath);
-    if (!candidate.startsWith(realBase + path.sep)) {
-      return res.status(404).send('页面未找到');
+    const configured = Boolean(canonicalHash);
+    const authenticated = configured ? await hasValidSession(req) : false;
+    sendJson(req, res, 200, { configured, authenticated }, { 'Cache-Control': 'no-store' });
+    return;
+  }
+
+  if (rawPathname === '/api/auth/login') {
+    if (req.method !== 'POST') {
+      sendJson(req, res, 405, { ok: false, error: '不支持的请求方法' }, { 'Cache-Control': 'no-store', Allow: 'POST' });
+      return;
     }
-    let realFile;
+    if (!canonicalHash) {
+      sendJson(req, res, 503, { ok: false, error: '服务器未配置访问密码' }, { 'Cache-Control': 'no-store' });
+      return;
+    }
+
+    const clientIp = getClientIp(req);
+    const limitState = loginFailureLimiter.check(clientIp);
+    if (limitState.blocked) {
+      sendJson(req, res, 429, { ok: false, error: '登录尝试过于频繁，请稍后再试' }, {
+        'Cache-Control': 'no-store',
+        'Retry-After': String(limitState.retryAfter)
+      });
+      return;
+    }
+
+    if (!isJsonContentType(req.headers['content-type'])) {
+      sendJson(req, res, 415, { ok: false, error: '不支持的 Content-Type，请使用 application/json' }, {
+        'Cache-Control': 'no-store'
+      });
+      return;
+    }
+
+    let body;
     try {
-      const stat = fs.statSync(candidate);
-      if (!stat.isFile()) return res.status(404).send('页面未找到');
-      realFile = fs.realpathSync(candidate);
-    } catch {
-      return res.status(404).send('页面未找到');
-    }
-    if (!realFile.startsWith(realBase + path.sep)) {
-      return res.status(404).send('页面未找到');
-    }
-    const safeRelPath = path.relative(realBase, realFile).split(path.sep).join('/');
-    if (!safeRelPath || safeRelPath.startsWith('..') || safeRelPath.split('/').some(seg => seg.startsWith('.'))) {
-      return res.status(404).send('页面未找到');
+      body = await readJsonBody(req, AUTH_BODY_LIMIT_BYTES);
+    } catch (error) {
+      const status = error?.httpStatus === 413 ? 413 : 400;
+      const message = status === 413 ? '请求体过大' : '无效的请求体';
+      sendJson(req, res, status, { ok: false, error: message }, {
+        'Cache-Control': 'no-store',
+        ...(status === 413 ? { Connection: 'close' } : {})
+      });
+      return;
     }
 
-    const sendOptions = LONG_CACHE_DIRS.has(topDir)
-      ? { root: realBase, dotfiles: 'deny', maxAge: config.cacheMaxAge }
-      : { root: realBase, dotfiles: 'deny', cacheControl: false, headers: { 'Cache-Control': 'no-cache' } };
+    const password = typeof body.password === 'string' ? body.password : '';
+    const hash = typeof body.hash === 'string' ? body.hash : '';
 
-    return res.sendFile(safeRelPath, sendOptions, err => {
-      if (err && !res.headersSent) {
-        res.status(404).send('页面未找到');
-      }
+    const valid = await verifyPasswordInput({ password, hash }, canonicalHash);
+    if (!valid) {
+      loginFailureLimiter.record(clientIp);
+      sendJson(req, res, 401, { ok: false, error: '密码错误' }, { 'Cache-Control': 'no-store' });
+      return;
+    }
+
+    loginFailureLimiter.reset(clientIp);
+    const token = await createSessionToken(canonicalHash);
+    sendJson(req, res, 200, { ok: true }, {
+      'Cache-Control': 'no-store',
+      'Set-Cookie': buildSetCookieHeader(token, { secure: isSecureRequest(req) })
     });
+    return;
   }
 
-  return next();
+  if (rawPathname === '/api/auth/logout') {
+    if (req.method !== 'POST') {
+      sendJson(req, res, 405, { ok: false, error: '不支持的请求方法' }, { 'Cache-Control': 'no-store', Allow: 'POST' });
+      return;
+    }
+    sendJson(req, res, 200, { ok: true }, {
+      'Cache-Control': 'no-store',
+      'Set-Cookie': buildClearCookieHeader({ secure: isSecureRequest(req) })
+    });
+    return;
+  }
+
+  if (rawPathname.startsWith('/proxy/')) {
+    await handleProxyRoute(req, res, rawPathname, searchParams);
+    return;
+  }
+
+  if (rawPathname === '/api/v1' || rawPathname.startsWith('/api/v1/')) {
+    await handleApiV1Route(req, res, withoutHash);
+    return;
+  }
+
+  if (tryServeAllowlistedStatic(req, res, rawPathname)) {
+    return;
+  }
+
+  sendText(req, res, 404, '页面未找到');
+}
+
+const server = http.createServer((req, res) => {
+  handleRequest(req, res).catch(error => {
+    console.error('服务器错误:', error?.message || 'Unknown error');
+    if (!res.headersSent) {
+      sendText(req, res, 500, '服务器内部错误');
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+  });
 });
 
-app.use((err, req, res, next) => {
-  if (err?.type === 'entity.too.large' || err?.status === 413) {
-    return res.status(413).set('Cache-Control', 'no-store').json({ ok: false, error: '请求体过大' });
-  }
-  if (err?.type === 'entity.parse.failed' || err?.status === 400) {
-    return res.status(400).set('Cache-Control', 'no-store').json({ ok: false, error: '无效的请求体' });
-  }
-  console.error('服务器错误:', err?.message || 'Unknown error');
-  if (!res.headersSent) {
-    res.status(500).send('服务器内部错误');
-  }
-});
+let shuttingDown = false;
+function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log(`收到 ${signal}，正在关闭服务器...`);
+  const forceTimer = setTimeout(() => {
+    server.closeAllConnections?.();
+    process.exit(0);
+  }, 5000);
+  forceTimer.unref?.();
+  server.close(() => {
+    clearTimeout(forceTimer);
+    process.exit(0);
+  });
+  server.closeIdleConnections?.();
+}
 
-app.use((req, res) => {
-  res.status(404).send('页面未找到');
-});
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
-// 启动服务器
-app.listen(config.port, config.host, () => {
-  console.log(`服务器运行在 http://${config.host}:${config.port}`);
+server.listen(config.port, config.host, () => {
+  const address = server.address();
+  const listeningPort = typeof address === 'object' && address ? address.port : config.port;
+  console.log(`服务器运行在 http://${config.host}:${listeningPort}`);
   if (canonicalHash) {
     console.log('用户登录密码已设置');
   } else {

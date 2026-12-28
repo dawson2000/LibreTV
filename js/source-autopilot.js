@@ -172,17 +172,20 @@
         return [...new Set([...builtIn, ...custom])];
     }
 
-    function setSelected(id, on) {
-        const checkbox = document.getElementById(id.startsWith('custom_') ? `custom_api_${id.slice(7)}` : `api_${id}`);
-        if (checkbox && typeof window.updateSelectedAPIs === 'function') {
-            checkbox.checked = on;
-            window.updateSelectedAPIs();
+    function applySelected(ids) {
+        const normalized = [...new Set(Array.from(ids || []))];
+        if (typeof window.setSelectedApiIds === 'function') {
+            window.setSelectedApiIds(normalized);
             return;
         }
+        write('selectedAPIs', normalized);
+        try { if (typeof selectedAPIs !== 'undefined' && Array.isArray(selectedAPIs)) selectedAPIs = [...normalized]; } catch { /* app.js not loaded */ }
+    }
+
+    function setSelected(id, on) {
         const next = selectedIds().filter(item => item !== id);
         if (on) next.push(id);
-        write('selectedAPIs', next);
-        try { if (typeof selectedAPIs !== 'undefined') selectedAPIs = next; } catch { /* app.js not loaded */ }
+        applySelected(next);
     }
 
     function renderHealthDots() {
@@ -275,11 +278,17 @@
         const outcome = decide({ history, selected: selectedIds(), siteMap: sites(), state });
         const fresh = read(STATE_KEY, {});
         fresh.disabled = fresh.disabled || {};
+        if (outcome.disable.length || outcome.enable.length) {
+            const disabledSet = new Set(outcome.disable.map(item => item.id));
+            const next = selectedIds().filter(id => !disabledSet.has(id));
+            for (const id of outcome.enable) {
+                if (!next.includes(id)) next.push(id);
+            }
+            applySelected(next);
+        }
         for (const item of outcome.disable) {
-            setSelected(item.id, false);
             fresh.disabled[item.id] = { at: Date.now(), reason: item.reason, replacement: item.replacement };
         }
-        for (const id of outcome.enable) setSelected(id, true);
         const newSuggestions = outcome.suggestions.filter(id => !(fresh.suggestions || []).includes(id));
         fresh.suggestions = outcome.suggestions;
         write(STATE_KEY, fresh);

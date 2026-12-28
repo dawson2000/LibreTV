@@ -156,16 +156,33 @@ public class MainActivity extends Activity {
         root.addView(box, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
-    /** 补全协议、去掉多余部分；不像网址时返回 null。 */
+    /** 补全协议、保留子路径并规范化末尾斜杠；不像网址时返回 null。 */
     static String normalizeSiteUrl(String raw) {
         String value = raw == null ? "" : raw.trim();
         if (value.isEmpty() || value.contains(" ")) return null;
         if (!value.matches("(?i)^https?://.*")) value = "https://" + value;
         Uri uri = Uri.parse(value);
+        String scheme = uri.getScheme();
         String host = uri.getHost();
-        if (host == null || !host.contains(".") && !"localhost".equals(host)) return null;
-        String port = uri.getPort() > 0 ? ":" + uri.getPort() : "";
-        return uri.getScheme().toLowerCase(java.util.Locale.ROOT) + "://" + host + port + "/";
+        if (scheme == null || host == null || (!host.contains(".") && !"localhost".equalsIgnoreCase(host))) return null;
+        scheme = scheme.toLowerCase(java.util.Locale.ROOT);
+        host = host.toLowerCase(java.util.Locale.ROOT);
+        int rawPort = uri.getPort();
+        boolean isDefaultPort = (rawPort <= 0)
+                || ("http".equals(scheme) && rawPort == 80)
+                || ("https".equals(scheme) && rawPort == 443);
+        String port = isDefaultPort ? "" : ":" + rawPort;
+        String path = uri.getEncodedPath();
+        if (path == null || path.isEmpty()) {
+            path = "/";
+        } else {
+            if (!path.startsWith("/")) path = "/" + path;
+            while (path.length() > 1 && path.endsWith("//")) {
+                path = path.substring(0, path.length() - 1);
+            }
+            if (!path.endsWith("/")) path = path + "/";
+        }
+        return scheme + "://" + host + port + path;
     }
 
     private TextView text(String value, int sp, int color) {
@@ -212,9 +229,24 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static int effectivePort(Uri uri) {
+        if (uri.getPort() > 0) return uri.getPort();
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(java.util.Locale.ROOT);
+        if ("https".equals(scheme)) return 443;
+        if ("http".equals(scheme)) return 80;
+        return -1;
+    }
+
     private boolean isSameSite(Uri uri) {
         Uri site = Uri.parse(siteUrl);
-        return uri.getHost() != null && uri.getHost().equalsIgnoreCase(site.getHost());
+        String scheme = uri.getScheme();
+        String siteScheme = site.getScheme();
+        String host = uri.getHost();
+        String siteHost = site.getHost();
+        if (scheme == null || siteScheme == null || host == null || siteHost == null) return false;
+        return scheme.equalsIgnoreCase(siteScheme)
+                && host.equalsIgnoreCase(siteHost)
+                && effectivePort(uri) == effectivePort(site);
     }
 
     private final class SiteClient extends WebViewClient {

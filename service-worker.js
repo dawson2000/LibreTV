@@ -1,4 +1,4 @@
-const APP_VERSION = '202612282119';
+const APP_VERSION = '202612282135';
 const APP_SHELL_CACHE = `libretv-shell-${APP_VERSION}`;
 const OFFLINE_URL = '/offline.html';
 
@@ -67,6 +67,7 @@ const APP_SHELL_ASSETS = [
   '/libs/hls.min.js',
   '/libs/artplayer.min.js',
   '/libs/artplayer-plugin-danmuku.js',
+  '/libs/mux-mp4.min.js',
   '/image/logo.png',
   '/image/logo-black.png',
   '/image/icon-192.png',
@@ -130,20 +131,23 @@ function isLongLivedAsset(request) {
     (url.pathname.startsWith('/libs/') || url.pathname.startsWith('/image/'));
 }
 
-async function cacheFirstWithRefresh(request) {
+async function cacheFirstWithRefresh(request, event) {
   const cache = await caches.open(APP_SHELL_CACHE);
   const cached = await cache.match(request);
 
   const refresh = fetch(request)
     .then(response => {
       if (response && response.ok) {
-        cache.put(request, response.clone());
+        return cache.put(request, response.clone()).then(() => response);
       }
       return response;
     })
     .catch(() => null);
 
-  if (cached) return cached;
+  if (cached) {
+    event?.waitUntil?.(refresh);
+    return cached;
+  }
   return (await refresh) || Response.error();
 }
 
@@ -182,5 +186,5 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  event.respondWith(cacheFirstWithRefresh(event.request));
+  event.respondWith(cacheFirstWithRefresh(event.request, event));
 });

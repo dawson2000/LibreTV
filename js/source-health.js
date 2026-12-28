@@ -217,14 +217,20 @@ function getSelectedApiIds() {
 }
 
 function saveSelectedApiIds(sourceIds) {
-    localStorage.setItem(SELECTED_APIS_STORAGE_KEY, JSON.stringify(sourceIds));
+    const normalized = [...new Set(Array.from(sourceIds || []))];
+    if (typeof window.setSelectedApiIds === 'function') {
+        window.setSelectedApiIds(normalized);
+        return true;
+    }
+    localStorage.setItem(SELECTED_APIS_STORAGE_KEY, JSON.stringify(normalized));
     try {
         if (typeof selectedAPIs !== 'undefined' && Array.isArray(selectedAPIs)) {
-            selectedAPIs = [...sourceIds];
+            selectedAPIs = [...normalized];
         }
     } catch {
         // selectedAPIs is owned by app.js and may not exist on every page.
     }
+    return false;
 }
 
 function getSourceCheckbox(sourceId) {
@@ -264,8 +270,10 @@ function unselectFailedSources(sources) {
     if (nextSelectedSourceIds.length === selectedSourceIds.length) return [];
 
     const removedSourceIds = selectedSourceIds.filter(sourceId => !nextSelectedSourceIds.includes(sourceId));
-    saveSelectedApiIds(nextSelectedSourceIds);
-    refreshSelectedApiUi(removedSourceIds);
+    const handledByApp = saveSelectedApiIds(nextSelectedSourceIds);
+    if (!handledByApp) {
+        refreshSelectedApiUi(removedSourceIds);
+    }
     return removedSourceIds;
 }
 
@@ -288,9 +296,14 @@ async function runSourceHealthCheck(sourceIds = getHealthSourceIds()) {
                 summary: summarizeSourceHealth(completedSources)
             });
         });
-        const disabledSourceIds = unselectFailedSources(sources);
-        if (disabledSourceIds.length > 0 && typeof showToast === 'function') {
-            showToast(`已自动取消 ${disabledSourceIds.length} 个检测失败源`, 'warning');
+        const failedSourceIds = sources
+            .filter(source => source?.status === 'failed')
+            .map(source => source.id);
+        // Diagnostics only: do not silently mutate selectedAPIs on a single check
+        // (conflicts with SourceAutopilot's 3-day hysteresis and SourceBenchmark's weekly swaps).
+        const disabledSourceIds = [];
+        if (failedSourceIds.length > 0 && typeof showToast === 'function') {
+            showToast(`检测到 ${failedSourceIds.length} 个检测失败源，未自动取消勾选（可按需手动调整）`, 'warning');
         }
 
         const report = {
@@ -298,6 +311,7 @@ async function runSourceHealthCheck(sourceIds = getHealthSourceIds()) {
             checkedAt,
             ttlMs: SOURCE_HEALTH_TTL_MS,
             sources,
+            failedSourceIds,
             disabledSourceIds,
             summary: summarizeSourceHealth(sources)
         };
@@ -343,7 +357,10 @@ function renderSourceHealthSummary(report = loadSourceHealthReport()) {
 
     const summary = report.summary || summarizeSourceHealth(report.sources);
     if (summaryEl) {
-        summaryEl.textContent = `源健康：${summary.successRate}% 成功，${summary.ok}/${summary.total} 完全可用`;
+        const failedHint = summary.failed > 0
+            ? `，${summary.failed} 个失败（未自动取消勾选，可按需手动调整）`
+            : '';
+        summaryEl.textContent = `源健康：${summary.successRate}% 成功，${summary.ok}/${summary.total} 完全可用${failedHint}`;
     }
     if (timeEl) {
         timeEl.textContent = `最近检测：${formatHealthTime(report.checkedAt)}`;

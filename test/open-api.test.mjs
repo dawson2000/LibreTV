@@ -218,7 +218,7 @@ test('the standalone server uses the sources it can reach, one of each family fi
   const headers = { authorization: `Bearer ${KEY}` };
   const response = await fetch(`${base}/api/v1/play${q({ title: '庆余年' })}`, { headers });
   assert.equal((await response.json()).stream.verified, true);
-  assert.equal(calls.filter(url => url.includes('wd=')).length, 4, '只查能连上的资源站');
+  assert.equal(calls.filter(url => url.includes('wd=')).length, 3, '主列表每家只查最快的一个镜像，同源镜像留在备用');
   assert.equal((await fetch(`${base}/api/v1`)).status, 401);
   assert.equal((await fetch(`${base}/`)).status, 404);
   assert.equal((await fetch(`${base}/js/hls-ad-filter.js`)).status, 200);
@@ -270,4 +270,131 @@ test('addresses returned by sources cannot reach the internal network', async t 
   };
   t.after(() => { http.get = origGet; });
   await assert.rejects(nodeFetch('http://93.184.216.34/redir', { timeout: 2000 }), /无效的重定向地址/);
+});
+
+test('switch_line_path works even when the broken source is down and validates exclude', async () => {
+  let ysgcDown = false;
+  const rows = {
+    ysgc: [film(1, '流浪地球', { vod_year: '2019', vod_play_url: 'HD$https://cdn.example/ysgc/1.m3u8' })],
+    ffzy: [film(2, '流浪地球', { vod_year: '2019', vod_play_url: '正片$https://cdn.example/ffzy/2.m3u8' })]
+  };
+  const fetchText = async url => {
+    const source = Object.keys(SITES).find(code => url.startsWith(`${SITES[code].api}?`));
+    if (!source) return { body: PLAYLIST, url };
+    if (source === 'ysgc' && ysgcDown) throw new Error('ECONNREFUSED');
+    const query = new URL(url).searchParams;
+    const list = (rows[source] || []).filter(item => query.has('ids') ? String(item.vod_id) === query.get('ids') : item.vod_name.includes(query.get('wd')));
+    return { body: JSON.stringify({ list }), url };
+  };
+
+  const first = await call(`/play${q({ title: '流浪地球', year: '2019' })}`, { fetchText });
+  assert.equal(first.status, 200);
+  assert.equal(first.body.id, 'ysgc:1');
+  assert.match(first.body.switch_line_path, /title=/);
+  assert.match(first.body.switch_line_path, /exclude=ysgc%3A1/);
+
+  // Original source dies completely; switch_line_path still switches seamlessly to ffzy:2 despite differing label (HD vs 正片).
+  ysgcDown = true;
+  catalog.clearCache();
+  const switched = await call(first.body.switch_line_path.replace('/api/v1', ''), { fetchText });
+  assert.equal(switched.status, 200);
+  assert.equal(switched.body.id, 'ffzy:2');
+
+  // Invalid exclude ID is rejected with 400.
+  const badExclude = await call(`/play${q({ title: '流浪地球', exclude: 'bad:id,../../x' })}`, { fetchText });
+  assert.equal(badExclude.status, 400);
+  assert.equal(badExclude.body.error.code, 'invalid_parameter');
+});
+
+test('probeSourceTiers sorts by latency and splits mirrors into primary and backup tiers', async () => {
+  const delays = { guangsu: 5, huya: 35, wujin: 20 };
+  const fetchText = async url => {
+    const source = Object.keys(SITES).find(code => url.startsWith(`${SITES[code].api}?`));
+    if (!delays[source]) throw new Error('down');
+    await new Promise(resolve => setTimeout(resolve, delays[source]));
+    return { body: JSON.stringify({ list: [row(1, '庆余年')] }), url };
+  };
+  const tiers = await catalog.probeSourceTiers(fetchText);
+  assert.deepEqual(tiers.first, ['guangsu', 'wujin']);
+  assert.deepEqual(tiers.then, ['huya']);
+});
+
+test('firstPlayable aborts losing playlist probes and node-fetch omits unrequested Referer', async t => {
+  const abortedUrls = [];
+  const fetchText = async (url, { signal } = {}) => {
+    const source = Object.keys(SITES).find(code => url.startsWith(`${SITES[code].api}?`));
+    if (source) {
+      const id = source === 'ysgc' ? 1 : 2;
+      return { body: JSON.stringify({ list: [film(id, '快慢测试')] }), url };
+    }
+    if (url.includes('/f1/')) return { body: PLAYLIST, url };
+    return new Promise((_resolve, reject) => {
+      signal?.addEventListener('abort', () => {
+        abortedUrls.push(url);
+        reject(new Error('aborted'));
+      }, { once: true });
+    });
+  };
+  const res = await call(`/play${q({ title: '快慢测试' })}`, { fetchText });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.id, 'ysgc:1');
+  assert.ok(abortedUrls.some(u => u.includes('/f2/')), 'losing playlist probe must be aborted');
+
+  // Verify node-fetch sends Referer ONLY when explicitly passed and rejects unsupported Content-Encoding
+  const seenHeaders = [];
+  const origGet = http.get;
+  http.get = (_url, opts, cb) => {
+    seenHeaders.push(opts.headers);
+    const req = new EventEmitter();
+    req.destroy = () => {};
+    const resStream = new EventEmitter();
+    resStream.statusCode = 200;
+    resStream.headers = opts.headers.Accept === 'application/zstd-test' ? { 'content-encoding': 'zstd' } : {};
+    resStream.resume = () => {};
+    queueMicrotask(() => {
+      cb(resStream);
+      resStream.emit('data', Buffer.from('ok'));
+      resStream.emit('end');
+    });
+    return req;
+  };
+  t.after(() => { http.get = origGet; });
+
+  await nodeFetch('http://93.184.216.34/no-ref', { timeout: 2000 });
+  assert.equal(seenHeaders.at(-1).Referer, undefined);
+  await nodeFetch('http://93.184.216.34/with-ref', { timeout: 2000, referer: 'https://movie.douban.com/' });
+  assert.equal(seenHeaders.at(-1).Referer, 'https://movie.douban.com/');
+  await assert.rejects(nodeFetch('http://93.184.216.34/zstd', { timeout: 2000, accept: 'application/zstd-test' }), /不支持的内容编码/);
+});
+
+test('Cloudflare /api/v1 fetcher omits unrequested Referer and cancels chunked responses over 12 MiB', async () => {
+  const { onRequest: v1OnRequest } = await import('../functions/api/v1/[[path]].js');
+  const origFetch = globalThis.fetch;
+  let seenReferer;
+  let readerCancelled = false;
+  try {
+    globalThis.fetch = async (_url, opts) => {
+      seenReferer = opts.headers.Referer;
+      const chunk = new Uint8Array(1024 * 1024);
+      let sent = 0;
+      const stream = new ReadableStream({
+        pull(controller) {
+          if (sent >= 20) { controller.close(); return; }
+          sent++;
+          controller.enqueue(chunk);
+        },
+        cancel() { readerCancelled = true; }
+      });
+      return new Response(stream, { status: 200 });
+    };
+    const r = await v1OnRequest({
+      request: new Request('https://tv.example/api/v1/detail?id=ysgc:1', { headers: { authorization: `Bearer ${KEY}` } }),
+      env: { API_KEY: KEY }
+    });
+    assert.equal(r.status, 502);
+    assert.equal(seenReferer, undefined, 'CF /api/v1 must not force Referer when caller omits it');
+    assert.equal(readerCancelled, true, 'CF /api/v1 must cancel chunked stream exceeding 12 MiB');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

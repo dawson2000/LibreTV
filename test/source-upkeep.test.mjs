@@ -113,28 +113,38 @@ test('health score prefers reliable, faster sources', async () => {
   assert.equal(healthScore({}, 'unknown'), 0);
 });
 
-test('OpenClash rules list API, CDN, image and Douban domains', async () => {
+test('OpenClash rules group domestic direct CDNs/APIs separately from commented proxied APIs', async () => {
   const hosts = await load('js/source-hosts.js', 'SourceHosts');
   assert.equal(hosts.registrableDomain('v.lzcdn28.com'), 'lzcdn28.com');
   assert.equal(hosts.registrableDomain('img.example.com.cn'), 'example.com.cn');
   assert.equal(hosts.registrableDomain('192.168.1.2'), '');
   const rules = hosts.buildClashRules({
-    siteMap: { a: { api: 'https://cj.lziapi.com/api.php/provide/vod' }, b: { api: 'https://jszyapi.com/api.php/provide/vod' }, x: { api: 'https://155api.com/api.php/provide/vod', adult: true } },
+    siteMap: {
+      d: { api: 'https://360zy.com/api.php/provide/vod' },
+      a: { api: 'https://cj.lziapi.com/api.php/provide/vod' },
+      b: { api: 'https://jszyapi.com/api.php/provide/vod' },
+      x: { api: 'https://155api.com/api.php/provide/vod', adult: true }
+    },
     customApis: [{ url: 'https://my.vod.example.com/api.php/provide/vod' }],
     learned: { 'cdn:lzcdn29.com': 1, 'image:lzipic.com': 1, 'cdn:my-site.pages.dev': 1 },
     ownHost: 'my-site.pages.dev'
   });
   const lines = rules.trim().split('\n');
-  assert.equal(lines[0], '##LibreTV视频网站');
-  assert.ok(lines.includes('- DOMAIN-SUFFIX,lziapi.com,DIRECT'));
-  assert.ok(lines.includes('- DOMAIN-SUFFIX,example.com,DIRECT'), 'custom sources are included');
-  assert.ok(lines.includes('- DOMAIN-SUFFIX,lzcdn29.com,DIRECT'), 'learned CDN domains are included');
-  assert.ok(lines.includes('- DOMAIN-SUFFIX,lzcdn28.com,DIRECT'), 'seeded CDN domains are included');
+  assert.equal(lines[0], '##LibreTV国内直连API');
+  assert.ok(lines.includes('- DOMAIN-SUFFIX,360zy.com,DIRECT'));
+  assert.ok(lines.includes('- DOMAIN-SUFFIX,lzcdn29.com,DIRECT'), 'learned CDN domains are DIRECT');
+  assert.ok(lines.includes('- DOMAIN-SUFFIX,lzcdn28.com,DIRECT'), 'seeded CDN domains are DIRECT');
   assert.ok(lines.includes('- DOMAIN-SUFFIX,doubanio.com,DIRECT'));
+  // Overseas / non-direct APIs and adult APIs are emitted as commented PROXY references, never blind DIRECT.
+  assert.ok(lines.includes('# - DOMAIN-SUFFIX,lziapi.com,PROXY'));
+  assert.ok(lines.includes('# - DOMAIN-SUFFIX,example.com,PROXY'), 'custom sources included as commented PROXY reference');
+  assert.ok(lines.includes('# - DOMAIN-SUFFIX,155api.com,PROXY'));
+  assert.ok(!lines.includes('- DOMAIN-SUFFIX,lziapi.com,DIRECT'));
   assert.ok(!lines.some(line => line.includes('pages.dev')), 'the site itself is left to the user');
-  assert.ok(lines.indexOf('##LibreTV成人资源站（不需要可删除）') > lines.indexOf('##LibreTV豆瓣推荐'));
+  const adultHeaderIdx = lines.findIndex(line => line.startsWith('##LibreTV成人资源站'));
+  assert.ok(adultHeaderIdx > lines.indexOf('##LibreTV豆瓣推荐'));
   assert.equal(new Set(lines).size, lines.length, 'no duplicate rules');
-  for (const line of lines) assert.match(line, /^(##.+|- DOMAIN-SUFFIX,[a-z0-9.-]+,DIRECT)$/);
+  for (const line of lines) assert.match(line, /^(##.+|- DOMAIN-SUFFIX,[a-z0-9.-]+,DIRECT|# - DOMAIN-SUFFIX,[a-z0-9.-]+,PROXY)$/);
 });
 
 test('learned hosts come from play lines, posters and played segments', async () => {

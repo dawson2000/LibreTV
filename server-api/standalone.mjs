@@ -5,7 +5,7 @@ import http from 'node:http';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { handleApi } from './api.mjs';
-import { probeSources, useSources } from './catalog.mjs';
+import { probeSourceTiers, useSources } from './catalog.mjs';
 import { fetchText } from './node-fetch.mjs';
 import { SITES } from './shared.mjs';
 
@@ -35,9 +35,10 @@ export function createServer({ apiKey, fetcher = fetchText }) {
 }
 
 export async function refreshSources(fetcher = fetchText) {
-  const found = await probeSources(fetcher);
+  const tiers = await probeSourceTiers(fetcher);
+  const found = [...tiers.first, ...tiers.then];
   // 一个都连不上多半是服务器自己断网，保留原来的名单
-  if (found.length) useSources(found);
+  if (tiers.first.length) useSources(tiers.first, tiers.then);
   return found;
 }
 
@@ -48,14 +49,44 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     process.exit(1);
   }
   let last = null;
+  let refreshTimer = null;
+  let closing = false;
+  const scheduleRefresh = delayMs => {
+    if (closing) return;
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(refresh, delayMs);
+    refreshTimer.unref?.();
+  };
   const refresh = async () => {
-    const found = await refreshSources();
-    const text = found.length ? `能用的资源站（${found.length} 个）：${found.map(code => SITES[code].name).join('、')}` : '所有资源站都连不上，检查服务器网络';
-    const key = [...found].sort().join();
-    if (key !== last) console.log(text);
-    last = key;
-    setTimeout(refresh, found.length ? 30 * 60 * 1000 : 60 * 1000);
+    if (closing) return;
+    let delayMs = 60 * 1000;
+    try {
+      const tiers = await probeSourceTiers();
+      const found = [...tiers.first, ...tiers.then];
+      if (tiers.first.length) useSources(tiers.first, tiers.then);
+      const text = found.length
+        ? `能用的资源站（主 ${tiers.first.length} / 备用 ${tiers.then.length}）：${found.map(code => SITES[code].name).join('、')}`
+        : '所有资源站都连不上，检查服务器网络';
+      const key = `${[...tiers.first].sort().join()}|${[...tiers.then].sort().join()}`;
+      if (key !== last) console.log(text);
+      last = key;
+      if (found.length) delayMs = 30 * 60 * 1000;
+    } catch (error) {
+      console.error('探测资源站失败:', error?.message || error);
+    } finally {
+      scheduleRefresh(delayMs);
+    }
   };
   await refresh();
-  createServer({ apiKey: API_KEY }).listen(Number(PORT), HOST, () => console.log(`点播 API 运行在 http://${HOST}:${PORT}/api/v1`));
+  const server = createServer({ apiKey: API_KEY }).listen(Number(PORT), HOST, () => console.log(`点播 API 运行在 http://${HOST}:${PORT}/api/v1`));
+  const shutdown = () => {
+    if (closing) return;
+    closing = true;
+    clearTimeout(refreshTimer);
+    server.closeIdleConnections?.();
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref?.();
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
