@@ -534,7 +534,7 @@ test('source health checks run with a ten source concurrency limit', async () =>
   assert.equal(maxActiveSearches, 10);
 });
 
-test('source health checks unselect failed sources for the current user', async () => {
+test('source health checks report failed sources without silently mutating selection, while explicit unselectFailedSources updates selection', async () => {
   const storage = new Map([
     ['selectedAPIs', JSON.stringify(['ok_source', 'failed_source', 'custom_0'])]
   ]);
@@ -591,9 +591,17 @@ test('source health checks unselect failed sources for the current user', async 
 
   const report = await sandbox.window.runSourceHealthCheck(['ok_source', 'failed_source', 'custom_0']);
 
+  // Diagnostics run reports failed sources without silently altering selectedAPIs
+  assert.deepEqual(JSON.parse(storage.get('selectedAPIs')), ['ok_source', 'failed_source', 'custom_0']);
+  assert.equal(checkboxState.get('api_failed_source').checked, true);
+  assert.deepEqual(Array.from(report.failedSourceIds), ['failed_source']);
+  assert.deepEqual(Array.from(report.disabledSourceIds), []);
+
+  // Explicit unselectFailedSources still removes failed sources cleanly
+  const removed = sandbox.window.unselectFailedSources(report.sources);
+  assert.deepEqual(Array.from(removed), ['failed_source']);
   assert.deepEqual(JSON.parse(storage.get('selectedAPIs')), ['ok_source', 'custom_0']);
   assert.equal(checkboxState.get('api_failed_source').checked, false);
-  assert.equal(report.disabledSourceIds.includes('failed_source'), true);
 });
 
 test('yellow content filter skips adult sources and adult-looking search results', async () => {

@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { existsSync } from 'node:fs';
+import fs, { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import zlib from 'node:zlib';
+import { spawn, spawnSync } from 'node:child_process';
 import test from 'node:test';
 import vm from 'node:vm';
 
@@ -699,4 +701,245 @@ test('server.mjs enforces static allowlist, HttpOnly session auth, brute-force l
   });
   assert.equal(locked.status, 429);
   assert.ok(Number(locked.headers.get('retry-after')) > 0);
+});
+
+test('zero-dependency server.mjs runs without node_modules, resists XFF spoofing, rejects unsupported encodings, and enforces gzip bomb limits', async t => {
+  const pkg = JSON.parse(await readProjectFile('package.json'));
+  assert.deepEqual(pkg.dependencies, {}, 'server.mjs must have zero runtime dependencies');
+  const lockRaw = await readProjectFile('package-lock.json');
+  for (const removed of ['express', 'axios', 'cors', 'dotenv']) {
+    assert.ok(!lockRaw.includes(`"node_modules/${removed}"`), `${removed} must not remain in package-lock.json`);
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'libretv-zerodep-test-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  for (const entry of [
+    'server.mjs', 'package.json', 'VERSION.txt', 'robots.txt', 'manifest.json', 'service-worker.js',
+    'index.html', 'player.html', 'diagnostics.html', 'about.html', 'cast.html', 'watch.html', 'offline.html',
+    'server-api', 'css', 'js', 'libs', 'image', 'download'
+  ]) {
+    fs.cpSync(path.join(rootDir, entry), path.join(tmpDir, entry), { recursive: true });
+  }
+  assert.equal(existsSync(path.join(tmpDir, 'node_modules')), false);
+
+  const envPass = 'dotenv-pass-' + crypto.randomBytes(4).toString('hex');
+  fs.writeFileSync(path.join(tmpDir, '.env'), `# comment\nPASSWORD="${envPass}"\n`);
+
+  const mockProxy = http.createServer((req, res) => {
+    const pathname = new URL(req.url).pathname;
+    if (pathname === '/gzip-ok') {
+      const gz = zlib.gzipSync(Buffer.from('hello zero-dep gzip'));
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Encoding': 'GZIP', 'Content-Length': String(gz.length) });
+      res.end(gz);
+      return;
+    }
+    if (pathname === '/gzip-bomb') {
+      const gz = zlib.gzipSync(Buffer.alloc(4096, 65));
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Encoding': 'gzip', 'Content-Length': String(gz.length) });
+      res.end(gz);
+      return;
+    }
+    if (pathname === '/zstd') {
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Encoding': 'zstd' });
+      res.end(Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00]));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('ok');
+  });
+  await new Promise(resolve => mockProxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => mockProxy.close());
+
+  const port = await getFreePort();
+  const base = `http://127.0.0.1:${port}`;
+  const proc = spawn(process.execPath, ['server.mjs'], {
+    cwd: tmpDir,
+    env: {
+      PATH: process.env.PATH,
+      NODE_PATH: '',
+      HOST: '127.0.0.1',
+      PORT: String(port),
+      PROXY_MAX_BYTES: '1024',
+      HTTP_PROXY: `http://127.0.0.1:${mockProxy.address().port}`
+    },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  t.after(() => stopNodeServer(proc));
+
+  for (let i = 0; i < 60; i++) {
+    try { if ((await fetch(`${base}/VERSION.txt`)).ok) break; } catch {}
+    await new Promise(resolve => setTimeout(resolve, 60));
+  }
+
+  // Non-JSON login rejected with 415
+  const r415 = await fetch(`${base}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain' },
+    body: JSON.stringify({ password: envPass })
+  });
+  assert.equal(r415.status, 415);
+
+  // Rightmost X-Forwarded-Proto determines Secure flag
+  const spoofedProto = await fetch(`${base}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-Proto': 'https, http' },
+    body: JSON.stringify({ password: envPass })
+  });
+  assert.equal(spoofedProto.status, 200);
+  assert.ok(!(spoofedProto.headers.get('set-cookie') || '').includes('; Secure'), 'spoofed leftmost https must not set Secure');
+
+  const realHttps = await fetch(`${base}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-Proto': 'http, https' },
+    body: JSON.stringify({ password: envPass })
+  });
+  assert.equal(realHttps.status, 200);
+  assert.match(realHttps.headers.get('set-cookie') || '', /; Secure$/);
+  const cookie = (realHttps.headers.get('set-cookie') || '').split(';')[0];
+
+  // Gzip ok, gzip bomb -> 413, unsupported zstd -> 502
+  const rGz = await fetch(`${base}/proxy/${encodeURIComponent('http://mock.upstream.test/gzip-ok')}`, { headers: { Cookie: cookie } });
+  assert.equal(rGz.status, 200);
+  assert.equal(await rGz.text(), 'hello zero-dep gzip');
+  assert.equal((await fetch(`${base}/proxy/${encodeURIComponent('http://mock.upstream.test/gzip-bomb')}`, { headers: { Cookie: cookie } })).status, 413);
+  assert.equal((await fetch(`${base}/proxy/${encodeURIComponent('http://mock.upstream.test/zstd')}`, { headers: { Cookie: cookie } })).status, 502);
+
+  // Spoofed leftmost X-Forwarded-For behind trusted proxy cannot bypass brute-force limiter
+  for (let i = 1; i <= 15; i++) {
+    const r = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': `198.51.100.${i}, 203.0.113.9` },
+      body: JSON.stringify({ password: 'wrong' })
+    });
+    assert.equal(r.status, 401);
+  }
+  const blocked = await fetch(`${base}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.99, 203.0.113.9' },
+    body: JSON.stringify({ password: envPass })
+  });
+  assert.equal(blocked.status, 429, 'rightmost XFF must enforce rate limit despite randomized leftmost spoofing');
+
+  // Clean SIGTERM exit 0
+  proc.kill('SIGTERM');
+  const exitCode = await new Promise(resolve => proc.once('exit', code => resolve(code)));
+  assert.equal(exitCode, 0);
+});
+
+test('Wave 2 frontend fixes: watch.js immediate redirect & returnUrl sanitization, SVG escaping, version-check cache, SW precache, version consistency, and docker-entrypoint PROXY_URL', async () => {
+  // 1) watch.js 0ms location.replace + strict same-origin sanitization of returnUrl & back
+  const runWatch = async search => {
+    let replacedUrl = null;
+    const storage = new Map();
+    const sandbox = {
+      URL,
+      URLSearchParams,
+      localStorage: {
+        getItem: k => storage.get(k) ?? null,
+        setItem: (k, v) => storage.set(k, String(v))
+      },
+      document: {
+        referrer: '',
+        getElementById: () => null,
+        querySelector: () => null
+      },
+      window: {
+        location: {
+          origin: 'https://tv.example',
+          search,
+          replace: url => { replacedUrl = url; }
+        }
+      }
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(await readProjectFile('js/watch.js'), sandbox);
+    return { replacedUrl: new URL(replacedUrl), storage };
+  };
+
+  const validWatch = await runWatch('?id=1&source=ysgc&url=https%3A%2F%2Fcdn.example%2Fa.m3u8&returnUrl=https%3A%2F%2Ftv.example%2Fs%3Dmatrix');
+  assert.equal(validWatch.replacedUrl.pathname, '/player.html');
+  assert.equal(validWatch.replacedUrl.searchParams.get('returnUrl'), 'https://tv.example/s=matrix');
+  assert.equal(validWatch.storage.get('cameFromSearch'), 'true');
+
+  for (const evilSearch of [
+    '?url=https%3A%2F%2Fcdn.example%2Fa.m3u8&returnUrl=https%3A%2F%2Fevil.example%2Fphish',
+    '?url=https%3A%2F%2Fcdn.example%2Fa.m3u8&returnUrl=javascript%3Aalert(1)',
+    '?url=https%3A%2F%2Fcdn.example%2Fa.m3u8&back=%2F%2Fevil.example%2Fx'
+  ]) {
+    const res = await runWatch(evilSearch);
+    assert.equal(res.replacedUrl.searchParams.get('returnUrl'), '/', `Must neutralize ${evilSearch}`);
+  }
+  assert.match(await readProjectFile('watch.html'), /content="0; url=player\.html"/);
+
+  // 2) createImagePlaceholder escapes XML special characters
+  const cfgSandbox = { window: {}, URL, console };
+  vm.createContext(cfgSandbox);
+  vm.runInContext(await readProjectFile('js/config.js'), cfgSandbox);
+  const svgUri = cfgSandbox.createImagePlaceholder('A&B<script>"');
+  const svgText = decodeURIComponent(svgUri.slice('data:image/svg+xml;charset=UTF-8,'.length));
+  assert.ok(svgText.includes('A&amp;B&lt;script&gt;&quot;'));
+  assert.ok(!svgText.includes('<script>'));
+
+  // 3) api.js removes stale 'heimuer' default source fallback
+  assert.doesNotMatch(await readProjectFile('js/api.js'), /['"]heimuer['"]/);
+
+  // 4) version-check.js caches remote latest version for 12 hours
+  let remoteFetches = 0;
+  const vStorage = new Map();
+  const vSandbox = {
+    AbortController,
+    clearTimeout,
+    setTimeout,
+    console: { log() {}, warn() {}, error() {} },
+    localStorage: {
+      getItem: k => vStorage.get(k) ?? null,
+      setItem: (k, v) => vStorage.set(k, String(v))
+    },
+    document: { createElement: () => ({}), head: { appendChild() {} }, addEventListener() {} },
+    fetch: async url => {
+      if (url === '/VERSION.txt') return { ok: true, text: async () => '202612282119\n' };
+      remoteFetches++;
+      return { ok: true, text: async () => '202612282120\n' };
+    }
+  };
+  vm.createContext(vSandbox);
+  vm.runInContext(await readProjectFile('js/version-check.js'), vSandbox);
+  assert.equal((await vSandbox.checkForUpdates()).latest, '202612282120');
+  assert.equal((await vSandbox.checkForUpdates()).latest, '202612282120');
+  assert.equal(remoteFetches, 1, 'second check within 12h must reuse cached latest version');
+
+  // 5) service-worker.js precaches mux-mp4.min.js and passes waitUntil on refresh
+  const sw = await readProjectFile('service-worker.js');
+  assert.match(sw, /'\/libs\/mux-mp4\.min\.js'/);
+  assert.match(sw, /event\?\.waitUntil\?\.\(refresh\)/);
+  assert.equal(existsSync(path.join(rootDir, 'libs/mux-mp4.min.js')), true);
+
+  // 6) Version consistency across package.json, js/config.js, VERSION.txt, and service-worker.js
+  const pkg = JSON.parse(await readProjectFile('package.json'));
+  const versionTxt = (await readProjectFile('VERSION.txt')).trim();
+  const configJs = await readProjectFile('js/config.js');
+  assert.equal(configJs.match(/SITE_CONFIG\s*=\s*\{[\s\S]*?version\s*:\s*['"]([^'"]+)['"]/)[1], pkg.version);
+  assert.match(versionTxt, /^\d{12}$/);
+  assert.equal(sw.match(/const\s+APP_VERSION\s*=\s*['"]([^'"]+)['"]/)[1], versionTxt);
+
+  // 7) docker-entrypoint.sh PROXY_URL parsing with credentials, IPv6, and zero secret leakage
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'libretv-ep-'));
+  try {
+    fs.writeFileSync(path.join(binDir, 'proxychains4'), '#!/bin/sh\ncat "$3"\n', { mode: 0o755 });
+    const okIpv6 = spawnSync('sh', [path.join(rootDir, 'docker-entrypoint.sh')], {
+      env: { PATH: `${binDir}:${process.env.PATH}`, PROXY_URL: 'socks5://u1:p@ss:word@[2001:db8::1]:1080' },
+      encoding: 'utf8'
+    });
+    assert.equal(okIpv6.status, 0);
+    assert.ok(okIpv6.stdout.includes('socks5 2001:db8::1 1080 u1 p@ss:word'));
+
+    const badInject = spawnSync('sh', [path.join(rootDir, 'docker-entrypoint.sh')], {
+      env: { PATH: `${binDir}:${process.env.PATH}`, PROXY_URL: 'socks5://u1:SECRET123@127.0.0.1:1080\nsocks5 1.2.3.4 9999' },
+      encoding: 'utf8'
+    });
+    assert.notEqual(badInject.status, 0);
+    assert.ok(!badInject.stderr.includes('SECRET123') && !badInject.stdout.includes('SECRET123'));
+  } finally {
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
 });
