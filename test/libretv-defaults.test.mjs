@@ -203,18 +203,27 @@ test('Cloudflare Pages proxy preserves binary image/media responses', async () =
   const proxy = await readProjectFile('functions/proxy/[[path]].js');
   const server = await readProjectFile('server.mjs');
   const middleware = await readProjectFile('functions/_middleware.js');
+  const dockerfile = await readProjectFile('Dockerfile');
 
   assert.match(proxy, /arrayBuffer\(\)/);
   assert.match(proxy, /isBinary/);
   assert.match(proxy, /!isBinary && kvNamespace/);
-  assert.match(proxy, /acceptedHashes/);
+  assert.match(proxy, /verifySessionToken/);
+  assert.match(proxy, /SESSION_COOKIE_NAME/);
   assert.match(proxy, /PASSWORD_HASH/);
+  assert.match(proxy, /'\.m4s'/);
+  assert.match(proxy, /'\.key'/);
+  assert.match(proxy, /application\/octet-stream/);
+  assert.match(proxy, /access-control-allow-origin/);
   assert.match(proxy, /movie\.douban\.com/);
   assert.match(server, /movie\.douban\.com/);
-  assert.match(server, /acceptedHashes/);
+  assert.match(server, /verifySessionToken/);
+  assert.match(server, /SESSION_COOKIE_NAME/);
   assert.match(server, /PASSWORD_HASH/);
   assert.match(server, /getTargetReferer\(targetUrl\)/);
   assert.match(middleware, /PASSWORD_HASH/);
+  assert.match(middleware, /renderEnvInjection/);
+  assert.match(dockerfile, /^ENV CORS_ORIGIN=$/m);
 });
 
 test('manifest exposes installable PWA metadata', async () => {
@@ -1292,15 +1301,16 @@ test('release metadata is bumped for this update', async () => {
 
   const changelog = await readProjectFile('CHANGELOG.md');
 
-  assert.equal(packageJson.version, '1.5.0');
-  assert.equal(lockJson.version, '1.5.0');
-  assert.equal(lockJson.packages[''].version, '1.5.0');
-  assert.match(config, /version:\s*'1\.5\.0'/);
-  assert.match(serviceWorker, /const APP_VERSION = '202612281350'/);
+  assert.equal(packageJson.version, '1.6.0');
+  assert.equal(lockJson.version, '1.6.0');
+  assert.equal(lockJson.packages[''].version, '1.6.0');
+  assert.match(config, /version:\s*'1\.6\.0'/);
+  assert.match(serviceWorker, /const APP_VERSION = '202612282119'/);
   assert.match(serviceWorker, /'\/js\/player-recommendations\.js'/);
   assert.match(serviceWorker, /'\/js\/mobile-fullscreen\.js'/);
   assert.match(serviceWorker, /'\/css\/theme\.css'/);
   assert.match(serviceWorker, /'\/js\/source-speed\.js'/);
+  assert.match(changelog, /## 1\.6\.0 - 2026-12-28[\s\S]*?HttpOnly/);
   assert.match(changelog, /## 1\.5\.0 - 2026-12-28[\s\S]*?自动探测能用的资源站/);
   assert.match(changelog, /## 1\.4\.0 - 2026-12-28[\s\S]*?deploy-api/);
   assert.match(changelog, /## 1\.3\.0 - 2026-12-28[\s\S]*?点播 API/);

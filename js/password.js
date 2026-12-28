@@ -1,21 +1,68 @@
-// 密码保护功能
+// 密码保护功能（基于服务器端 HttpOnly 会话 Cookie）
+
+let sessionVerified = null;
+
+function isLegacyPasswordHash(value) {
+    return typeof value === 'string' && /^[a-f0-9]{64}$/i.test(value) && !/^0+$/.test(value);
+}
+
+function getPasswordStorageKey() {
+    return (typeof PASSWORD_CONFIG !== 'undefined' && PASSWORD_CONFIG.localStorageKey)
+        || window.PASSWORD_CONFIG?.localStorageKey
+        || 'passwordVerified';
+}
+
+function getPasswordVerificationTTL() {
+    return (typeof PASSWORD_CONFIG !== 'undefined' && PASSWORD_CONFIG.verificationTTL)
+        || window.PASSWORD_CONFIG?.verificationTTL
+        || (7 * 24 * 60 * 60 * 1000);
+}
+
+function clearLegacyPasswordStorage() {
+    try {
+        localStorage.removeItem('userPassword');
+        localStorage.removeItem('passwordHash');
+        localStorage.removeItem('proxyAuthHash');
+    } catch {
+        // 忽略存储不可用场景
+    }
+}
+
+function markSessionVerified() {
+    sessionVerified = true;
+    clearLegacyPasswordStorage();
+    try {
+        localStorage.setItem(getPasswordStorageKey(), JSON.stringify({
+            verified: true,
+            timestamp: Date.now()
+        }));
+    } catch {
+        // 忽略存储不可用场景
+    }
+}
+
+function clearSessionVerified() {
+    sessionVerified = false;
+    clearLegacyPasswordStorage();
+    try {
+        localStorage.removeItem(getPasswordStorageKey());
+    } catch {
+        // 忽略存储不可用场景
+    }
+}
 
 /**
  * 检查是否设置了密码保护
- * 通过读取页面上嵌入的环境变量来检查
  */
 function isPasswordProtected() {
-    // 只检查普通密码
-    const pwd = window.__ENV__ && window.__ENV__.PASSWORD;
-    
-    // 检查普通密码是否有效
-    return typeof pwd === 'string' && pwd.length === 64 && !/^0+$/.test(pwd);
+    const env = window.__ENV__;
+    if (!env) return false;
+    if (env.PASSWORD_PROTECTED === true) return true;
+    return isLegacyPasswordHash(env.PASSWORD);
 }
 
 /**
  * 检查是否强制要求设置密码
- * 如果没有设置有效的 PASSWORD，则认为需要强制设置密码
- * 为了安全考虑，所有部署都必须设置密码
  */
 function isPasswordRequired() {
     return !isPasswordProtected();
@@ -23,7 +70,6 @@ function isPasswordRequired() {
 
 /**
  * 强制密码保护检查 - 防止绕过
- * 在关键操作前都应该调用此函数
  */
 function ensurePasswordProtection() {
     if (isPasswordRequired()) {
@@ -37,61 +83,83 @@ function ensurePasswordProtection() {
     return true;
 }
 
-window.isPasswordProtected = isPasswordProtected;
-window.isPasswordRequired = isPasswordRequired;
-
 /**
- * 验证用户输入的密码是否正确（异步，使用SHA-256哈希）
+ * 通过后端会话接口验证密码（不保存密码或哈希）
  */
 async function verifyPassword(password) {
     try {
-        const correctHash = window.__ENV__?.PASSWORD;
-        if (!correctHash) return false;
-
-        const inputHash = await sha256(password);
-        const isValid = inputHash === correctHash;
-
-        if (isValid) {
-            localStorage.setItem(PASSWORD_CONFIG.localStorageKey, JSON.stringify({
-                verified: true,
-                timestamp: Date.now(),
-                passwordHash: correctHash
-            }));
+        const response = await fetch('/api/auth/login', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ password })
+        });
+        if (response.ok) {
+            markSessionVerified();
+            return true;
         }
-        return isValid;
+        clearSessionVerified();
+        return false;
     } catch (error) {
         console.error('验证密码时出错:', error);
         return false;
     }
 }
 
-// 验证状态检查
+/**
+ * 检查当前会话是否已验证
+ */
 function isPasswordVerified() {
     try {
-        if (!isPasswordProtected()) return true;
+        if (!isPasswordProtected()) return false;
+        if (sessionVerified === true) return true;
+        if (sessionVerified === false) return false;
 
-        const stored = localStorage.getItem(PASSWORD_CONFIG.localStorageKey);
+        const stored = localStorage.getItem(getPasswordStorageKey());
         if (!stored) return false;
 
-        const { timestamp, passwordHash } = JSON.parse(stored);
-        const currentHash = window.__ENV__?.PASSWORD;
-
-        return timestamp && passwordHash === currentHash &&
-            Date.now() - timestamp < PASSWORD_CONFIG.verificationTTL;
+        const parsed = JSON.parse(stored);
+        if (!parsed || parsed.verified !== true || typeof parsed.timestamp !== 'number') {
+            return false;
+        }
+        if (parsed.passwordHash) {
+            return false;
+        }
+        return Date.now() - parsed.timestamp < getPasswordVerificationTTL();
     } catch (error) {
         console.error('检查密码验证状态时出错:', error);
         return false;
     }
 }
 
-// 更新全局导出
+/**
+ * 退出登录并清除会话 Cookie
+ */
+async function logoutPassword() {
+    try {
+        await fetch('/api/auth/logout', {
+            method: 'POST',
+            credentials: 'same-origin'
+        });
+    } catch (error) {
+        console.error('退出登录时出错:', error);
+    } finally {
+        clearSessionVerified();
+        showPasswordModal();
+    }
+}
+
+// 全局导出
 window.isPasswordProtected = isPasswordProtected;
 window.isPasswordRequired = isPasswordRequired;
 window.isPasswordVerified = isPasswordVerified;
 window.verifyPassword = verifyPassword;
+window.logoutPassword = logoutPassword;
 window.ensurePasswordProtection = ensurePasswordProtection;
 
-// SHA-256实现，可用Web Crypto API
+// SHA-256 实现（保留供配置导出等非鉴权功能使用）
 async function sha256(message) {
     if (window.crypto && crypto.subtle && crypto.subtle.digest) {
         const msgBuffer = new TextEncoder().encode(message);
@@ -99,7 +167,6 @@ async function sha256(message) {
         const hashArray = Array.from(new Uint8Array(hashBuffer));
         return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
     }
-    // HTTP 下调用原始 js‑sha256
     if (typeof window._jsSha256 === 'function') {
         return window._jsSha256(message);
     }
@@ -118,39 +185,33 @@ function showPasswordModal() {
         if (doubanArea) doubanArea.classList.add('hidden');
         if (passwordCancelBtn) passwordCancelBtn.classList.add('hidden');
 
-        // 检查是否需要强制设置密码
+        const title = passwordModal.querySelector('h2');
+        const description = passwordModal.querySelector('p');
+        const form = passwordModal.querySelector('form');
+        const errorMsg = document.getElementById('passwordError');
+
         if (isPasswordRequired()) {
-            // 修改弹窗内容提示用户需要先设置密码
-            const title = passwordModal.querySelector('h2');
-            const description = passwordModal.querySelector('p');
             if (title) title.textContent = '需要设置密码';
-            if (description) description.textContent = '请先在部署平台设置 PASSWORD 环境变量来保护您的实例';
-            
-            // 隐藏密码输入框和提交按钮，只显示提示信息
-            const form = passwordModal.querySelector('form');
-            const errorMsg = document.getElementById('passwordError');
+            if (description) description.textContent = '请先在部署平台设置 PASSWORD 或 PASSWORD_HASH 环境变量来保护您的实例';
             if (form) form.style.display = 'none';
             if (errorMsg) {
-                errorMsg.textContent = '为确保安全，必须设置 PASSWORD 环境变量才能使用本服务，请联系管理员进行配置';
+                errorMsg.textContent = '为确保安全，必须设置 PASSWORD 或 PASSWORD_HASH 环境变量才能使用本服务，请联系管理员进行配置';
                 errorMsg.classList.remove('hidden');
-                errorMsg.className = 'text-red-500 mt-2 font-medium'; // 改为更醒目的红色
+                errorMsg.className = 'text-red-500 mt-2 font-medium';
             }
         } else {
-            // 正常的密码验证模式
-            const title = passwordModal.querySelector('h2');
-            const description = passwordModal.querySelector('p');
             if (title) title.textContent = '访问验证';
             if (description) description.textContent = '请输入密码继续访问';
-            
-            const form = passwordModal.querySelector('form');
             if (form) form.style.display = 'block';
+            if (errorMsg) {
+                errorMsg.textContent = '密码错误，请重试';
+                errorMsg.className = 'text-red-500 mt-2 hidden';
+            }
         }
 
         passwordModal.style.display = 'flex';
 
-        // 只有在非强制设置密码模式下才聚焦输入框
         if (!isPasswordRequired()) {
-            // 确保输入框获取焦点
             setTimeout(() => {
                 const passwordInput = document.getElementById('passwordInput');
                 if (passwordInput) {
@@ -167,10 +228,8 @@ function showPasswordModal() {
 function hidePasswordModal() {
     const passwordModal = document.getElementById('passwordModal');
     if (passwordModal) {
-        // 隐藏密码错误提示
         hidePasswordError();
 
-        // 清空密码输入框
         const passwordInput = document.getElementById('passwordInput');
         if (passwordInput) passwordInput.value = '';
 
@@ -213,8 +272,6 @@ async function handlePasswordSubmit() {
     const password = passwordInput ? passwordInput.value.trim() : '';
     if (await verifyPassword(password)) {
         hidePasswordModal();
-
-        // 触发密码验证成功事件
         document.dispatchEvent(new CustomEvent('passwordVerified'));
     } else {
         showPasswordError();
@@ -226,23 +283,62 @@ async function handlePasswordSubmit() {
 }
 
 /**
- * 初始化密码验证系统
+ * 初始化密码验证系统：先向后端查询会话状态并同步前端状态
  */
-function initPasswordProtection() {
-    // 如果需要强制设置密码，显示警告弹窗
-    if (isPasswordRequired()) {
-        showPasswordModal();
-        return;
+async function initPasswordProtection() {
+    const wasVerified = isPasswordVerified();
+    try {
+        let status;
+        if (window.ProxyAuth?.checkSession) {
+            status = await window.ProxyAuth.checkSession();
+        } else {
+            const response = await fetch('/api/auth/status', {
+                method: 'GET',
+                credentials: 'same-origin',
+                cache: 'no-store'
+            });
+            if (response.ok) {
+                status = await response.json();
+            } else {
+                status = { error: true };
+            }
+        }
+
+        if (status && !status.error) {
+            window.__ENV__ = window.__ENV__ || {};
+            window.__ENV__.PASSWORD_PROTECTED = Boolean(status.configured);
+
+            if (!status.configured) {
+                clearSessionVerified();
+                showPasswordModal();
+                return;
+            }
+            if (status.authenticated) {
+                markSessionVerified();
+                hidePasswordModal();
+                if (!wasVerified) {
+                    document.dispatchEvent(new CustomEvent('passwordVerified'));
+                }
+                return;
+            }
+            clearSessionVerified();
+            showPasswordModal();
+            return;
+        }
+    } catch (error) {
+        console.warn('检查会话状态失败，使用本地状态回退:', error);
     }
-    
-    // 如果设置了密码但用户未验证，显示密码输入框
-    if (isPasswordProtected() && !isPasswordVerified()) {
+
+    if (isPasswordRequired() || !isPasswordVerified()) {
         showPasswordModal();
-        return;
     }
 }
 
-// 在页面加载完成后初始化密码保护
+window.showPasswordModal = showPasswordModal;
+window.hidePasswordModal = hidePasswordModal;
+window.handlePasswordSubmit = handlePasswordSubmit;
+window.initPasswordProtection = initPasswordProtection;
+
 document.addEventListener('DOMContentLoaded', function () {
     initPasswordProtection();
 });

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
@@ -235,12 +236,38 @@ test('when the first four lines fail the next ones are tried', async t => {
 });
 
 test('addresses returned by sources cannot reach the internal network', async t => {
-  for (const address of ['127.0.0.1', '10.0.0.1', '100.100.100.200', '169.254.169.254', '::1', '::ffff:10.0.0.1']) assert.ok(isPrivateAddress(address), address);
+  for (const address of [
+    '127.0.0.1', '10.0.0.1', '100.100.100.200', '169.254.169.254', '240.0.0.1',
+    '::', '::1', '::7f00:1', '::ffff:10.0.0.1', '::ffff:7f00:1', '::ffff:a00:1',
+    '::ffff:c0a8:101', '::ffff:a9fe:a9fe', '::ffff:0:127.0.0.1', '::ffff:0:0:1',
+    '64:ff9b::127.0.0.1', '64:ff9b::7f00:1', '64:ff9b:1::1',
+    'fc00::1', 'fe80::1%en0', 'fec0::1', 'ff02::1', '2002:7f00:0001::1'
+  ]) assert.ok(isPrivateAddress(address), address);
   assert.ok(!isPrivateAddress('1.1.1.1'));
+  assert.ok(!isPrivateAddress('2606:4700:4700::1111'));
   const server = http.createServer((req, res) => res.end('secret'));
   const base = await listen(server);
   t.after(() => { server.closeAllConnections(); server.close(); });
-  for (const url of [base, base.replace('127.0.0.1', 'localhost'), 'http://100.100.100.200/latest/meta-data/', 'file:///etc/passwd']) {
+  for (const url of [
+    base, base.replace('127.0.0.1', 'localhost'),
+    'http://[::ffff:7f00:1]/', 'http://[64:ff9b::7f00:1]/',
+    'http://100.100.100.200/latest/meta-data/', 'file:///etc/passwd'
+  ]) {
     await assert.rejects(nodeFetch(url, { timeout: 2000 }), url);
   }
+
+  // Malformed redirect Location rejects cleanly instead of crashing Node.
+  const origGet = http.get;
+  http.get = (_url, _opts, cb) => {
+    const req = new EventEmitter();
+    req.destroy = () => {};
+    const res = new EventEmitter();
+    res.statusCode = 302;
+    res.headers = { location: 'http://[::1' };
+    res.resume = () => {};
+    queueMicrotask(() => cb(res));
+    return req;
+  };
+  t.after(() => { http.get = origGet; });
+  await assert.rejects(nodeFetch('http://93.184.216.34/redir', { timeout: 2000 }), /无效的重定向地址/);
 });

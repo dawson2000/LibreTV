@@ -1,14 +1,14 @@
 // 全局常量配置
-const PROXY_URL = '/proxy/';    // 适用于 Cloudflare, Netlify (带重写), Vercel (带重写)
+const PROXY_URL = '/proxy/';    // 适用于 Cloudflare Pages、Node 和 Docker 部署
 // const HOPLAYER_URL = 'https://hoplayer.com/index.html';
 const SEARCH_HISTORY_KEY = 'videoSearchHistory';
 const MAX_HISTORY_ITEMS = 5;
 
 // 密码保护配置
-// 注意：PASSWORD 环境变量是必需的，所有部署都必须设置密码以确保安全
+// 注意：PASSWORD 或 PASSWORD_HASH 环境变量是必需的，所有部署都必须设置密码以确保安全
 const PASSWORD_CONFIG = {
-    localStorageKey: 'passwordVerified',  // 存储验证状态的键名
-    verificationTTL: 90 * 24 * 60 * 60 * 1000  // 验证有效期（90天，约3个月）
+    localStorageKey: 'passwordVerified',  // 存储验证状态的键名（不保存密码或哈希）
+    verificationTTL: 7 * 24 * 60 * 60 * 1000  // 验证有效期（7天，与会话 Cookie 一致）
 };
 
 // 网站信息配置
@@ -17,7 +17,7 @@ const SITE_CONFIG = {
     url: '',
     description: '免费在线视频搜索与观看平台',
     logo: 'image/logo.png',
-    version: '1.5.0'
+    version: '1.6.0'
 };
 
 const DEFAULT_SELECTED_APIS = ['ysgc', 'ffzy', 'bfzy', 'jszy', 'wujin'];

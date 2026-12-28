@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import { onRequest } from '../functions/proxy/[[path]].js';
+import { SESSION_COOKIE_NAME, createSessionToken, sha256Hex } from '../server-api/auth.mjs';
 
 const rootDir = path.resolve(import.meta.dirname, '..');
 
 async function loadSourceSpeed(fetchImpl) {
-  const window = { ProxyAuth: { addAuthToProxyUrl: async url => `${url}?auth=test-hash` } };
+  const window = { ProxyAuth: { addAuthToProxyUrl: async url => url } };
   const sandbox = {
     window, URL, AbortController, DOMException, TextDecoder, performance, setTimeout, clearTimeout,
     fetch: fetchImpl
@@ -201,10 +201,12 @@ test('source speed ranks smooth sources above faster but stuttering ones', async
 test('Cloudflare proxy streams authorized range probes up to 2 MiB without caching', async () => {
   const target = 'https://media.example/segment.ts';
   const password = 'test-password';
-  const auth = createHash('sha256').update(password).digest('hex');
-  const makeRequest = range => new Request(`https://libretv.example/proxy/${encodeURIComponent(target)}?auth=${auth}&probe=1`, {
-    headers: { Range: range }
-  });
+  const hash = await sha256Hex(password);
+  const token = await createSessionToken(hash);
+  const makeRequest = (range, { cookie = `${SESSION_COOKIE_NAME}=${token}`, query = 'probe=1' } = {}) => new Request(
+    `https://libretv.example/proxy/${encodeURIComponent(target)}?${query}`,
+    { headers: { Range: range, ...(cookie ? { Cookie: cookie } : {}) } }
+  );
   const originalFetch = globalThis.fetch;
   let upstreamRange;
   globalThis.fetch = async (_url, options) => {
@@ -215,6 +217,14 @@ test('Cloudflare proxy streams authorized range probes up to 2 MiB without cachi
     });
   };
   try {
+    // Legacy ?auth= query param without HttpOnly session cookie must be rejected.
+    const legacy = await onRequest({
+      request: makeRequest('bytes=0-2097151', { cookie: '', query: `auth=${hash}&probe=1` }),
+      env: { PASSWORD: password },
+      waitUntil() {}
+    });
+    assert.equal(legacy.status, 401);
+
     const response = await onRequest({ request: makeRequest('bytes=0-2097151'), env: { PASSWORD: password }, waitUntil() {} });
     assert.equal(upstreamRange, 'bytes=0-2097151');
     assert.equal(response.status, 206);
