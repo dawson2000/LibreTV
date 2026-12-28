@@ -244,6 +244,14 @@ function createSsrfError(message) {
   return err;
 }
 
+function isSsrfError(error, depth = 0) {
+  if (!error || typeof error !== 'object' || depth > 6) return false;
+  if (error.ssrfBlocked === true) return true;
+  if (error.cause && isSsrfError(error.cause, depth + 1)) return true;
+  if (Array.isArray(error.errors) && error.errors.some(item => isSsrfError(item, depth + 1))) return true;
+  return false;
+}
+
 // 每次建立连接（包括跳转后的地址）都检查解析出的 IP，域名指向内网或跳转到内网都会被拒绝
 function safeLookup(hostname, options, callback) {
   if (typeof options === 'function') {
@@ -337,7 +345,7 @@ function getTargetReferer(targetUrl) {
 function shouldRetryProxyError(error, signal) {
   if (signal?.aborted) return false;
   if (axios.isCancel(error) || error?.code === 'ERR_CANCELED') return false;
-  if (error?.ssrfBlocked) return false;
+  if (isSsrfError(error)) return false;
   if (error?.response) {
     const status = Number(error.response.status);
     return status >= 500 && status < 600;
@@ -404,7 +412,10 @@ function streamUpstreamResponse(upstreamResponse, { res, controller, probe, isDi
     });
   }
 
+  let handledError = false;
   const handleStreamError = () => {
+    if (handledError) return;
+    handledError = true;
     controller.abort();
     limiter.unpipe(res);
     if (!upstreamStream.destroyed) upstreamStream.destroy();
@@ -429,6 +440,7 @@ function streamUpstreamResponse(upstreamResponse, { res, controller, probe, isDi
   upstreamStream.on('error', handleStreamError);
   limiter.on('error', handleStreamError);
   res.on('error', () => {
+    handledError = true;
     controller.abort();
     limiter.unpipe(res);
     if (!upstreamStream.destroyed) upstreamStream.destroy();
@@ -559,7 +571,7 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
       error?.response?.data?.destroy?.();
       return;
     }
-    if (error?.ssrfBlocked) {
+    if (isSsrfError(error)) {
       return res.status(400).send('无效的 URL');
     }
     console.error('代理请求错误:', error.message);
