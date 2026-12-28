@@ -9,15 +9,15 @@
     });
 
     const referrer = document.referrer;
-    const backUrl = currentParams.get('back');
+    const explicitReturn = (currentParams.get('returnUrl') || '').trim() || (currentParams.get('back') || '').trim();
 
-    // 确定返回URL优先级：1. 指定的back参数 2. referrer 3. 首页
+    // 确定返回URL优先级：1. 指定的returnUrl/back参数 2. referrer 3. 首页
     let returnUrl = '';
-    if (backUrl) {
+    if (explicitReturn) {
         try {
-            returnUrl = decodeURIComponent(backUrl);
+            returnUrl = decodeURIComponent(explicitReturn);
         } catch {
-            returnUrl = backUrl;
+            returnUrl = explicitReturn;
         }
     } else if (referrer && referrer.trim() !== '') {
         returnUrl = referrer;
@@ -37,9 +37,7 @@
         returnUrl = '/';
     }
 
-    if (!playerUrlObj.searchParams.has('returnUrl')) {
-        playerUrlObj.searchParams.set('returnUrl', returnUrl);
-    }
+    playerUrlObj.searchParams.set('returnUrl', returnUrl);
 
     try {
         localStorage.setItem('lastPageUrl', returnUrl);
