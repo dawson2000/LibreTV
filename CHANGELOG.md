@@ -2,6 +2,16 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.3.0 - 2026-12-28
+
+### 新增
+
+- 点播 API（`/api/v1`）：给语音助手等程序用的只读接口，可以搜索、看简介和分集、按片名和集数取播放地址、换线路、浏览热门与分类。
+  - 只接受 GET；key 只认请求头，写在网址里一律拒绝。使用单独的环境变量 `API_KEY`（至少 16 位），不设置则关闭。
+  - `/api/v1/guide` 是给 agent 看的使用说明，`/api/v1/openapi.json` 可直接生成工具。
+  - 播放列表会先去广告。资源站不让服务器所在地区访问时，返回原始地址并标明 `verified: false`。
+  - Cloudflare Pages 和 Node / Docker 可用；不包含成人资源站。
+
 ## 1.2.62 - 2026-12-10
 
 ### 修复

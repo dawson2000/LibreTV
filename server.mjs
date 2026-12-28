@@ -8,6 +8,7 @@ import crypto from 'crypto';
 import dns from 'dns';
 import net from 'net';
 import dotenv from 'dotenv';
+import { handleApi } from './server-api/api.mjs';
 
 dotenv.config();
 
@@ -337,6 +338,34 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
       res.status(500).send(`请求失败: ${error.message}`);
     }
   }
+});
+
+// 点播 API 取资源站数据用：同样拒绝内网地址，跳转后的地址也要检查
+async function fetchText(url, { timeout, accept, referer }) {
+  if (!isValidUrl(url)) throw new Error('无效的 URL');
+  const response = await axios({
+    method: 'get',
+    url,
+    responseType: 'text',
+    transformResponse: data => data,
+    timeout,
+    signal: AbortSignal.timeout(timeout),
+    maxContentLength: 12 * 1024 * 1024,
+    ...(usesEnvProxy ? {} : { lookup: safeLookup }),
+    maxRedirects: 5,
+    beforeRedirect: options => { if (!isValidUrl(options.href)) throw new Error('跳转到了不允许的地址'); },
+    headers: { 'User-Agent': config.userAgent, Accept: accept, Referer: referer || getTargetReferer(url) }
+  });
+  return { body: response.data, url: response.request?.res?.responseUrl || url };
+}
+
+app.use('/api/v1', async (req, res) => {
+  const request = new Request(new URL(req.originalUrl, 'http://localhost'), {
+    method: req.method,
+    headers: { authorization: req.headers.authorization || '', 'x-api-key': String(req.headers['x-api-key'] || '') }
+  });
+  const response = await handleApi(request, { apiKey: process.env.API_KEY, fetchText });
+  res.status(response.status).set(Object.fromEntries(response.headers)).send(await response.text());
 });
 
 // 第三方库与图片很少变，可以长缓存；本站的页面、脚本、样式和 Service Worker 每次都要确认，

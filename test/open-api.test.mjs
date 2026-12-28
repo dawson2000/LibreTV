@@ -1,0 +1,184 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import test from 'node:test';
+import vm from 'node:vm';
+import { handleApi, ROUTES } from '../server-api/api.mjs';
+import { SITES } from '../server-api/shared.mjs';
+import * as catalog from '../server-api/catalog.mjs';
+import { absolutize, loadPlaylist, pickVariant } from '../server-api/stream.mjs';
+
+const KEY = 'unit-test-key-0123456789';
+const read = path => readFile(new URL(`../${path}`, import.meta.url), 'utf8');
+const row = (id, name, extra = {}) => ({ vod_id: id, vod_name: name, vod_year: '2024', type_name: '国产剧', vod_play_from: 'm3u8', vod_play_url: '第01集$https://cdn.example/a/1.m3u8#第02集$https://cdn.example/a/2.m3u8', ...extra });
+const film = (id, name, extra = {}) => row(id, name, { type_name: '动作片', vod_play_url: `HD$https://cdn.example/f${id}/index.m3u8`, ...extra });
+const PLAYLIST = ['#EXTM3U', '#EXT-X-KEY:METHOD=AES-128,URI="k.key"', '#EXTINF:6,', '0001.ts', '#EXTINF:6,', '/x/0002.ts', '#EXT-X-ENDLIST'].join('\n');
+
+// rows: { 资源站代码: [条目] }；playlists: url => 文本或抛错
+function upstream(rows, playlists = () => PLAYLIST) {
+  const calls = [];
+  const fetchText = async url => {
+    calls.push(url);
+    const source = Object.keys(SITES).find(code => url.startsWith(`${SITES[code].api}?`));
+    if (!source) return { body: playlists(url), url };
+    if (rows === 'down') throw new Error('timeout');
+    const query = new URL(url).searchParams;
+    const list = (rows[source] || []).filter(item => query.has('ids') ? String(item.vod_id) === query.get('ids') : `${item.vod_name}${item.vod_sub || ''}`.includes(query.get('wd')));
+    return { body: JSON.stringify({ list }), url };
+  };
+  return { fetchText, calls };
+}
+async function call(path, { fetchText = async () => { throw new Error('不该联网'); }, headers = { authorization: `Bearer ${KEY}` }, method = 'GET', apiKey = KEY } = {}) {
+  const response = await handleApi(new Request(`https://site.example/api/v1${path}`, { method, headers }), { apiKey, fetchText });
+  const body = await response.text();
+  return { status: response.status, headers: response.headers, body: /json/.test(response.headers.get('content-type')) ? JSON.parse(body) : body };
+}
+const q = params => `?${new URLSearchParams(params)}`;
+test.beforeEach(() => catalog.clearCache());
+
+test('the key is accepted only from a request header', async () => {
+  assert.equal((await call('')).status, 200);
+  assert.equal((await call('', { headers: { 'x-api-key': KEY } })).status, 200);
+  assert.equal((await call('', { headers: {} })).body.error.code, 'unauthorized');
+  assert.equal((await call('', { headers: { authorization: 'Bearer wrong' } })).status, 401);
+  // 即使请求头正确，网址里带 key 也拒绝
+  for (const name of ['key', 'api_key', 'apikey', 'API_KEY', 'token', 'access_token', 'auth', 'x-api-key', 'authorization']) {
+    for (const headers of [{}, { authorization: `Bearer ${KEY}` }]) {
+      const result = await call(q({ [name]: KEY }), { headers });
+      assert.equal(result.status, 401, name);
+      assert.equal(result.body.error.code, 'key_in_url', name);
+    }
+  }
+  assert.equal((await call(`/search${q({ q: KEY })}`)).body.error.code, 'key_in_url');
+});
+
+test('the API stays off without a key of its own, and every endpoint needs it', async () => {
+  for (const apiKey of ['', 'short']) assert.equal((await call('', { apiKey, headers: { authorization: `Bearer ${apiKey}` } })).body.error.code, 'api_disabled');
+  for (const path of Object.keys(ROUTES)) assert.equal((await call(path, { headers: {} })).status, 401, path);
+});
+
+test('the API is GET only', async () => {
+  for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']) assert.equal((await call('/search', { method })).status, 405, method);
+});
+
+test('parameters are checked and explained', async () => {
+  assert.equal((await call('/search')).body.error.code, 'missing_parameter');
+  assert.equal((await call('/search?wd=1')).body.error.code, 'unknown_parameter');
+  assert.equal((await call('/search?q=a&limit=999')).body.error.code, 'invalid_parameter');
+  assert.equal((await call('/nope')).body.error.code, 'unknown_endpoint');
+  assert.equal((await call('/constructor')).body.error.code, 'unknown_endpoint');
+  // 编号只能指向内置的资源站，不能塞网址
+  for (const id of ['http://10.0.0.1/', 'constructor:1', 'ckzy:1', 'ffzy:1&x=2', 'ffzy:../1']) assert.equal((await call(`/detail${q({ id })}`)).body.error.code, 'invalid_id', id);
+  assert.equal((await call(`/browse${q({ genre: '古装' })}`)).body.error.code, 'invalid_parameter');
+});
+
+test('search merges one title across sources and leaves out adult and commentary entries', async () => {
+  const { fetchText } = upstream({
+    ysgc: [row(1, '庆余年 第二季'), row(2, '庆余年解说', { type_name: '电影解说' })],
+    ffzy: [row(3, '庆余年第二季', { vod_year: '2025' }), film(4, '庆余年第二季')],
+    bfzy: [row(5, '庆余年伦理版', { type_name: '伦理片' })]
+  });
+  const { body } = await call(`/search${q({ q: '庆余年第2季' })}`, { fetchText });
+  assert.deepEqual(body.results.map(item => [item.kind, item.lines]).sort(), [['剧集', 2], ['电影', 1]].sort());
+  assert.ok(!Object.keys(SITES).includes('ckzy'));
+});
+
+test('play picks the episode by number and links next, previous and another line', async () => {
+  const { fetchText } = upstream({ ysgc: [row(1, '庆余年第二季')], ffzy: [row(3, '庆余年第二季')] });
+  const { status, body } = await call(`/play${q({ title: '庆余年第2季', episode: '2' })}`, { fetchText });
+  assert.equal(status, 200);
+  assert.deepEqual(body.episode, { index: 2, name: '第02集', total: 2 });
+  assert.equal(body.next, null);
+  assert.match(body.previous.play_path, /index=1$/);
+  assert.equal(body.stream.verified, true);
+  const other = await call(body.switch_line_path.replace('/api/v1', ''), { fetchText });
+  assert.notEqual(other.body.id, body.id);
+  assert.equal(other.body.episode.name, '第02集');
+  assert.equal((await call(other.body.switch_line_path.replace('/api/v1', ''), { fetchText })).body.error.code, 'no_more_lines');
+  assert.equal((await call(`/play${q({ title: '庆余年第二季', episode: '9' })}`, { fetchText })).body.error.code, 'episode_not_found');
+  assert.equal((await call(`/play${q({ title: '庆余年第二季', episode: 'latest' })}`, { fetchText })).body.episode.index, 2);
+});
+
+test('play asks when several titles fit, and a year settles it', async () => {
+  const { fetchText } = upstream({ ffzy: [film(1, '新世界', { vod_year: '2013' }), row(2, '新世界', { vod_year: '2020' })] });
+  const asked = await call(`/play${q({ title: '新世界' })}`, { fetchText });
+  assert.equal(asked.status, 409);
+  assert.equal(asked.body.error.choices.length, 2);
+  assert.equal((await call(`/play${q({ title: '新世界', year: '2020' })}`, { fetchText })).body.id, 'ffzy:2');
+  assert.equal((await call(`/play${q({ title: '新世界', year: '2012' })}`, { fetchText })).body.id, 'ffzy:1');
+  assert.equal((await call(`/play${q({ title: '新世' })}`, { fetchText })).status, 409, '不完全同名不自作主张');
+});
+
+test('a bare title means season one', async () => {
+  const { fetchText } = upstream({ ffzy: [row(1, '庆余年第一季', { vod_year: '2019', vod_sub: '庆余年' }), row(2, '庆余年第二季')] });
+  assert.equal((await call(`/play${q({ title: '庆余年' })}`, { fetchText })).body.id, 'ffzy:1');
+});
+
+test('a line the server cannot reach is still returned, marked unverified', async () => {
+  const { fetchText } = upstream({ ffzy: [film(1, '流浪地球')] }, () => { throw new Error('HTTP 403'); });
+  const { status, body } = await call(`/play${q({ title: '流浪地球' })}`, { fetchText });
+  assert.equal(status, 200);
+  assert.equal(body.stream.verified, false);
+  assert.equal(body.stream.direct_url, 'https://cdn.example/f1/index.m3u8');
+  assert.equal((await call(body.stream.playlist_path.replace('/api/v1', ''), { fetchText })).body.error.code, 'playlist_unavailable');
+});
+
+test('sources being down is not reported as a missing title', async () => {
+  assert.equal((await call(`/play${q({ title: '流浪地球' })}`, upstream('down'))).body.error.code, 'upstream_unavailable');
+  assert.equal((await call(`/play${q({ title: '流浪地球' })}`, upstream({}))).body.error.code, 'not_found');
+});
+
+test('episode names of every style are matched', () => {
+  const list = (...names) => names.map(name => ({ name, url: 'x' }));
+  assert.equal(catalog.findEpisode(list('01', '02', '10'), '10'), 2);
+  assert.equal(catalog.findEpisode(list('第1期上', '第1期下', '第2期上'), '第1期下'), 1);
+  assert.equal(catalog.findEpisode(list('第1期上', '第1期下', '第2期上'), '2'), 2);
+  assert.equal(catalog.findEpisode(list('20261101', '20261108'), '2'), 1);
+  assert.equal(catalog.findEpisode(list('第01集', '第03集'), '2'), -1);
+  assert.equal(catalog.findEpisode(list('1080P'), ''), 0);
+  assert.equal(catalog.findEpisode(list('HD中字'), '1'), 0);
+});
+
+test('the playlist has absolute addresses, no key, and respects the height limit', async () => {
+  assert.match(absolutize(PLAYLIST, 'https://cdn.example/a/b/i.m3u8'), /URI="https:\/\/cdn\.example\/a\/b\/k\.key"[\s\S]*https:\/\/cdn\.example\/a\/b\/0001\.ts[\s\S]*https:\/\/cdn\.example\/x\/0002\.ts/);
+  const variants = [{ height: 1080 }, { height: 720 }, { height: 480 }];
+  assert.equal(pickVariant(variants, 720).height, 720);
+  assert.equal(pickVariant(variants, 200).height, 480);
+  assert.equal(pickVariant(variants, null).height, 1080);
+  const master = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=9,RESOLUTION=1920x1080\nhi/i.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=5,RESOLUTION=1280x720\nlo/i.m3u8';
+  const result = await loadPlaylist('https://cdn.example/i.m3u8', 720, async url => ({ body: url.endsWith('.example/i.m3u8') ? master : PLAYLIST, url }));
+  assert.equal(result.height, 720);
+  assert.match(result.content, /cdn\.example\/lo\/0001\.ts/);
+  const { fetchText } = upstream({ ffzy: [film(1, '流浪地球')] });
+  const response = await call(`/playlist${q({ id: 'ffzy:1' })}`, { fetchText });
+  assert.match(response.headers.get('content-type'), /mpegurl/);
+  assert.ok(!response.body.includes(KEY));
+});
+
+test('browse maps Douban results to playable requests', async () => {
+  const fetchText = async url => {
+    assert.match(url, /^https:\/\/m\.douban\.com\/rexxar\/api\/v2\/movie\/recommend/);
+    return { body: JSON.stringify({ total: 50, items: [{ type: 'movie', id: '1', title: '美丽人生', card_subtitle: '1997 / 意大利 / 剧情', rating: { value: 9.5 } }] }), url };
+  };
+  const { body } = await call(`/browse${q({ genre: '喜剧', sort: 'score' })}`, { fetchText });
+  assert.deepEqual({ ...body.results[0], play_path: undefined }, { title: '美丽人生', year: '1997', region: '意大利', rating: 9.5, play_path: undefined });
+  assert.equal(body.has_more, true);
+});
+
+test('the guide and the OpenAPI file cover every endpoint', async () => {
+  const guide = (await call('/guide')).body;
+  const spec = (await call('/openapi.json')).body;
+  for (const path of ['/play', '/search', '/detail', '/browse']) assert.ok(guide.includes(`/api/v1${path}`), path);
+  assert.equal(Object.keys(spec.paths).length, Object.keys(ROUTES).length);
+  assert.ok(Object.values(spec.paths).every(methods => Object.keys(methods).join() === 'get'));
+});
+
+test('sources and content filters stay in step with the website', async () => {
+  const sandbox = { window: {}, URL, console };
+  vm.runInNewContext(await read('js/config.js'), sandbox);
+  assert.deepEqual(catalog.DEFAULT_SOURCES, [...sandbox.window.DEFAULT_SELECTED_APIS]);
+  const app = await read('js/app.js');
+  const words = name => vm.runInNewContext(`${new RegExp(`${name} = (\\[[^\\]]*\\])`).exec(app)[1]}.join()`);
+  assert.equal(catalog.BLOCKED_CATEGORIES.join(), words('YELLOW_CATEGORY_KEYWORDS'));
+  assert.equal(catalog.BLOCKED_TITLES.join(), words('YELLOW_TITLE_KEYWORDS'));
+  assert.equal(globalThis.window, undefined);
+});

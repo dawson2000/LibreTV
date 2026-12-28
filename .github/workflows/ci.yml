@@ -63,6 +63,7 @@ jobs:
           node --check scripts/smoke-browser.mjs
           node --check service-worker.js
           node --check server.mjs
+          for file in server-api/*.mjs; do node --check "$file"; done
 
       - name: Check whitespace
         run: git diff --check -- . ':(exclude)package-lock.json'
