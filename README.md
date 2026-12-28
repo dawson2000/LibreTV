@@ -225,6 +225,7 @@ npm start              # 开发时用 npm run dev，改代码自动重启
 |---|---|---|
 | `PASSWORD` | 全部 | **必填**，访问密码 |
 | `PASSWORD_HASH` | Cloudflare / Node / Docker | 可代替 `PASSWORD`，填密码的 SHA-256（小写十六进制），不留明文。生成：`printf '%s' '你的密码' \| sha256sum` |
+| `API_KEY` | Cloudflare / Node / Docker | 可选，开启[点播 API](#-点播-api给语音助手和其他程序用)。至少 16 位，建议用 `openssl rand -hex 32` 生成，不要和访问密码相同；不设置则 API 关闭 |
 | `PORT` | Node / Docker | 监听端口，默认 `8080` |
 | `PROXY_URL` | Docker | 服务器访问资源站时使用的代理，如 `socks5://192.168.1.2:7890`（支持 http / socks4 / socks5） |
 | `REQUEST_TIMEOUT` | Node / Docker | 代理请求超时，毫秒，默认 `5000` |
@@ -243,6 +244,34 @@ npm start              # 开发时用 npm run dev，改代码自动重启
 - **本地运行**：`git pull` 后重启。
 
 打开过的页面会在下次访问时自动换成新版；如果样式看起来不对，刷新一次即可。
+
+## 🔌 点播 API（给语音助手和其他程序用）
+
+只读接口，让语音助手、电视盒子脚本等程序找片并取得播放地址。只能查和看，不能改任何设置，也不控制播放器。
+
+**开启**：设置环境变量 `API_KEY`（至少 16 位，用 `openssl rand -hex 32` 生成），Cloudflare 上设置后要重试一次部署。不设置时 API 关闭。
+
+**调用**：只接受 GET，key 只能放在请求头里，写在网址里一律拒绝。
+
+```bash
+curl -H "Authorization: Bearer 你的key" -G "https://你的网站/api/v1/play" \
+  --data-urlencode "title=庆余年第二季" --data-urlencode "episode=5"
+```
+
+| 接口 | 作用 |
+|---|---|
+| `/api/v1/play` | 按片名（或编号）和集数取播放地址，自动挑线路，附上一集、下一集、换线路的地址 |
+| `/api/v1/search` | 按片名搜索，多个资源站的同一部片合并成一条 |
+| `/api/v1/detail` | 简介、演员、评分、分集列表 |
+| `/api/v1/browse` | 热门、分类、高分推荐 |
+| `/api/v1/playlist` | 去掉广告的播放列表 |
+| `/api/v1/guide` | 给 agent 看的使用说明，直接放进提示词即可 |
+| `/api/v1/openapi.json` | OpenAPI 描述，可直接生成工具 |
+
+**说明**：
+- 多数资源站拒绝海外访问，部署在 Cloudflare 时服务器经常取不到播放列表。这时返回 `verified: false` 和原始地址，国内设备一般能正常播放，但广告没有去掉。部署在国内网络的 Docker / Node 没有这个问题。
+- 不包含成人资源站。Vercel、Netlify 上没有这个接口。
+- 网页的观看记录保存在浏览器里，API 读不到。
 
 ## ❓ 常见问题
 
