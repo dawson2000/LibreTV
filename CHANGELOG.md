@@ -2,6 +2,20 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.6.0 - 2026-12-28
+
+### 安全加固
+
+- 认证迁移为服务端签名的 `HttpOnly; SameSite=Lax` 会话 Cookie（新增零依赖 `server-api/auth.mjs`，基于 Web Crypto HMAC-SHA256，Node 与 Cloudflare Pages 共用；新增 `/api/auth/status`、`/api/auth/login`、`/api/auth/logout`）。网页 HTML 不再注入密码或哈希，`/proxy/*` 不再接受 `?auth=` 查询参数或依赖本地存储里的哈希。
+- Node 服务端加固：`server.mjs` 支持 `HOST` 绑定、禁用 `x-powered-by`、移除全局宽松 CORS（`/api/v1` 独立配置，`/proxy/*` 默认同源且 `Dockerfile`/`.env.example` 不再默认通配 `CORS_ORIGIN=*`）、静态文件改为严格白名单并拦截路径穿越与隐藏文件；`/proxy/*` 增加每 IP 限速、50 MiB 流式体积上限、客户端断开即取消上游请求、仅重试网络错误与 5xx、以及嵌套 `cause` 的 SSRF 拦截识别。
+- `server-api/node-fetch.mjs` 扩展 IPv4/IPv6 SSRF 拦截（压缩 IPv4 映射 IPv6、`::ffff:0:0/96`、`::/96`、`64:ff9b::/96`、`240.0.0.0/4`、`%zone` 后缀）并对异常重定向地址安全报错。
+- Cloudflare Pages 边缘函数：`/proxy/*` 改为严格校验会话 Cookie、补齐 `.m4s`/`.key`/`application/octet-stream` 二进制透传与 `Range` 转发、剥离上游 CORS 头并对齐私有地址 SSRF 拦截。
+- 前端修复：`/api/*` 拦截器仅拦截 `/api/search`、`/api/detail`、`/api/special`；修复已登录用户进入 `player.html` 时 `passwordVerified` 事件重复触发导致播放器二次初始化；修复诊断页会话检测。
+
+### 清理
+
+- 移除未验证的 Vercel / Netlify / Render 遗留平台配置及未使用的 `node-fetch` 依赖。
+
 ## 1.5.0 - 2026-12-28
 
 ### 变更
