@@ -46,39 +46,149 @@ if ! id -u "$APP_USER" >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin "$APP_USER"
 fi
 
-# Extract a key's value from an existing env file or systemd Environment= lines without printing secrets.
-read_existing_var() {
-  local key="$1"
-  local val=""
-  if [ -f "$ENV_FILE" ]; then
-    val="$(sed -n "s/^${key}=//p" "$ENV_FILE" | head -n 1 || true)"
-  fi
-  if [ -z "$val" ] && [ -f "$SERVICE_FILE" ]; then
-    val="$(grep -E "^[[:space:]]*Environment=.*(^|[[:space:]]|\"|' )${key}=" "$SERVICE_FILE" \
-      | head -n 1 \
-      | sed -n "s/.*[[:space:]\"']${key}=\([^\"'[:space:]]*\).*/\1/p" || true)"
-    if [ -z "$val" ]; then
-      val="$(sed -n "s/^[[:space:]]*Environment=${key}=\([^[:space:]]*\).*/\1/p" "$SERVICE_FILE" | head -n 1 || true)"
-    fi
-    if [ -z "$val" ]; then
-      val="$(sed -n "s/^[[:space:]]*Environment=\"${key}=\([^\"]*\)\".*/\1/p" "$SERVICE_FILE" | head -n 1 || true)"
-    fi
-  fi
-  printf '%s' "$val"
-}
-
 # Build /etc/libretv.env preserving existing auth/runtime settings (never echoes values).
 tmp_env="$(mktemp /etc/libretv.env.XXXXXX)"
-trap 'rm -f "$tmp_env"' EXIT
-preserved_keys=""
-for key in PASSWORD_HASH PASSWORD API_KEY REQUEST_TIMEOUT PROXY_URL BLOCKED_HOSTS BLOCKED_IP_PREFIXES COOKIE_SECURE TRUST_PROXY; do
-  val="$(read_existing_var "$key")"
-  if [ -n "$val" ]; then
-    printf '%s=%s\n' "$key" "$val" >> "$tmp_env"
-    preserved_keys="${preserved_keys:+$preserved_keys,}$key"
-  fi
-done
-printf 'HOST=127.0.0.1\nPORT=%s\n' "$PORT" >> "$tmp_env"
+tmp_keys="$(mktemp /tmp/libretv-keys.XXXXXX)"
+trap 'rm -f "$tmp_env" "$tmp_keys"' EXIT
+"$NODE_BIN" - "$ENV_FILE" "$SERVICE_FILE" "$PORT" "$tmp_env" > "$tmp_keys" <<'NODE_EOF'
+const fs = require('node:fs');
+
+const [envFile, serviceFile, port, outFile] = process.argv.slice(2);
+const ALLOWED_KEYS = [
+  'PASSWORD_HASH',
+  'PASSWORD',
+  'API_KEY',
+  'REQUEST_TIMEOUT',
+  'PROXY_URL',
+  'BLOCKED_HOSTS',
+  'BLOCKED_IP_PREFIXES',
+  'COOKIE_SECURE',
+  'TRUST_PROXY',
+  'CORS_ORIGIN',
+  'PROXY_RATE_LIMIT',
+  'PROXY_MAX_BYTES',
+  'MAX_RETRIES',
+  'CACHE_MAX_AGE',
+  'DEBUG',
+  'USER_AGENT',
+];
+const allowed = new Set(ALLOWED_KEYS);
+const values = new Map();
+
+function parseSystemdTokens(input) {
+  const tokens = [];
+  let i = 0;
+  while (i < input.length) {
+    while (i < input.length && /\s/.test(input[i])) i++;
+    if (i >= input.length) break;
+    let tok = '';
+    let quote = null;
+    while (i < input.length) {
+      const ch = input[i];
+      if (quote) {
+        if (ch === '\\' && i + 1 < input.length) {
+          tok += input[i + 1];
+          i += 2;
+        } else if (ch === quote) {
+          quote = null;
+          i++;
+        } else {
+          tok += ch;
+          i++;
+        }
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+        i++;
+      } else if (/\s/.test(ch)) {
+        break;
+      } else if (ch === '\\' && i + 1 < input.length) {
+        tok += input[i + 1];
+        i += 2;
+      } else {
+        tok += ch;
+        i++;
+      }
+    }
+    if (tok) tokens.push(tok);
+  }
+  return tokens;
+}
+
+function unquoteEnvValue(raw) {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed[0] === '"' && trimmed[trimmed.length - 1] === '"') {
+    let out = '';
+    for (let i = 1; i < trimmed.length - 1; i++) {
+      if (trimmed[i] === '\\' && i + 1 < trimmed.length - 1) {
+        out += trimmed[i + 1];
+        i++;
+      } else {
+        out += trimmed[i];
+      }
+    }
+    return out;
+  }
+  if (trimmed.length >= 2 && trimmed[0] === "'" && trimmed[trimmed.length - 1] === "'") {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function formatEnvValue(val) {
+  if (/[\s"'#\\$]/.test(val)) {
+    return '"' + val.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+  }
+  return val;
+}
+
+function assignIfAllowed(key, val) {
+  if (allowed.has(key) && val !== '') {
+    values.set(key, val);
+  }
+}
+
+// Lower precedence: existing systemd Environment= lines
+if (fs.existsSync(serviceFile)) {
+  const content = fs.readFileSync(serviceFile, 'utf8');
+  for (const line of content.split(/\r?\n/)) {
+    const match = line.match(/^\s*Environment=(.*)$/);
+    if (!match) continue;
+    for (const token of parseSystemdTokens(match[1])) {
+      const eq = token.indexOf('=');
+      if (eq <= 0) continue;
+      assignIfAllowed(token.slice(0, eq), token.slice(eq + 1));
+    }
+  }
+}
+
+// Higher precedence: existing /etc/libretv.env
+if (fs.existsSync(envFile)) {
+  const content = fs.readFileSync(envFile, 'utf8');
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    const val = unquoteEnvValue(trimmed.slice(eq + 1));
+    assignIfAllowed(key, val);
+  }
+}
+
+const lines = [];
+const preserved = [];
+for (const key of ALLOWED_KEYS) {
+  if (!values.has(key)) continue;
+  lines.push(`${key}=${formatEnvValue(values.get(key))}`);
+  preserved.push(key);
+}
+lines.push('HOST=127.0.0.1');
+lines.push(`PORT=${port}`);
+fs.writeFileSync(outFile, lines.join('\n') + '\n', { mode: 0o600 });
+process.stdout.write(preserved.join(','));
+NODE_EOF
+preserved_keys="$(cat "$tmp_keys")"
+rm -f "$tmp_keys"
 
 chown root:"$APP_GROUP" "$tmp_env"
 chmod 0600 "$tmp_env"
