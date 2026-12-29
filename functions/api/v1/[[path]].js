@@ -67,7 +67,10 @@ async function fetchText(url, { timeout, accept = '*/*', referer, signal: outerS
         ...(referer ? { Referer: referer } : {})
       }
     });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) {
+      await response.body?.cancel?.().catch(() => {});
+      throw new Error(`HTTP ${response.status}`);
+    }
     if (Number(response.headers.get('content-length')) > MAX_BYTES) {
       await response.body?.cancel?.('内容过大').catch(() => {});
       throw new Error('内容过大');
@@ -78,4 +81,4 @@ async function fetchText(url, { timeout, accept = '*/*', referer, signal: outerS
   }
 }
 
-export const onRequest = ({ request, env }) => handleApi(request, { apiKey: env.API_KEY, fetchText });
+export const onRequest = ({ request, env }) => handleApi(request, { apiKey: env.API_KEY, fetchText, signal: request.signal });

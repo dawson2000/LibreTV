@@ -22,7 +22,7 @@ key 写在网址里一律返回 401，即使请求头也是对的。
 | 看庆余年第二季第 5 集 | \`/api/v1/play?title=庆余年第二季&episode=5\` |
 | 放最新一集 | \`/api/v1/play?title=…&episode=latest\` |
 | 下一集 / 上一集 | 请求上次返回的 \`next.play_path\` / \`previous.play_path\`（为 null 表示没有了） |
-| 卡、放不了、换一个 | 请求上次返回的 \`switch_line_path\` |
+| 卡、放不了、换一个 | 请求上次返回的 \`switch_line_path\`（已锚定 \`id\`/\`index\`，并附带 \`fallback_title\`/\`fallback_year\`/\`fallback_kind\` 供原源站失效时回退；\`exclude\` 最长 400 字符，自动保留最近排除的编号） |
 | 有没有《…》、有哪几部 | \`/api/v1/search?q=…\` |
 | 讲什么的、谁演的 | \`/api/v1/detail?id=…\` |
 | 放个高分喜剧片 | \`/api/v1/browse?kind=电影&genre=喜剧&sort=score\`，挑一部后请求它的 \`play_path\` |
@@ -55,6 +55,8 @@ play 的 \`stream\` 里有两个地址：
 | \`no_more_lines\`（404） | 所有线路都试过了，告诉用户暂时放不了 |
 | \`upstream_unavailable\`、\`playlist_unavailable\`（502） | 按 hint 处理，最多重试一次 |
 | \`key_in_url\`、\`unauthorized\`（401）、\`api_disabled\`（503） | 配置问题，不要重试，告诉用户检查 key |
+| \`method_not_allowed\`（405） | 仅支持 GET 请求 |
+| \`internal_error\`（500） | 服务器内部错误，稍后重试或检查服务日志 |
 
 ## 注意
 
@@ -89,6 +91,9 @@ export function openapi(routes) {
         responses: {
           200: { description: '成功', content: { [type]: { schema: { type: type === 'application/json' ? 'object' : 'string' } } } },
           401: errorResponse('请求头里没有正确的 key，或 key 写在了网址里'),
+          405: errorResponse('仅支持 GET 请求'),
+          500: errorResponse('服务器内部错误'),
+          503: errorResponse('API 未开启（未配置有效 API_KEY）'),
           ...(Object.keys(route.params).length ? { 400: errorResponse('参数有误'), 404: errorResponse('没有找到'), 502: errorResponse('资源站没有响应') } : {}),
           ...(route.id === 'getPlayback' ? { 409: errorResponse('同名或相近的片有多部，见 error.choices') } : {})
         }
