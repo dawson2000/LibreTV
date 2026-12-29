@@ -1,6 +1,51 @@
 // 密码保护功能（基于服务器端 HttpOnly 会话 Cookie）
 
 let sessionVerified = null;
+let authExpiredHandling = false;
+let resolvePasswordReady = null;
+let passwordReadyResolved = false;
+let activeInitPromise = null;
+const passwordReadyPromise = new Promise(resolve => {
+    resolvePasswordReady = () => {
+        if (!passwordReadyResolved) {
+            passwordReadyResolved = true;
+            resolve();
+        }
+    };
+});
+
+function waitForPasswordReady() {
+    return passwordReadyPromise;
+}
+
+async function checkSession() {
+    try {
+        const response = await fetch('/api/auth/status', {
+            method: 'GET',
+            credentials: 'same-origin',
+            cache: 'no-store'
+        });
+        if (!response.ok) {
+            return { error: true, status: response.status };
+        }
+        return await response.json();
+    } catch {
+        return { error: true };
+    }
+}
+
+function handleAuthExpired() {
+    if (authExpiredHandling) return;
+    authExpiredHandling = true;
+    try {
+        clearSessionVerified();
+        showPasswordModal();
+    } finally {
+        setTimeout(() => {
+            authExpiredHandling = false;
+        }, 1000);
+    }
+}
 
 function isLegacyPasswordHash(value) {
     return typeof value === 'string' && /^[a-f0-9]{64}$/i.test(value) && !/^0+$/.test(value);
@@ -158,6 +203,9 @@ window.isPasswordVerified = isPasswordVerified;
 window.verifyPassword = verifyPassword;
 window.logoutPassword = logoutPassword;
 window.ensurePasswordProtection = ensurePasswordProtection;
+window.checkSession = checkSession;
+window.waitForPasswordReady = waitForPasswordReady;
+window.handleAuthExpired = handleAuthExpired;
 
 // SHA-256 实现（保留供配置导出等非鉴权功能使用）
 async function sha256(message) {
@@ -285,53 +333,50 @@ async function handlePasswordSubmit() {
 /**
  * 初始化密码验证系统：先向后端查询会话状态并同步前端状态
  */
-async function initPasswordProtection() {
-    const wasVerified = isPasswordVerified();
-    try {
-        let status;
-        if (window.ProxyAuth?.checkSession) {
-            status = await window.ProxyAuth.checkSession();
-        } else {
-            const response = await fetch('/api/auth/status', {
-                method: 'GET',
-                credentials: 'same-origin',
-                cache: 'no-store'
-            });
-            if (response.ok) {
-                status = await response.json();
-            } else {
-                status = { error: true };
-            }
-        }
+function initPasswordProtection() {
+    if (activeInitPromise) {
+        return activeInitPromise;
+    }
 
-        if (status && !status.error) {
-            window.__ENV__ = window.__ENV__ || {};
-            window.__ENV__.PASSWORD_PROTECTED = Boolean(status.configured);
+    activeInitPromise = (async () => {
+        const wasVerified = isPasswordVerified();
+        try {
+            const status = await checkSession();
 
-            if (!status.configured) {
+            if (status && !status.error) {
+                window.__ENV__ = window.__ENV__ || {};
+                window.__ENV__.PASSWORD_PROTECTED = Boolean(status.configured);
+
+                if (!status.configured) {
+                    clearSessionVerified();
+                    showPasswordModal();
+                    return;
+                }
+                if (status.authenticated) {
+                    markSessionVerified();
+                    hidePasswordModal();
+                    if (!wasVerified) {
+                        document.dispatchEvent(new CustomEvent('passwordVerified'));
+                    }
+                    return;
+                }
                 clearSessionVerified();
                 showPasswordModal();
                 return;
             }
-            if (status.authenticated) {
-                markSessionVerified();
-                hidePasswordModal();
-                if (!wasVerified) {
-                    document.dispatchEvent(new CustomEvent('passwordVerified'));
-                }
-                return;
-            }
-            clearSessionVerified();
-            showPasswordModal();
-            return;
+        } catch (error) {
+            console.warn('检查会话状态失败，使用本地状态回退:', error);
+        } finally {
+            resolvePasswordReady();
+            activeInitPromise = null;
         }
-    } catch (error) {
-        console.warn('检查会话状态失败，使用本地状态回退:', error);
-    }
 
-    if (isPasswordRequired() || !isPasswordVerified()) {
-        showPasswordModal();
-    }
+        if (isPasswordRequired() || !isPasswordVerified()) {
+            showPasswordModal();
+        }
+    })();
+
+    return activeInitPromise;
 }
 
 window.showPasswordModal = showPasswordModal;

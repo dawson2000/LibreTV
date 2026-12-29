@@ -86,15 +86,16 @@ async function fetchVodApiJson(apiUrl, headers = API_CONFIG.search.headers, oute
     const timeoutId = setTimeout(() => controller.abort(), 15000);
 
     try {
-        const proxiedUrl = await window.ProxyAuth?.addAuthToProxyUrl ?
-            await window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(apiUrl)) :
-            PROXY_URL + encodeURIComponent(apiUrl);
+        const proxiedUrl = PROXY_URL + encodeURIComponent(apiUrl);
 
         const response = await fetch(proxiedUrl, {
             headers,
             signal: controller.signal
         });
 
+        if (response.status === 401) {
+            window.handleAuthExpired?.();
+        }
         if (!response.ok) {
             return null;
         }

@@ -2,14 +2,17 @@ const APP_VERSION = '202612282138';
 const APP_SHELL_CACHE = `libretv-shell-${APP_VERSION}`;
 const OFFLINE_URL = '/offline.html';
 
-const APP_SHELL_ASSETS = [
+const DYNAMIC_HTML_PATHS = new Set([
   '/',
   '/index.html',
   '/player.html',
+  '/diagnostics.html'
+]);
+
+const APP_SHELL_ASSETS = [
   '/cast.html',
   '/watch.html',
   '/about.html',
-  '/diagnostics.html',
   OFFLINE_URL,
   '/manifest.json',
   '/css/modals.css',
@@ -20,7 +23,6 @@ const APP_SHELL_ASSETS = [
   '/css/theme.css',
   '/css/tailwind.css',
   '/js/config.js',
-  '/js/proxy-auth.js',
   '/js/source-speed.js',
   '/js/quick-play.js',
   '/js/source-availability.js',
@@ -79,6 +81,7 @@ function isNetworkOnlyRequest(request) {
   const pathname = url.pathname.toLowerCase();
 
   return (
+    pathname === '/version.txt' ||
     pathname.startsWith('/api/') ||
     pathname.startsWith('/proxy/') ||
     pathname.startsWith('/download/') ||
@@ -93,6 +96,12 @@ function isNetworkOnlyRequest(request) {
   );
 }
 
+// Pages carrying server-injected window.__ENV__ flags must never be served stale from cache.
+function isDynamicEnvRequest(request) {
+  const pathname = new URL(request.url).pathname.toLowerCase();
+  return DYNAMIC_HTML_PATHS.has(pathname) || pathname.startsWith('/s=');
+}
+
 // Pages are cached under their path alone: player.html?url=…&title=… would otherwise leave one
 // copy per video watched (and keep a record of them). Offline, any player link opens the cached
 // page shell.
@@ -105,18 +114,21 @@ function cacheKeyFor(request) {
 async function networkFirst(request) {
   const cache = await caches.open(APP_SHELL_CACHE);
   const key = cacheKeyFor(request);
+  const skipCache = isDynamicEnvRequest(request);
 
   try {
     const response = await fetch(request);
-    if (response && response.ok && response.type === 'basic' && !response.redirected) {
-      cache.put(key, response.clone());
+    if (!skipCache && response && response.ok && response.type === 'basic' && !response.redirected) {
+      cache.put(key, response.clone()).catch(() => {});
     }
     return response;
   } catch (error) {
-    const cached = await cache.match(key);
-    if (cached) return cached;
+    if (!skipCache) {
+      const cached = await cache.match(key);
+      if (cached) return cached;
+    }
     if (request.mode === 'navigate') {
-      return (await cache.match(OFFLINE_URL)) || (await cache.match('/')) || Response.error();
+      return (await cache.match(OFFLINE_URL)) || Response.error();
     }
     return Response.error();
   }
@@ -154,7 +166,7 @@ async function cacheFirstWithRefresh(request, event) {
 self.addEventListener('install', event => {
   event.waitUntil(
     caches.open(APP_SHELL_CACHE)
-      .then(cache => cache.addAll(APP_SHELL_ASSETS))
+      .then(cache => Promise.allSettled(APP_SHELL_ASSETS.map(asset => cache.add(asset))))
       .then(() => self.skipWaiting())
   );
 });

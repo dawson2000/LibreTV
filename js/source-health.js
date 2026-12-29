@@ -32,6 +32,7 @@ function getHealthSourceName(sourceId) {
 }
 
 function isPlayableMediaUrl(url) {
+    if (window.SourceUtils?.isPlayableMediaUrl) return window.SourceUtils.isPlayableMediaUrl(url);
     return /^https?:\/\/.+\.(m3u8|mp4|webm|mov|m4v|ts)(\?.*)?$/i.test(String(url || '').trim());
 }
 
@@ -86,9 +87,7 @@ async function probePlayableUrl(url) {
 
     try {
         const proxyUrl = window.PROXY_URL || '/proxy/';
-        const proxiedUrl = window.ProxyAuth?.addAuthToProxyUrl
-            ? await window.ProxyAuth.addAuthToProxyUrl(proxyUrl + encodeURIComponent(url))
-            : proxyUrl + encodeURIComponent(url);
+        const proxiedUrl = `${proxyUrl}${encodeURIComponent(url)}?probe=1`;
         const response = await fetchWithTimeout(proxiedUrl, {
             headers: {
                 Range: 'bytes=0-2048',
@@ -185,38 +184,36 @@ function summarizeSourceHealth(sources) {
 }
 
 async function mapWithConcurrency(items, limit, mapper, onResult) {
+    if (window.SourceUtils?.mapWithConcurrency) {
+        return window.SourceUtils.mapWithConcurrency(items, limit, mapper, onResult);
+    }
     const list = Array.from(items || []);
     if (list.length === 0) return [];
-
     const workerCount = Math.min(Math.max(1, Number(limit) || 1), list.length);
     const results = new Array(list.length);
     let nextIndex = 0;
-
     async function runWorker() {
         while (nextIndex < list.length) {
-            const index = nextIndex;
-            nextIndex += 1;
+            const index = nextIndex++;
             const result = await mapper(list[index], index);
             results[index] = result;
             onResult?.(result, index, results.filter(Boolean));
         }
     }
-
     await Promise.all(Array.from({ length: workerCount }, runWorker));
     return results;
 }
 
 function getSelectedApiIds() {
+    if (window.SourceUtils?.getSelectedSourceIds) return window.SourceUtils.getSelectedSourceIds([]);
     try {
         const selected = JSON.parse(localStorage.getItem(SELECTED_APIS_STORAGE_KEY) || '[]');
         return Array.isArray(selected) ? selected : [];
-    } catch (error) {
-        console.warn('读取选中源失败:', error);
-        return [];
-    }
+    } catch { return []; }
 }
 
 function saveSelectedApiIds(sourceIds) {
+    if (window.SourceUtils?.setSelectedSourceIds) return window.SourceUtils.setSelectedSourceIds(sourceIds);
     const normalized = [...new Set(Array.from(sourceIds || []))];
     if (typeof window.setSelectedApiIds === 'function') {
         window.setSelectedApiIds(normalized);
@@ -224,12 +221,8 @@ function saveSelectedApiIds(sourceIds) {
     }
     localStorage.setItem(SELECTED_APIS_STORAGE_KEY, JSON.stringify(normalized));
     try {
-        if (typeof selectedAPIs !== 'undefined' && Array.isArray(selectedAPIs)) {
-            selectedAPIs = [...normalized];
-        }
-    } catch {
-        // selectedAPIs is owned by app.js and may not exist on every page.
-    }
+        if (typeof selectedAPIs !== 'undefined' && Array.isArray(selectedAPIs)) selectedAPIs = [...normalized];
+    } catch { /* selectedAPIs is owned by app.js */ }
     return false;
 }
 

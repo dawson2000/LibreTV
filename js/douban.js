@@ -9,12 +9,22 @@ let defaultTvTags = ['热门', '美剧', '英剧', '韩剧', '日剧', '国产�
 let movieTags = [];
 let tvTags = [];
 
+const MAX_DOUBAN_TAG_LENGTH = 24;
+const FORBIDDEN_TAG_CHARS_RE = /[<>'"`\\]/;
+
+function sanitizeDoubanTagText(value) {
+    return String(value ?? '')
+        .replace(/[\u0000-\u001f\u007f]/g, '')
+        .trim()
+        .slice(0, MAX_DOUBAN_TAG_LENGTH);
+}
+
 function sanitizeDoubanTags(tags, fallbackTags = []) {
     const sourceTags = Array.isArray(tags) ? tags : fallbackTags;
     const seen = new Set();
 
     return sourceTags
-        .map(tag => String(tag || '').trim())
+        .map(sanitizeDoubanTagText)
         .filter(tag => tag && tag !== ADULT_RECOMMEND_TAG)
         .filter(tag => {
             const key = tag.toLowerCase();
@@ -316,6 +326,17 @@ function fetchDoubanDataShared(url) {
     return doubanInflightRequests.get(url);
 }
 
+function isDoubanAuthBlocked() {
+    return Boolean(
+        window.isPasswordRequired?.()
+        || (window.isPasswordProtected?.() && !window.isPasswordVerified?.())
+    );
+}
+
+function hasRealDoubanCards(container) {
+    return Boolean(container?.querySelector?.('[data-douban-card], .douban-loading-overlay'));
+}
+
 // 初始化豆瓣功能
 function initDouban() {
     // 密码验证通过后会再次调用：只刷新显示状态，避免重复绑定事件和重复加载封面
@@ -365,8 +386,16 @@ function initDouban() {
             updateDoubanVisibility();
         });
         
-        // 初始更新显示状态（启用且列表为空时会加载一次推荐内容）
-        updateDoubanVisibility();
+        // 等待密码状态检查完成后再做首次数据拉取，避免未登录触发 401 错误卡片
+        if (typeof window.waitForPasswordReady === 'function') {
+            window.waitForPasswordReady().then(() => {
+                if (!isDoubanAuthBlocked()) {
+                    updateDoubanVisibility();
+                }
+            });
+        } else {
+            updateDoubanVisibility();
+        }
 
         // 滚动到页面顶部
         window.scrollTo(0, 0);
@@ -384,10 +413,11 @@ function updateDoubanVisibility() {
     
     // 只有在启用且没有搜索结果显示时才显示豆瓣区域
     window.renderHomeGuide?.();
-    if (isEnabled && !isSearching) {
+    if (isEnabled && !isSearching && !isDoubanAuthBlocked()) {
         doubanArea.classList.remove('hidden');
-        // 如果豆瓣结果为空，重新加载
-        if (document.getElementById('douban-results').children.length === 0) {
+        const resultsContainer = document.getElementById('douban-results');
+        // 如果豆瓣结果为空或仅剩旧错误占位内容，重新加载
+        if (resultsContainer && (resultsContainer.children.length === 0 || !hasRealDoubanCards(resultsContainer))) {
             renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
         }
     } else {
@@ -671,6 +701,7 @@ function renderAdultCards(items, container) {
                 </div>
             `;
 
+            card.dataset.doubanCard = 'true';
             card.querySelectorAll('[data-quick-entry]').forEach(entry => entry.addEventListener('click', event => {
                 if (event.target.closest('a')) return;
                 QuickPlay.open({ ...QuickPlay.logic.identity(item), id: item.vod_id, source: item.source_code });
@@ -699,15 +730,15 @@ async function fetchDoubanData(url) {
     };
 
     try {
-        // 添加鉴权参数到代理URL
-        const proxiedUrl = await window.ProxyAuth?.addAuthToProxyUrl ? 
-            await window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(url)) :
-            PROXY_URL + encodeURIComponent(url);
+        const proxiedUrl = PROXY_URL + encodeURIComponent(url);
             
         // 尝试直接访问（豆瓣API可能允许部分CORS请求）
         const response = await fetch(proxiedUrl, fetchOptions);
         clearTimeout(timeoutId);
         
+        if (response.status === 401) {
+            window.handleAuthExpired?.();
+        }
         if (!response.ok) {
             throw new Error(`HTTP error! Status: ${response.status}`);
         }
@@ -745,10 +776,7 @@ function renderDoubanCards(data, container, options = {}) {
             card.className = "bg-[#111] hover:bg-[#222] transition-all duration-300 rounded-lg overflow-hidden flex flex-col transform hover:scale-105 shadow-md hover:shadow-lg";
             
             // 生成卡片内容，确保安全显示（防止XSS）
-            const safeTitle = item.title
-                .replace(/</g, '&lt;')
-                .replace(/>/g, '&gt;')
-                .replace(/"/g, '&quot;');
+            const safeTitle = escapeHtmlAttr(item.title || '');
             
             const safeRate = escapeHtmlAttr(item.rate || '');
             
@@ -824,6 +852,16 @@ function resetToHome() {
 
 // 加载豆瓣首页内容
 document.addEventListener('DOMContentLoaded', initDouban);
+document.addEventListener('passwordVerified', function() {
+    const resultsContainer = document.getElementById('douban-results');
+    const isEnabled = localStorage.getItem('doubanEnabled') === 'true';
+    const isSearching = document.getElementById('resultsArea') &&
+        !document.getElementById('resultsArea').classList.contains('hidden');
+    if (isEnabled && !isSearching && resultsContainer && !hasRealDoubanCards(resultsContainer)) {
+        resultsContainer.innerHTML = '';
+        updateDoubanVisibility();
+    }
+});
 
 window.ADULT_RECOMMEND_TAG = ADULT_RECOMMEND_TAG;
 window.refreshDoubanAdultTagState = refreshDoubanAdultTagState;
@@ -860,29 +898,14 @@ function showTagManageModal() {
                         恢复默认标签
                     </button>
                 </div>
-                <div class="grid grid-cols-2 sm:grid-cols-3 gap-2 mb-4" id="tagsGrid">
-                    ${currentTags.length ? currentTags.map(tag => {
-                        // "热门"标签不能删除
-                        const canDelete = tag !== '热门';
-                        return `
-                            <div class="bg-[#1a1a1a] text-gray-300 py-1.5 px-3 rounded text-sm font-medium flex justify-between items-center group">
-                                <span>${tag}</span>
-                                ${canDelete ? 
-                                    `<button class="delete-tag-btn text-gray-500 hover:text-red-500 opacity-0 group-hover:opacity-100 transition-opacity" 
-                                        data-tag="${tag}">✕</button>` : 
-                                    `<span class="text-gray-500 text-xs italic opacity-0 group-hover:opacity-100">必需</span>`
-                                }
-                            </div>
-                        `;
-                    }).join('') : 
-                    `<div class="col-span-full text-center py-4 text-gray-500">无标签，请添加或恢复默认</div>`}
-                </div>
+                <div class="grid grid-cols-2 sm:grid-cols-3 gap-2 mb-4" id="tagsGrid"></div>
             </div>
             
             <div class="border-t border-gray-700 pt-4">
                 <h4 class="text-lg font-medium text-gray-300 mb-3">添加新标签</h4>
                 <form id="addTagForm" class="flex items-center">
                     <input type="text" id="newTagInput" placeholder="输入标签名称..." 
+                           maxlength="${MAX_DOUBAN_TAG_LENGTH}"
                            class="flex-1 bg-[#222] text-white border border-gray-700 rounded px-3 py-2 focus:outline-none focus:border-pink-500">
                     <button type="submit" class="ml-2 bg-pink-600 hover:bg-pink-700 text-white px-4 py-2 rounded">添加</button>
                 </form>
@@ -890,13 +913,52 @@ function showTagManageModal() {
             </div>
         </div>
     `;
+
+    // 使用 DOM API 渲染标签，杜绝自定义标签的存储/导入型 XSS
+    const tagsGrid = modal.querySelector('#tagsGrid');
+    if (currentTags.length) {
+        currentTags.forEach(tag => {
+            const row = document.createElement('div');
+            row.className = 'bg-[#1a1a1a] text-gray-300 py-1.5 px-3 rounded text-sm font-medium flex justify-between items-center group';
+
+            const label = document.createElement('span');
+            label.textContent = tag;
+            row.appendChild(label);
+
+            if (tag !== '热门') {
+                const deleteBtn = document.createElement('button');
+                deleteBtn.type = 'button';
+                deleteBtn.className = 'delete-tag-btn text-gray-500 hover:text-red-500 opacity-0 group-hover:opacity-100 transition-opacity';
+                deleteBtn.dataset.tag = tag;
+                deleteBtn.textContent = '✕';
+                deleteBtn.addEventListener('click', function() {
+                    const tagToDelete = this.dataset.tag;
+                    deleteTag(tagToDelete);
+                    showTagManageModal();
+                });
+                row.appendChild(deleteBtn);
+            } else {
+                const requiredLabel = document.createElement('span');
+                requiredLabel.className = 'text-gray-500 text-xs italic opacity-0 group-hover:opacity-100';
+                requiredLabel.textContent = '必需';
+                row.appendChild(requiredLabel);
+            }
+
+            tagsGrid.appendChild(row);
+        });
+    } else {
+        const emptyEl = document.createElement('div');
+        emptyEl.className = 'col-span-full text-center py-4 text-gray-500';
+        emptyEl.textContent = '无标签，请添加或恢复默认';
+        tagsGrid.appendChild(emptyEl);
+    }
     
     // 添加模态框到页面
     document.body.appendChild(modal);
     
     // 焦点放在输入框上
     setTimeout(() => {
-        document.getElementById('newTagInput').focus();
+        document.getElementById('newTagInput')?.focus();
     }, 100);
     
     // 添加事件监听器 - 关闭按钮
@@ -917,16 +979,6 @@ function showTagManageModal() {
         showTagManageModal(); // 重新加载模态框
     });
     
-    // 添加事件监听器 - 删除标签按钮
-    const deleteButtons = document.querySelectorAll('.delete-tag-btn');
-    deleteButtons.forEach(btn => {
-        btn.addEventListener('click', function() {
-            const tagToDelete = this.getAttribute('data-tag');
-            deleteTag(tagToDelete);
-            showTagManageModal(); // 重新加载模态框
-        });
-    });
-    
     // 添加事件监听器 - 表单提交
     document.getElementById('addTagForm').addEventListener('submit', function(e) {
         e.preventDefault();
@@ -943,11 +995,20 @@ function showTagManageModal() {
 
 // 添加标签
 function addTag(tag) {
-    // 安全处理标签名，防止XSS
-    const safeTag = tag
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
+    const cleanTag = String(tag ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
+    if (!cleanTag) {
+        showToast('标签名称不能为空', 'warning');
+        return;
+    }
+    if (cleanTag.length > MAX_DOUBAN_TAG_LENGTH) {
+        showToast(`标签名称不能超过 ${MAX_DOUBAN_TAG_LENGTH} 个字符`, 'warning');
+        return;
+    }
+    if (FORBIDDEN_TAG_CHARS_RE.test(cleanTag)) {
+        showToast('标签名称不能包含 < > \' " ` \\ 等特殊字符', 'warning');
+        return;
+    }
+    const safeTag = cleanTag;
 
     if (safeTag === ADULT_RECOMMEND_TAG) {
         showToast('成人视频为系统标签，无需手动添加', 'info');

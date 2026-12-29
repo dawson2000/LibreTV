@@ -43,6 +43,28 @@ const CONFIG_SHAPES = {
     userTvTags: value => Array.isArray(value) && value.every(isText)
 };
 
+const MAX_DOUBAN_TAG_LENGTH = 24;
+
+function sanitizeTagString(value) {
+    return String(value ?? '')
+        .replace(/[\u0000-\u001f\u007f]/g, '')
+        .trim()
+        .slice(0, MAX_DOUBAN_TAG_LENGTH);
+}
+
+function sanitizeTagList(value) {
+    const seen = new Set();
+    return value
+        .map(sanitizeTagString)
+        .filter(tag => {
+            if (!tag) return false;
+            const key = tag.toLowerCase();
+            if (seen.has(key)) return false;
+            seen.add(key);
+            return true;
+        });
+}
+
 function isValidConfigValue(key, text) {
     const check = CONFIG_SHAPES[key];
     if (!check) return true;
@@ -107,8 +129,13 @@ async function validateAndMigrateConfig(config) {
     Object.entries(config.data).forEach(([key, value]) => {
         if (!allowedKeys.has(key)) return;
         const text = typeof value === 'string' ? value : JSON.stringify(value);
-        if (isValidConfigValue(key, text)) data[key] = text;
-        else migrationMessages.push(`已跳过格式不正确的 ${key}`);
+        if (isValidConfigValue(key, text)) {
+            if (key === 'userMovieTags' || key === 'userTvTags') {
+                data[key] = JSON.stringify(sanitizeTagList(JSON.parse(text)));
+            } else {
+                data[key] = text;
+            }
+        } else migrationMessages.push(`已跳过格式不正确的 ${key}`);
     });
 
     if (!config.version && config.cfgVer === '1.0.0') {
