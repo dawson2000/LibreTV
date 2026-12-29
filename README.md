@@ -234,10 +234,8 @@ scripts/deploy-vps.sh 用户名@服务器 [端口]   # 默认监听 127.0.0.1:80
 
 | 变量 | 适用 | 说明 |
 |---|---|---|
-| `PASSWORD` | 全部 | **必填**，访问密码 |
+| `PASSWORD` | 全部 | **必填**，访问密码（打开「设置」的独立密码默认关闭，可在设置面板内按设备自行添加、修改或关闭） |
 | `PASSWORD_HASH` | Cloudflare / Node / Docker | 可代替 `PASSWORD`，填密码的 SHA-256（小写十六进制），不留明文。生成：`printf '%s' '你的密码' \| sha256sum` |
-| `ADMINPASSWORD` | Cloudflare / Node / Docker | 可选，打开「设置」面板时的独立密码（走服务端校验与独立 HttpOnly 会话 Cookie）；留空则已登录后可直接打开设置 |
-| `ADMINPASSWORD_HASH` | Cloudflare / Node / Docker | 可代替 `ADMINPASSWORD`，填设置密码的 SHA-256（小写十六进制） |
 | `API_KEY` | Cloudflare / Node / Docker | 可选，开启[点播 API](#-点播-api给语音助手和其他程序用)。至少 16 位，建议用 `openssl rand -hex 32` 生成，不要和访问密码相同；不设置则 API 关闭 |
 | `PORT` | Node / Docker | 监听端口，默认 `8080` |
 | `PROXY_URL` | Docker | 服务器访问资源站时使用的代理，如 `socks5://192.168.1.2:7890`（支持 http / socks4 / socks5） |

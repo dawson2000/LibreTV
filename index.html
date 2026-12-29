@@ -197,6 +197,28 @@
                 </div>
             </div>
 
+            <!-- 设置密码（本设备生效，默认未设置） -->
+            <div class="lt-card">
+                <label class="lt-card-title">设置密码</label>
+                <p id="settingsPasswordStatus" class="text-xs text-gray-500 mb-3">当前未设置密码（仅本设备生效）</p>
+                <div class="flex flex-wrap gap-2">
+                    <button type="button" id="settingsPasswordAddBtn" onclick="openSettingsPasswordForm('add')" class="lt-btn lt-btn-sm lt-btn-primary">添加设置密码</button>
+                    <button type="button" id="settingsPasswordChangeBtn" onclick="openSettingsPasswordForm('change')" class="lt-btn lt-btn-sm hidden">修改密码</button>
+                    <button type="button" id="settingsPasswordRemoveBtn" onclick="openSettingsPasswordForm('remove')" class="lt-btn lt-btn-sm lt-btn-danger hidden">关闭密码</button>
+                    <button type="button" id="settingsPasswordLockBtn" onclick="lockSettingsPassword()" class="lt-btn lt-btn-sm hidden">立即锁定</button>
+                </div>
+                <form id="settingsPasswordForm" class="hidden mt-2 p-2 rounded-xl bg-black/20" onsubmit="submitSettingsPasswordForm(event); return false;">
+                    <input type="password" id="settingsPasswordCurrent" placeholder="当前设置密码" class="lt-input mb-2 hidden" autocomplete="current-password">
+                    <input type="password" id="settingsPasswordNew" placeholder="新设置密码" class="lt-input mb-2" autocomplete="new-password">
+                    <input type="password" id="settingsPasswordConfirm" placeholder="再次输入新密码" class="lt-input mb-2" autocomplete="new-password">
+                    <p id="settingsPasswordFormError" class="text-xs text-red-500 mb-2 hidden"></p>
+                    <div class="flex flex-wrap gap-2">
+                        <button type="submit" id="settingsPasswordSaveBtn" class="lt-btn lt-btn-sm lt-btn-primary">保存设置密码</button>
+                        <button type="button" onclick="closeSettingsPasswordForm()" class="lt-btn lt-btn-sm">取消</button>
+                    </div>
+                </form>
+            </div>
+
             <!-- 一般功能区域 -->
             <div class="lt-card">
                 <label class="lt-card-title">一般功能</label>

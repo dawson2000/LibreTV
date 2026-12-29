@@ -236,7 +236,7 @@
             if (overlay && visible(overlay)) { overlay.remove(); return true; }
         }
         const passwordModal = document.getElementById('passwordModal');
-        if (passwordModal && visible(passwordModal) && window.getPasswordModalMode?.() === 'admin') {
+        if (passwordModal && visible(passwordModal) && window.getPasswordModalMode?.() === 'settings') {
             window.hidePasswordModal?.();
             return true;
         }

@@ -1,11 +1,14 @@
 // 密码保护功能（基于服务器端 HttpOnly 会话 Cookie）
 
 let sessionVerified = null;
-let adminSessionVerified = null;
+let settingsPasswordUnlocked = false;
 let passwordModalMode = 'site';
-let pendingAdminCallback = null;
+let pendingSettingsCallback = null;
+let settingsPasswordFormMode = 'add';
 let authExpiredHandling = false;
-const ADMIN_PASSWORD_STORAGE_KEY = 'adminPasswordVerified';
+const SETTINGS_PASSWORD_STORAGE_KEY = 'settingsPasswordV1';
+const SETTINGS_PASSWORD_SALT_RE = /^[a-f0-9]{16,64}$/i;
+const SETTINGS_PASSWORD_HASH_RE = /^[a-f0-9]{64}$/i;
 let authStatusCheckFailed = false;
 let lastAuthState = { ready: false, configured: false, authenticated: false, error: false, allowed: false };
 let resolvePasswordReady = null;
@@ -69,7 +72,8 @@ function handleAuthExpired() {
     authExpiredHandling = true;
     try {
         clearSessionVerified();
-        clearAdminSessionVerified();
+        settingsPasswordUnlocked = false;
+        closeSettingsPasswordForm();
         showPasswordModal();
     } finally {
         setTimeout(() => {
@@ -117,6 +121,239 @@ function markSessionVerified() {
     }
 }
 
+function timingSafeEqualHex(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string') return false;
+    const left = a.toLowerCase();
+    const right = b.toLowerCase();
+    const len = Math.max(left.length, right.length);
+    if (len === 0) return false;
+    let diff = left.length ^ right.length;
+    for (let i = 0; i < len; i++) {
+        diff |= (left.charCodeAt(i) || 0) ^ (right.charCodeAt(i) || 0);
+    }
+    return diff === 0;
+}
+
+function generateSettingsSalt() {
+    const bytes = new Uint8Array(16);
+    if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+        window.crypto.getRandomValues(bytes);
+    } else {
+        for (let i = 0; i < bytes.length; i++) {
+            bytes[i] = Math.floor(Math.random() * 256);
+        }
+    }
+    return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function readSettingsPasswordRecord() {
+    try {
+        const raw = localStorage.getItem(SETTINGS_PASSWORD_STORAGE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (
+            !parsed ||
+            parsed.v !== 1 ||
+            typeof parsed.salt !== 'string' ||
+            typeof parsed.hash !== 'string' ||
+            !SETTINGS_PASSWORD_SALT_RE.test(parsed.salt) ||
+            !SETTINGS_PASSWORD_HASH_RE.test(parsed.hash)
+        ) {
+            return null;
+        }
+        return { v: 1, salt: parsed.salt.toLowerCase(), hash: parsed.hash.toLowerCase() };
+    } catch {
+        return null;
+    }
+}
+
+function hasSettingsPassword() {
+    return Boolean(readSettingsPasswordRecord());
+}
+
+function isSettingsPasswordVerified() {
+    return !hasSettingsPassword() || settingsPasswordUnlocked === true;
+}
+
+function getPasswordModalMode() {
+    return passwordModalMode;
+}
+
+async function verifySettingsPassword(password) {
+    const record = readSettingsPasswordRecord();
+    if (!record) return true;
+    try {
+        const digest = await sha256(`${record.salt}:${String(password ?? '')}`);
+        if (timingSafeEqualHex(digest, record.hash)) {
+            settingsPasswordUnlocked = true;
+            return true;
+        }
+        return false;
+    } catch (error) {
+        console.error('验证设置密码时出错:', error);
+        return false;
+    }
+}
+
+async function setSettingsPassword(newPassword, currentPassword = '') {
+    if (typeof newPassword !== 'string' || newPassword.length === 0 || newPassword.length > 128) {
+        return { ok: false, error: '请输入新密码（1-128 位）' };
+    }
+    if (hasSettingsPassword()) {
+        const valid = await verifySettingsPassword(currentPassword);
+        if (!valid) {
+            return { ok: false, error: '当前设置密码错误' };
+        }
+    }
+    try {
+        const salt = generateSettingsSalt();
+        const hash = (await sha256(`${salt}:${newPassword}`)).toLowerCase();
+        localStorage.setItem(SETTINGS_PASSWORD_STORAGE_KEY, JSON.stringify({ v: 1, salt, hash }));
+        settingsPasswordUnlocked = true;
+        renderSettingsPasswordCard();
+        return { ok: true };
+    } catch {
+        return { ok: false, error: '本地存储不可用，无法保存设置密码' };
+    }
+}
+
+async function removeSettingsPassword(currentPassword) {
+    if (!hasSettingsPassword()) {
+        return { ok: true };
+    }
+    const valid = await verifySettingsPassword(currentPassword);
+    if (!valid) {
+        return { ok: false, error: '当前设置密码错误' };
+    }
+    try {
+        localStorage.removeItem(SETTINGS_PASSWORD_STORAGE_KEY);
+    } catch {
+        return { ok: false, error: '本地存储不可用，无法关闭设置密码' };
+    }
+    settingsPasswordUnlocked = false;
+    renderSettingsPasswordCard();
+    return { ok: true };
+}
+
+function lockSettingsPassword() {
+    settingsPasswordUnlocked = false;
+    document.getElementById('settingsPanel')?.classList.remove('show');
+    closeSettingsPasswordForm();
+    renderSettingsPasswordCard();
+}
+
+function renderSettingsPasswordCard() {
+    const statusEl = document.getElementById('settingsPasswordStatus');
+    const addBtn = document.getElementById('settingsPasswordAddBtn');
+    const changeBtn = document.getElementById('settingsPasswordChangeBtn');
+    const removeBtn = document.getElementById('settingsPasswordRemoveBtn');
+    const lockBtn = document.getElementById('settingsPasswordLockBtn');
+    if (!statusEl && !addBtn && !changeBtn && !removeBtn && !lockBtn) return;
+
+    const configured = hasSettingsPassword();
+    if (statusEl) {
+        statusEl.textContent = configured
+            ? '已开启设置密码（仅本设备生效）'
+            : '当前未设置密码（仅本设备生效）';
+    }
+    if (addBtn) addBtn.classList.toggle('hidden', configured);
+    if (changeBtn) changeBtn.classList.toggle('hidden', !configured);
+    if (removeBtn) removeBtn.classList.toggle('hidden', !configured);
+    if (lockBtn) lockBtn.classList.toggle('hidden', !configured);
+}
+
+function openSettingsPasswordForm(mode) {
+    if (!['add', 'change', 'remove'].includes(mode)) return;
+    settingsPasswordFormMode = mode;
+    const form = document.getElementById('settingsPasswordForm');
+    const currentInput = document.getElementById('settingsPasswordCurrent');
+    const newInput = document.getElementById('settingsPasswordNew');
+    const confirmInput = document.getElementById('settingsPasswordConfirm');
+    const errorEl = document.getElementById('settingsPasswordFormError');
+    const saveBtn = document.getElementById('settingsPasswordSaveBtn');
+    if (!form) return;
+
+    const needCurrent = mode === 'change' || mode === 'remove';
+    const needNew = mode === 'add' || mode === 'change';
+    if (currentInput) {
+        currentInput.value = '';
+        currentInput.classList.toggle('hidden', !needCurrent);
+    }
+    if (newInput) {
+        newInput.value = '';
+        newInput.classList.toggle('hidden', !needNew);
+    }
+    if (confirmInput) {
+        confirmInput.value = '';
+        confirmInput.classList.toggle('hidden', !needNew);
+    }
+    if (errorEl) {
+        errorEl.textContent = '';
+        errorEl.classList.add('hidden');
+    }
+    if (saveBtn) {
+        saveBtn.textContent = mode === 'add' ? '保存设置密码' : mode === 'change' ? '确认修改' : '确认关闭密码';
+    }
+    form.classList.remove('hidden');
+    const focusTarget = needCurrent ? currentInput : newInput;
+    if (focusTarget && typeof focusTarget.focus === 'function') {
+        focusTarget.focus();
+    }
+}
+
+function closeSettingsPasswordForm() {
+    const form = document.getElementById('settingsPasswordForm');
+    if (!form) return;
+    form.classList.add('hidden');
+    for (const id of ['settingsPasswordCurrent', 'settingsPasswordNew', 'settingsPasswordConfirm']) {
+        const input = document.getElementById(id);
+        if (input) input.value = '';
+    }
+    const errorEl = document.getElementById('settingsPasswordFormError');
+    if (errorEl) {
+        errorEl.textContent = '';
+        errorEl.classList.add('hidden');
+    }
+}
+
+async function submitSettingsPasswordForm(event) {
+    event?.preventDefault?.();
+    const currentVal = document.getElementById('settingsPasswordCurrent')?.value || '';
+    const newVal = document.getElementById('settingsPasswordNew')?.value || '';
+    const confirmVal = document.getElementById('settingsPasswordConfirm')?.value || '';
+    const errorEl = document.getElementById('settingsPasswordFormError');
+    const showFormError = msg => {
+        if (!errorEl) return;
+        errorEl.textContent = msg;
+        errorEl.classList.remove('hidden');
+    };
+
+    if ((settingsPasswordFormMode === 'add' || settingsPasswordFormMode === 'change') && newVal !== confirmVal) {
+        showFormError('两次输入的新密码不一致');
+        return;
+    }
+
+    let result;
+    if (settingsPasswordFormMode === 'remove') {
+        result = await removeSettingsPassword(currentVal);
+    } else {
+        result = await setSettingsPassword(newVal, currentVal);
+    }
+
+    if (!result.ok) {
+        showFormError(result.error || '操作失败，请重试');
+        return;
+    }
+
+    closeSettingsPasswordForm();
+    const toastMsg = settingsPasswordFormMode === 'add'
+        ? '已添加设置密码'
+        : settingsPasswordFormMode === 'change'
+            ? '设置密码已修改'
+            : '已关闭设置密码';
+    window.showToast?.(toastMsg, 'success');
+}
+
 function clearSessionVerified() {
     sessionVerified = false;
     clearLegacyPasswordStorage();
@@ -124,81 +361,6 @@ function clearSessionVerified() {
         localStorage.removeItem(getPasswordStorageKey());
     } catch {
         // 忽略存储不可用场景
-    }
-}
-
-function markAdminSessionVerified() {
-    adminSessionVerified = true;
-    try {
-        localStorage.setItem(ADMIN_PASSWORD_STORAGE_KEY, JSON.stringify({
-            verified: true,
-            timestamp: Date.now()
-        }));
-    } catch {
-        // 忽略存储不可用场景
-    }
-}
-
-function clearAdminSessionVerified() {
-    adminSessionVerified = false;
-    try {
-        localStorage.removeItem(ADMIN_PASSWORD_STORAGE_KEY);
-    } catch {
-        // 忽略存储不可用场景
-    }
-}
-
-function isAdminPasswordProtected() {
-    return Boolean(window.__ENV__?.ADMIN_PASSWORD_PROTECTED === true);
-}
-
-function isAdminPasswordVerified() {
-    if (!isAdminPasswordProtected()) return true;
-    if (adminSessionVerified === true) return true;
-    if (adminSessionVerified === false) return false;
-    try {
-        const stored = localStorage.getItem(ADMIN_PASSWORD_STORAGE_KEY);
-        if (!stored) return false;
-        const parsed = JSON.parse(stored);
-        if (!parsed || parsed.verified !== true || typeof parsed.timestamp !== 'number') {
-            return false;
-        }
-        return Date.now() - parsed.timestamp < getPasswordVerificationTTL();
-    } catch {
-        return false;
-    }
-}
-
-function getPasswordModalMode() {
-    return passwordModalMode;
-}
-
-async function verifyAdminPassword(password) {
-    try {
-        const response = await fetch('/api/auth/admin-login', {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({ password })
-        });
-        if (response.ok) {
-            markAdminSessionVerified();
-            return { ok: true };
-        }
-        if (response.status === 401) {
-            const payload = await response.json().catch(() => null);
-            if (payload?.code === 'session_required') {
-                handleAuthExpired();
-                return { ok: false, sessionExpired: true };
-            }
-        }
-        clearAdminSessionVerified();
-        return { ok: false };
-    } catch (error) {
-        console.error('验证设置密码时出错:', error);
-        return { ok: false };
     }
 }
 
@@ -342,7 +504,8 @@ async function logoutPassword(options = {}) {
         console.error('退出登录时出错:', error);
     } finally {
         clearSessionVerified();
-        clearAdminSessionVerified();
+        settingsPasswordUnlocked = false;
+        closeSettingsPasswordForm();
         clearSensitiveViewsForLogout();
         lastAuthState = { ...lastAuthState, authenticated: false, allowed: false };
         if (showModal) {
@@ -355,16 +518,23 @@ async function logoutPassword(options = {}) {
 window.isPasswordProtected = isPasswordProtected;
 window.isPasswordRequired = isPasswordRequired;
 window.isPasswordVerified = isPasswordVerified;
-window.isAdminPasswordProtected = isAdminPasswordProtected;
-window.isAdminPasswordVerified = isAdminPasswordVerified;
+window.hasSettingsPassword = hasSettingsPassword;
+window.isSettingsPasswordVerified = isSettingsPasswordVerified;
+window.verifySettingsPassword = verifySettingsPassword;
+window.setSettingsPassword = setSettingsPassword;
+window.removeSettingsPassword = removeSettingsPassword;
+window.lockSettingsPassword = lockSettingsPassword;
+window.getPasswordModalMode = getPasswordModalMode;
+window.renderSettingsPasswordCard = renderSettingsPasswordCard;
+window.openSettingsPasswordForm = openSettingsPasswordForm;
+window.closeSettingsPasswordForm = closeSettingsPasswordForm;
+window.submitSettingsPasswordForm = submitSettingsPasswordForm;
 window.verifyPassword = verifyPassword;
-window.verifyAdminPassword = verifyAdminPassword;
 window.logoutPassword = logoutPassword;
 window.ensurePasswordProtection = ensurePasswordProtection;
 window.checkSession = checkSession;
 window.waitForPasswordReady = waitForPasswordReady;
 window.getAuthState = getAuthState;
-window.getPasswordModalMode = getPasswordModalMode;
 window.isAuthReadyForApp = isAuthReadyForApp;
 window.handleAuthExpired = handleAuthExpired;
 
@@ -441,7 +611,7 @@ async function sha256(message) {
  */
 function showPasswordModal() {
     passwordModalMode = 'site';
-    pendingAdminCallback = null;
+    pendingSettingsCallback = null;
     const passwordModal = document.getElementById('passwordModal');
     if (passwordModal) {
         // 防止出现豆瓣区域滚动条
@@ -511,9 +681,9 @@ function showPasswordModal() {
     }
 }
 
-function showAdminPasswordModal(onSuccess) {
-    passwordModalMode = 'admin';
-    pendingAdminCallback = typeof onSuccess === 'function' ? onSuccess : null;
+function showSettingsPasswordModal(onSuccess) {
+    passwordModalMode = 'settings';
+    pendingSettingsCallback = typeof onSuccess === 'function' ? onSuccess : null;
     const passwordModal = document.getElementById('passwordModal');
     if (!passwordModal) return;
 
@@ -528,7 +698,7 @@ function showAdminPasswordModal(onSuccess) {
     if (existingRetryBtn) existingRetryBtn.remove?.();
 
     if (title) title.textContent = '设置访问验证';
-    if (description) description.textContent = '请输入设置密码以打开设置面板';
+    if (description) description.textContent = '请输入本设备的设置密码以打开设置面板';
     if (form) form.style.display = 'block';
     if (errorMsg) {
         errorMsg.textContent = '设置密码错误，请重试';
@@ -556,9 +726,9 @@ function hidePasswordModal() {
 
         passwordModal.style.display = 'none';
 
-        if (passwordModalMode === 'admin') {
+        if (passwordModalMode === 'settings') {
             passwordModalMode = 'site';
-            pendingAdminCallback = null;
+            pendingSettingsCallback = null;
             return;
         }
 
@@ -601,13 +771,13 @@ function hidePasswordError() {
 async function handlePasswordSubmit() {
     const passwordInput = document.getElementById('passwordInput');
     const password = passwordInput ? passwordInput.value : '';
-    if (passwordModalMode === 'admin') {
-        const result = await verifyAdminPassword(password);
-        if (result.ok) {
-            const callback = pendingAdminCallback;
+    if (passwordModalMode === 'settings') {
+        const valid = await verifySettingsPassword(password);
+        if (valid) {
+            const callback = pendingSettingsCallback;
             hidePasswordModal();
             callback?.();
-        } else if (!result.sessionExpired) {
+        } else {
             showPasswordError();
             if (passwordInput) {
                 passwordInput.value = '';
@@ -646,18 +816,14 @@ function initPasswordProtection() {
                 authStatusCheckFailed = false;
                 window.__ENV__ = window.__ENV__ || {};
                 window.__ENV__.PASSWORD_PROTECTED = Boolean(status.configured);
-                window.__ENV__.ADMIN_PASSWORD_PROTECTED = Boolean(status.adminConfigured);
 
                 if (!status.configured) {
                     clearSessionVerified();
-                    clearAdminSessionVerified();
                     showPasswordModal();
                     return;
                 }
                 if (status.authenticated) {
                     markSessionVerified();
-                    if (status.adminAuthenticated) markAdminSessionVerified();
-                    else clearAdminSessionVerified();
                     hidePasswordModal();
                     if (!wasVerified) {
                         document.dispatchEvent(new CustomEvent('passwordVerified'));
@@ -665,7 +831,6 @@ function initPasswordProtection() {
                     return;
                 }
                 clearSessionVerified();
-                clearAdminSessionVerified();
                 showPasswordModal();
                 return;
             }
@@ -688,11 +853,12 @@ function initPasswordProtection() {
 }
 
 window.showPasswordModal = showPasswordModal;
-window.showAdminPasswordModal = showAdminPasswordModal;
+window.showSettingsPasswordModal = showSettingsPasswordModal;
 window.hidePasswordModal = hidePasswordModal;
 window.handlePasswordSubmit = handlePasswordSubmit;
 window.initPasswordProtection = initPasswordProtection;
 
 document.addEventListener('DOMContentLoaded', function () {
+    renderSettingsPasswordCard();
     initPasswordProtection();
 });

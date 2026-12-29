@@ -87,7 +87,9 @@ function createFakeElement(id = '', initial = {}) {
       add: (...names) => names.forEach(n => classes.add(n)),
       remove: (...names) => names.forEach(n => classes.delete(n)),
       contains: name => classes.has(name),
-      toggle: name => {
+      toggle: (name, force) => {
+        if (force === true) { classes.add(name); return true; }
+        if (force === false) { classes.delete(name); return false; }
         if (classes.has(name)) { classes.delete(name); return false; }
         classes.add(name); return true;
       }
@@ -307,123 +309,41 @@ test('v1.9.1 manual benchmark preempts running autopilot without corrupting hist
   assert.equal(manualOutcome.results.s2.ok, true);
 });
 
-test('v1.9.1 auth.mjs isolates admin vs site session tokens and injects ADMIN_PASSWORD_PROTECTED only as boolean', async () => {
-  const sameHash = await auth.resolvePasswordHash({ password: 'same-password' });
-  const siteToken = await auth.createSessionToken(sameHash, Date.now(), auth.SESSION_TTL_MS, 'sec', 'session');
-  const adminToken = await auth.createSessionToken(sameHash, Date.now(), auth.SESSION_TTL_MS, 'sec', 'admin');
-
-  assert.equal(await auth.verifySessionToken(siteToken, sameHash, Date.now(), 'sec', 'session'), true);
-  assert.equal(await auth.verifySessionToken(siteToken, sameHash, Date.now(), 'sec', 'admin'), false);
-  assert.equal(await auth.verifySessionToken(adminToken, sameHash, Date.now(), 'sec', 'admin'), true);
-  assert.equal(await auth.verifySessionToken(adminToken, sameHash, Date.now(), 'sec', 'session'), false);
-
+test('v1.9.2 backend and CF Pages ignore legacy ADMINPASSWORD env vars by default', async () => {
+  // server-api/auth.mjs clean export contract
   const rendered = auth.renderEnvInjection('<script>window.__ENV__.PASSWORD = "{{PASSWORD}}";</script>', {
-    passwordConfigured: true,
-    adminPasswordConfigured: true
+    passwordConfigured: true
   });
-  assert.ok(rendered.includes('window.__ENV__.PASSWORD_PROTECTED = true; window.__ENV__.AUTH_MODE = "session"; window.__ENV__.ADMIN_PASSWORD_PROTECTED = true;'));
-  assert.equal(rendered.includes('same-password'), false);
-  assert.equal(rendered.includes(sameHash), false);
-});
+  assert.equal(rendered.includes('window.__ENV__.PASSWORD_PROTECTED = true; window.__ENV__.AUTH_MODE = "session";'), true);
+  assert.equal(rendered.includes('ADMIN_PASSWORD_PROTECTED'), false);
 
-test('v1.9.1 Node server.mjs supports optional ADMINPASSWORD end-to-end with stealth hiding and dual logout clear', async () => {
-  const srv = await startNodeServer({
-    ADMINPASSWORD: 'admin-secret-456',
-    STEALTH_MODE: '1'
-  });
+  // Node server.mjs ignores ADMINPASSWORD even when set in env
+  const srv = await startNodeServer({ ADMINPASSWORD: 'legacy-env-password' });
   try {
-    // Unauthenticated stealth status hides adminConfigured
-    const anonStatus = await fetch(`${srv.baseUrl}/api/auth/status`).then(r => r.json());
-    assert.deepEqual(anonStatus, {
-      configured: true,
-      authenticated: false,
-      adminConfigured: false,
-      adminAuthenticated: false
-    });
+    const status = await fetch(`${srv.baseUrl}/api/auth/status`).then(r => r.json());
+    assert.deepEqual(status, { configured: true, authenticated: false });
 
-    // admin-login requires site session first
-    const noSession = await fetch(`${srv.baseUrl}/api/auth/admin-login`, {
+    const html = await fetch(`${srv.baseUrl}/`).then(r => r.text());
+    assert.equal(html.includes('ADMIN_PASSWORD_PROTECTED'), false);
+    assert.equal(html.includes('legacy-env-password'), false);
+
+    const adminLogin = await fetch(`${srv.baseUrl}/api/auth/admin-login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: 'admin-secret-456' })
+      body: JSON.stringify({ password: 'legacy-env-password' })
     });
-    assert.equal(noSession.status, 401);
-    assert.equal((await noSession.json()).code, 'session_required');
-
-    // Site login
-    const loginRes = await fetch(`${srv.baseUrl}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: 'site-password-123' })
-    });
-    assert.equal(loginRes.status, 200);
-    const siteCookie = loginRes.headers.getSetCookie()[0].split(';')[0];
-
-    // Authenticated status reveals adminConfigured=true, adminAuthenticated=false
-    const authedStatus = await fetch(`${srv.baseUrl}/api/auth/status`, {
-      headers: { Cookie: siteCookie }
-    }).then(r => r.json());
-    assert.deepEqual(authedStatus, {
-      configured: true,
-      authenticated: true,
-      adminConfigured: true,
-      adminAuthenticated: false
-    });
-
-    // Wrong admin password rejected
-    const badAdmin = await fetch(`${srv.baseUrl}/api/auth/admin-login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: siteCookie },
-      body: JSON.stringify({ password: 'wrong' })
-    });
-    assert.equal(badAdmin.status, 401);
-
-    // Valid admin password issues separate HttpOnly cookie
-    const goodAdmin = await fetch(`${srv.baseUrl}/api/auth/admin-login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: siteCookie },
-      body: JSON.stringify({ password: 'admin-secret-456' })
-    });
-    assert.equal(goodAdmin.status, 200);
-    const adminSetCookie = goodAdmin.headers.getSetCookie()[0];
-    assert.match(adminSetCookie, /^libretv_admin_session=/);
-    assert.match(adminSetCookie, /HttpOnly/i);
-    const adminCookie = adminSetCookie.split(';')[0];
-
-    // Replaying site cookie as admin cookie fails
-    const replayStatus = await fetch(`${srv.baseUrl}/api/auth/status`, {
-      headers: { Cookie: `${siteCookie}; libretv_admin_session=${siteCookie.split('=')[1]}` }
-    }).then(r => r.json());
-    assert.equal(replayStatus.adminAuthenticated, false);
-
-    // Both valid cookies yield adminAuthenticated=true
-    const fullStatus = await fetch(`${srv.baseUrl}/api/auth/status`, {
-      headers: { Cookie: `${siteCookie}; ${adminCookie}` }
-    }).then(r => r.json());
-    assert.equal(fullStatus.adminAuthenticated, true);
-
-    // Logout clears both cookies
-    const logoutRes = await fetch(`${srv.baseUrl}/api/auth/logout`, {
-      method: 'POST',
-      headers: { Origin: srv.baseUrl, Cookie: `${siteCookie}; ${adminCookie}` }
-    });
-    assert.equal(logoutRes.status, 200);
-    const cleared = logoutRes.headers.getSetCookie();
-    assert.ok(cleared.some(c => c.startsWith('libretv_session=;') && /Max-Age=0/i.test(c)));
-    assert.ok(cleared.some(c => c.startsWith('libretv_admin_session=;') && /Max-Age=0/i.test(c)));
+    assert.equal(adminLogin.status, 404);
   } finally {
     srv.child.kill('SIGTERM');
     await new Promise(resolve => srv.child.once('exit', resolve));
   }
-});
 
-test('v1.9.1 Cloudflare Pages middleware and auth function parity for ADMINPASSWORD', async () => {
+  // Cloudflare Pages ignores legacy ADMINPASSWORD env var
   const cfEnv = {
     PASSWORD: 'site-password-123',
-    ADMINPASSWORD: 'admin-secret-456',
+    ADMINPASSWORD: 'legacy-env-password',
     SESSION_SECRET: 'fedcba9876543210fedcba9876543210'
   };
-
   const mwRes = await cfMiddleware({
     request: new Request('https://example.pages.dev/'),
     env: cfEnv,
@@ -431,76 +351,45 @@ test('v1.9.1 Cloudflare Pages middleware and auth function parity for ADMINPASSW
       headers: { 'Content-Type': 'text/html; charset=utf-8' }
     })
   });
-  const html = await mwRes.text();
-  assert.ok(html.includes('window.__ENV__.ADMIN_PASSWORD_PROTECTED = true;'));
-  assert.equal(html.includes('admin-secret-456'), false);
+  const cfHtml = await mwRes.text();
+  assert.equal(cfHtml.includes('ADMIN_PASSWORD_PROTECTED'), false);
+  assert.equal(cfHtml.includes('legacy-env-password'), false);
 
-  const loginRes = await cfAuth({
-    request: new Request('https://example.pages.dev/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: 'site-password-123' })
-    }),
-    env: cfEnv,
-    params: { action: ['login'] }
-  });
-  assert.equal(loginRes.status, 200);
-  const siteCookie = loginRes.headers.getSetCookie()[0].split(';')[0];
-
-  const adminNoSession = await cfAuth({
-    request: new Request('https://example.pages.dev/api/auth/admin-login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: 'admin-secret-456' })
-    }),
-    env: cfEnv,
-    params: { action: ['admin-login'] }
-  });
-  assert.equal(adminNoSession.status, 401);
-
-  const adminOk = await cfAuth({
-    request: new Request('https://example.pages.dev/api/auth/admin-login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: siteCookie },
-      body: JSON.stringify({ password: 'admin-secret-456' })
-    }),
-    env: cfEnv,
-    params: { action: ['admin-login'] }
-  });
-  assert.equal(adminOk.status, 200);
-  const adminCookie = adminOk.headers.getSetCookie()[0].split(';')[0];
-  assert.match(adminCookie, /^libretv_admin_session=/);
-
-  const statusRes = await cfAuth({
-    request: new Request('https://example.pages.dev/api/auth/status', {
-      headers: { Cookie: `${siteCookie}; ${adminCookie}` }
-    }),
+  const cfStatus = await cfAuth({
+    request: new Request('https://example.pages.dev/api/auth/status'),
     env: cfEnv,
     params: { action: ['status'] }
   });
-  assert.deepEqual(await statusRes.json(), {
-    configured: true,
-    authenticated: true,
-    adminConfigured: true,
-    adminAuthenticated: true
-  });
+  assert.deepEqual(await cfStatus.json(), { configured: true, authenticated: false });
 
-  const logoutRes = await cfAuth({
-    request: new Request('https://example.pages.dev/api/auth/logout', {
+  const cfAdminLogin = await cfAuth({
+    request: new Request('https://example.pages.dev/api/auth/admin-login', {
       method: 'POST',
-      headers: { Origin: 'https://example.pages.dev' }
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'legacy-env-password' })
     }),
     env: cfEnv,
-    params: { action: ['logout'] }
+    params: { action: ['admin-login'] }
   });
-  assert.equal(logoutRes.status, 200);
-  const cleared = logoutRes.headers.getSetCookie();
-  assert.equal(cleared.length, 2);
-  assert.ok(cleared.some(c => c.startsWith('libretv_session=;') && /Max-Age=0/i.test(c)));
-  assert.ok(cleared.some(c => c.startsWith('libretv_admin_session=;') && /Max-Age=0/i.test(c)));
+  assert.equal(cfAdminLogin.status, 404);
 });
 
-test('v1.9.1 frontend toggleSettings prompts admin modal when enabled and opens directly after verify', async () => {
+test('v1.9.2 UI-managed local settings password supports add, lock, unlock, change, remove, relock on logout, and excludes export', async () => {
+  const indexHtml = await readFile('index.html');
+  for (const id of [
+    'settingsPasswordStatus',
+    'settingsPasswordAddBtn',
+    'settingsPasswordChangeBtn',
+    'settingsPasswordRemoveBtn',
+    'settingsPasswordLockBtn',
+    'settingsPasswordForm'
+  ]) {
+    assert.ok(indexHtml.includes(`id="${id}"`), `index.html missing #${id}`);
+  }
+
+  const configManager = await readFile('js/config-manager.js');
+  assert.equal(configManager.includes('settingsPasswordV1'), false);
+
   const storage = createMemoryStorage();
   const settingsPanel = createFakeElement('settingsPanel');
   const historyPanel = createFakeElement('historyPanel', { classes: ['show'] });
@@ -514,6 +403,18 @@ test('v1.9.1 frontend toggleSettings prompts admin modal when enabled and opens 
   const passwordCancelBtn = createFakeElement('passwordCancelBtn', { classes: ['hidden'] });
   passwordModal.querySelector = sel => ({ h2: modalTitle, p: modalDesc, form: modalForm }[sel] || null);
 
+  const statusEl = createFakeElement('settingsPasswordStatus');
+  const addBtn = createFakeElement('settingsPasswordAddBtn');
+  const changeBtn = createFakeElement('settingsPasswordChangeBtn', { classes: ['hidden'] });
+  const removeBtn = createFakeElement('settingsPasswordRemoveBtn', { classes: ['hidden'] });
+  const lockBtn = createFakeElement('settingsPasswordLockBtn', { classes: ['hidden'] });
+  const spForm = createFakeElement('settingsPasswordForm', { classes: ['hidden'] });
+  const spCurrent = createFakeElement('settingsPasswordCurrent', { classes: ['hidden'] });
+  const spNew = createFakeElement('settingsPasswordNew');
+  const spConfirm = createFakeElement('settingsPasswordConfirm');
+  const spError = createFakeElement('settingsPasswordFormError', { classes: ['hidden'] });
+  const spSave = createFakeElement('settingsPasswordSaveBtn');
+
   const elements = new Map([
     ['settingsPanel', settingsPanel],
     ['historyPanel', historyPanel],
@@ -521,10 +422,23 @@ test('v1.9.1 frontend toggleSettings prompts admin modal when enabled and opens 
     ['passwordModal', passwordModal],
     ['passwordInput', passwordInput],
     ['passwordError', passwordError],
-    ['passwordCancelBtn', passwordCancelBtn]
+    ['passwordCancelBtn', passwordCancelBtn],
+    ['settingsPasswordStatus', statusEl],
+    ['settingsPasswordAddBtn', addBtn],
+    ['settingsPasswordChangeBtn', changeBtn],
+    ['settingsPasswordRemoveBtn', removeBtn],
+    ['settingsPasswordLockBtn', lockBtn],
+    ['settingsPasswordForm', spForm],
+    ['settingsPasswordCurrent', spCurrent],
+    ['settingsPasswordNew', spNew],
+    ['settingsPasswordConfirm', spConfirm],
+    ['settingsPasswordFormError', spError],
+    ['settingsPasswordSaveBtn', spSave],
+    ['toast', createFakeElement('toast')],
+    ['toastMessage', createFakeElement('toastMessage')]
   ]);
 
-  let adminFetchCount = 0;
+  const toasts = [];
   const sandbox = {
     console,
     Date,
@@ -532,29 +446,31 @@ test('v1.9.1 frontend toggleSettings prompts admin modal when enabled and opens 
     JSON,
     Set,
     Map,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Uint8Array,
+    TextEncoder,
     Promise,
+    crypto: globalThis.crypto,
     CustomEvent: class { constructor(type, init = {}) { this.type = type; this.detail = init.detail; } },
     setTimeout: () => 1,
     clearTimeout,
     localStorage: storage,
     addEventListener: () => {},
-    __ENV__: { PASSWORD_PROTECTED: true, AUTH_MODE: 'session', ADMIN_PASSWORD_PROTECTED: false },
+    showToast: (msg, type) => toasts.push({ msg, type }),
+    __ENV__: { PASSWORD_PROTECTED: true, AUTH_MODE: 'session' },
     document: {
+      body: createFakeElement('body'),
       getElementById: id => elements.get(id) || null,
       addEventListener: () => {},
       dispatchEvent: () => {},
       createElement: tag => createFakeElement(tag)
     },
-    fetch: async (url, opts) => {
-      if (url === '/api/auth/admin-login') {
-        adminFetchCount++;
-        const { password } = JSON.parse(opts.body);
-        return password === 'admin-ok'
-          ? { ok: true, status: 200, json: async () => ({ ok: true }) }
-          : { ok: false, status: 401, json: async () => ({ ok: false }) };
-      }
-      return { ok: true, status: 200, json: async () => ({ configured: true, authenticated: true, adminConfigured: true, adminAuthenticated: false }) };
-    }
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) })
   };
   sandbox.window = sandbox;
 
@@ -562,29 +478,86 @@ test('v1.9.1 frontend toggleSettings prompts admin modal when enabled and opens 
   vm.runInNewContext(await readFile('js/ui.js'), sandbox);
   storage.setItem('passwordVerified', JSON.stringify({ verified: true, timestamp: Date.now() }));
 
-  // Without ADMIN_PASSWORD_PROTECTED, settings opens directly
+  // Default: no settings password, opens directly
+  assert.equal(sandbox.hasSettingsPassword(), false);
   sandbox.toggleSettings({ stopPropagation: () => {} });
   assert.equal(settingsPanel.classList.contains('show'), true);
-  // Closing settings never prompts
-  sandbox.__ENV__.ADMIN_PASSWORD_PROTECTED = true;
-  sandbox.toggleSettings({ stopPropagation: () => {} });
-  assert.equal(settingsPanel.classList.contains('show'), false);
-  assert.equal(passwordModal.style.display, 'none');
+  assert.equal(addBtn.classList.contains('hidden'), false);
+  assert.equal(changeBtn.classList.contains('hidden'), true);
 
-  // Re-opening with ADMIN_PASSWORD_PROTECTED=true opens admin modal, keeps doubanArea visible, shows cancel button
+  // Add settings password through UI form (salted SHA-256, never plaintext)
+  sandbox.openSettingsPasswordForm('add');
+  spNew.value = 'abc123';
+  spConfirm.value = 'mismatch';
+  await sandbox.submitSettingsPasswordForm({ preventDefault: () => {} });
+  assert.equal(spError.classList.contains('hidden'), false);
+  assert.equal(sandbox.hasSettingsPassword(), false);
+
+  spConfirm.value = 'abc123';
+  await sandbox.submitSettingsPasswordForm({ preventDefault: () => {} });
+  assert.equal(sandbox.hasSettingsPassword(), true);
+  const rawRecord = storage.getItem('settingsPasswordV1');
+  assert.ok(rawRecord);
+  assert.equal(rawRecord.includes('abc123'), false);
+  const parsed = JSON.parse(rawRecord);
+  assert.equal(parsed.v, 1);
+  assert.match(parsed.salt, /^[a-f0-9]{32}$/);
+  assert.match(parsed.hash, /^[a-f0-9]{64}$/);
+  assert.equal(addBtn.classList.contains('hidden'), true);
+  assert.equal(changeBtn.classList.contains('hidden'), false);
+  assert.equal(removeBtn.classList.contains('hidden'), false);
+  assert.equal(lockBtn.classList.contains('hidden'), false);
+
+  // Lock immediately -> next open prompts settings password modal
+  sandbox.lockSettingsPassword();
+  assert.equal(settingsPanel.classList.contains('show'), false);
   sandbox.toggleSettings({ stopPropagation: () => {} });
   assert.equal(settingsPanel.classList.contains('show'), false);
   assert.equal(passwordModal.style.display, 'flex');
-  assert.equal(sandbox.getPasswordModalMode(), 'admin');
+  assert.equal(sandbox.getPasswordModalMode(), 'settings');
   assert.equal(passwordCancelBtn.classList.contains('hidden'), false);
   assert.equal(doubanArea.classList.contains('hidden'), false);
-  assert.equal(modalTitle.textContent, '设置访问验证');
 
-  // Valid admin password closes modal and opens settingsPanel
-  passwordInput.value = 'admin-ok';
+  // Wrong password rejected; right password unlocks and opens settings
+  passwordInput.value = 'wrong';
   await sandbox.handlePasswordSubmit();
-  assert.equal(adminFetchCount, 1);
+  assert.equal(settingsPanel.classList.contains('show'), false);
+  assert.equal(passwordError.classList.contains('hidden'), false);
+
+  passwordInput.value = 'abc123';
+  await sandbox.handlePasswordSubmit();
   assert.equal(passwordModal.style.display, 'none');
   assert.equal(settingsPanel.classList.contains('show'), true);
-  assert.equal(historyPanel.classList.contains('show'), false);
+
+  // Change password rejects wrong current password, succeeds with right one & rotates salt
+  const badChange = await sandbox.setSettingsPassword('xyz789', 'wrong');
+  assert.equal(badChange.ok, false);
+  const goodChange = await sandbox.setSettingsPassword('xyz789', 'abc123');
+  assert.equal(goodChange.ok, true);
+  const parsed2 = JSON.parse(storage.getItem('settingsPasswordV1'));
+  assert.notEqual(parsed2.salt, parsed.salt);
+  assert.notEqual(parsed2.hash, parsed.hash);
+  assert.equal(await sandbox.verifySettingsPassword('abc123'), false);
+  assert.equal(await sandbox.verifySettingsPassword('xyz789'), true);
+
+  // Logout re-locks settings while preserving settingsPasswordV1
+  await sandbox.logoutPassword({ showModal: false });
+  assert.equal(sandbox.hasSettingsPassword(), true);
+  assert.equal(sandbox.isSettingsPasswordVerified(), false);
+
+  // Remove password rejects wrong current password, succeeds with right one
+  const badRemove = await sandbox.removeSettingsPassword('abc123');
+  assert.equal(badRemove.ok, false);
+  const goodRemove = await sandbox.removeSettingsPassword('xyz789');
+  assert.equal(goodRemove.ok, true);
+  assert.equal(storage.getItem('settingsPasswordV1'), null);
+  assert.equal(sandbox.hasSettingsPassword(), false);
+
+  // Opens directly again once removed
+  storage.setItem('passwordVerified', JSON.stringify({ verified: true, timestamp: Date.now() }));
+  sandbox.__ENV__.PASSWORD_PROTECTED = true;
+  // Re-sync sessionVerified via handlePasswordSubmit mock is not needed; set site login state cleanly
+  sandbox.isPasswordVerified = () => true;
+  sandbox.toggleSettings({ stopPropagation: () => {} });
+  assert.equal(settingsPanel.classList.contains('show'), true);
 });
