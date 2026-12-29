@@ -49,8 +49,9 @@ git_cmd() {
 }
 
 restore_ownership() {
-  if [ "$(id -u)" = "0" ] && id -u "$APP_USER" >/dev/null 2>&1; then
-    chown -R "$APP_USER:$APP_GROUP" "$APP_DIR"
+  if [ "$(id -u)" = "0" ] && getent group "$APP_GROUP" >/dev/null 2>&1; then
+    chown -R "root:$APP_GROUP" "$APP_DIR"
+    chmod -R u=rwX,g=rX,o=rX "$APP_DIR"
   fi
 }
 
@@ -63,17 +64,34 @@ syntax_check() {
 }
 
 health_check() {
-  local url="http://127.0.0.1:${PORT}/api/auth/status"
+  local base="http://127.0.0.1:${PORT}"
+  local url="${base}/api/auth/status"
   local attempt code
+  local ok=0
   for attempt in $(seq 1 15); do
     code="$(curl -s -o /dev/null -w '%{http_code}' -m 3 "$url" || true)"
     if [ "$code" = "200" ]; then
-      return 0
+      ok=1
+      break
     fi
     sleep 1
   done
-  log "ERROR: health check failed for $url (last HTTP status: ${code:-none})" >&2
-  return 1
+  if [ "$ok" -ne 1 ]; then
+    log "ERROR: health check failed for $url (last HTTP status: ${code:-none})" >&2
+    return 1
+  fi
+
+  local check_path expected actual
+  for check_path in "/server.mjs:404" "/proxy/https%3A%2F%2Fexample.com:401"; do
+    expected="${check_path#*:}"
+    check_path="${check_path%%:*}"
+    actual="$(curl -s -o /dev/null -w '%{http_code}' -m 5 "${base}${check_path}" || true)"
+    if [ "$actual" != "$expected" ]; then
+      log "ERROR: smoke check failed for ${base}${check_path} (HTTP ${actual:-none}, expected $expected)" >&2
+      return 1
+    fi
+  done
+  return 0
 }
 
 rollback() {

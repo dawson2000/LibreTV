@@ -28,12 +28,21 @@ if [ "$("$APP/node/bin/node" -v 2>/dev/null || true)" != "$NODE_VERSION" ]; then
   tar xzf "$archive" -C "$APP/node" --strip-components=1 --no-same-owner
 fi
 
-rm -rf "$APP/app.new"
-mkdir "$APP/app.new"
-cp -r "$src/package.json" "$src/server-api" "$src/js" "$APP/app.new/"
-chmod -R u=rwX,go=rX "$APP/app.new"
-rm -rf "$APP/app"
-mv "$APP/app.new" "$APP/app"
+release_dir="$APP/releases/$(date -u +%Y%m%d%H%M%S)-$$"
+mkdir -p "$release_dir"
+cp -r "$src/package.json" "$src/server-api" "$src/js" "$release_dir/"
+chmod -R u=rwX,go=rX "$release_dir"
+# 兼容旧版目录部署：若 $APP/app 还是普通目录，先迁入 releases/ 再切成软链
+if [ -d "$APP/app" ] && [ ! -L "$APP/app" ]; then
+  legacy_dir="$APP/releases/legacy-$(date -u +%Y%m%d%H%M%S)"
+  mv "$APP/app" "$legacy_dir"
+  ln -s "$legacy_dir" "$APP/app"
+fi
+ln -sfn "$release_dir" "$APP/app.next"
+mv -Tf "$APP/app.next" "$APP/app"
+if [ -d "$APP/releases" ]; then
+  ls -1dt "$APP/releases"/* 2>/dev/null | tail -n +4 | xargs -r rm -rf
+fi
 
 # 没传的设置沿用原来的；API_KEY 只在第一次生成
 old() { [ -f "$CONF" ] && sed -n "s/^$1=//p" "$CONF" | head -1 || true; }

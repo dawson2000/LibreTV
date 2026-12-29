@@ -1,8 +1,11 @@
 package io.github.wxst.libretv;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+
+import java.net.InetAddress;
 
 import org.junit.Test;
 
@@ -53,5 +56,26 @@ public class DlnaClientTest {
         assertEquals("http://192.168.1.20:49152/desc.xml",
                 DlnaClient.header("HTTP/1.1 200 OK\r\nCache-Control: max-age=1800\r\nLocation: http://192.168.1.20:49152/desc.xml\r\n\r\n", "LOCATION"));
         assertTrue(DlnaClient.searchMessage(DlnaClient.AV_TRANSPORT).startsWith("M-SEARCH * HTTP/1.1\r\n"));
+    }
+
+    @Test
+    public void allowsOnlyPrivateLanIpv4Urls() throws Exception {
+        assertTrue(DlnaClient.isAllowedLanUrl("http://192.168.1.5:49152/desc.xml"));
+        assertTrue(DlnaClient.isAllowedLanUrl("http://10.0.10.2/upnp/control/AVTransport1"));
+        assertTrue(DlnaClient.isAllowedLanUrl("https://172.16.0.9:8443/desc.xml"));
+
+        assertFalse(DlnaClient.isAllowedLanUrl("http://127.0.0.1/desc.xml"));
+        assertFalse(DlnaClient.isAllowedLanUrl("http://169.254.169.254/latest/meta-data/"));
+        assertFalse(DlnaClient.isAllowedLanUrl("http://8.8.8.8/desc.xml"));
+        assertFalse(DlnaClient.isAllowedLanUrl("http://224.0.0.1/desc.xml"));
+        assertFalse(DlnaClient.isAllowedLanUrl("file:///etc/passwd"));
+        assertFalse(DlnaClient.isAllowedLanUrl("ftp://192.168.1.1/desc.xml"));
+        assertFalse(DlnaClient.isAllowedLanUrl(""));
+        assertFalse(DlnaClient.isAllowedLanUrl(null));
+
+        assertFalse(DlnaClient.isAllowedLanAddress(InetAddress.getByName("0.0.0.0")));
+        assertFalse(DlnaClient.isAllowedLanAddress(InetAddress.getByName("172.15.255.255")));
+        assertFalse(DlnaClient.isAllowedLanAddress(InetAddress.getByName("172.32.0.1")));
+        assertFalse(DlnaClient.isAllowedLanAddress(InetAddress.getByName("::1")));
     }
 }

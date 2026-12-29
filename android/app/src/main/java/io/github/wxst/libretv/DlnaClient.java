@@ -21,6 +21,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -35,6 +40,8 @@ public final class DlnaClient {
     private static final int SSDP_PORT = 1900;
     private static final int HTTP_TIMEOUT_MS = 4000;
     private static final int MAX_HTTP_RESPONSE_BYTES = 1024 * 1024;
+    private static final int INITIAL_SEEK_DELAY_MS = 1500;
+    private static final int INITIAL_SEEK_MAX_ATTEMPTS = 4;
 
     /** 局域网里找到的一台可投屏设备。 */
     public static final class Device {
@@ -52,9 +59,54 @@ public final class DlnaClient {
     }
 
     private final Map<String, Device> devices = new LinkedHashMap<>();
+    private final ScheduledExecutorService seekScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread thread = new Thread(r, "libretv-dlna-seek");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final Object seekLock = new Object();
+    private ScheduledFuture<?> pendingSeek;
+    private int seekGeneration = 0;
 
     public synchronized Device find(String id) {
         return devices.get(id);
+    }
+
+    /** 取消挂起的初始跳转重试并关闭定时器。 */
+    public void close() {
+        cancelPendingSeek();
+        seekScheduler.shutdownNow();
+    }
+
+    private void cancelPendingSeek() {
+        synchronized (seekLock) {
+            seekGeneration++;
+            if (pendingSeek != null) {
+                pendingSeek.cancel(false);
+                pendingSeek = null;
+            }
+        }
+    }
+
+    private void scheduleInitialSeek(Device device, double startSeconds, int generation, int attempt) {
+        if (attempt >= INITIAL_SEEK_MAX_ATTEMPTS || seekScheduler.isShutdown()) return;
+        synchronized (seekLock) {
+            if (generation != seekGeneration || seekScheduler.isShutdown()) return;
+            try {
+                pendingSeek = seekScheduler.schedule(() -> {
+                    synchronized (seekLock) {
+                        if (generation != seekGeneration) return;
+                        pendingSeek = null;
+                    }
+                    try {
+                        seek(device, startSeconds);
+                    } catch (IOException ignored) {
+                        scheduleInitialSeek(device, startSeconds, generation, attempt + 1);
+                    }
+                }, INITIAL_SEEK_DELAY_MS, TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException ignored) {
+            }
+        }
     }
 
     /**
@@ -84,7 +136,10 @@ public final class DlnaClient {
                     continue;
                 }
                 String location = header(new String(packet.getData(), 0, packet.getLength(), StandardCharsets.UTF_8), "LOCATION");
-                if (location != null && location.startsWith("http")) locations.add(location.trim());
+                if (location != null) {
+                    String trimmed = location.trim();
+                    if (isAllowedLanUrl(trimmed)) locations.add(trimmed);
+                }
             }
         }
 
@@ -217,24 +272,21 @@ public final class DlnaClient {
 
     // ---- 遥控 ----
 
-    /** 让电视播放 url；startSeconds 大于 0 时在开始播放后跳到该位置。 */
+    /** 让电视播放 url；startSeconds 大于 0 时在开始播放后异步重试跳转，避免阻塞控制线程。 */
     public void play(Device device, String url, String title, double startSeconds) throws IOException {
+        cancelPendingSeek();
         String metadata = didl(url, title);
         soap(device, "SetAVTransportURI",
                 "<InstanceID>0</InstanceID><CurrentURI>" + escape(url) + "</CurrentURI>"
                         + "<CurrentURIMetaData>" + escape(metadata) + "</CurrentURIMetaData>");
         soap(device, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>");
         if (startSeconds > 5) {
-            // 电视开始缓冲后才接受跳转，失败了就从头播放
-            for (int attempt = 0; attempt < 4; attempt++) {
-                try {
-                    Thread.sleep(1500);
-                    seek(device, startSeconds);
-                    break;
-                } catch (IOException | InterruptedException ignored) {
-                    if (Thread.currentThread().isInterrupted()) break;
-                }
+            int generation;
+            synchronized (seekLock) {
+                generation = seekGeneration;
             }
+            // 电视开始缓冲后才接受跳转，后台异步重试，不阻塞 pause/stop/discover
+            scheduleInitialSeek(device, startSeconds, generation, 0);
         }
     }
 
@@ -247,6 +299,7 @@ public final class DlnaClient {
     }
 
     public void stop(Device device) throws IOException {
+        cancelPendingSeek();
         soap(device, "Stop", "<InstanceID>0</InstanceID>");
     }
 
@@ -278,9 +331,44 @@ public final class DlnaClient {
                 + "</s:Body></s:Envelope>";
     }
 
+    /** 仅允许 RFC1918 私网 IPv4 地址（10/8、172.16/12、192.168/16），拒绝回环、链路本地、组播、公网与 IPv6。 */
+    static boolean isAllowedLanAddress(InetAddress address) {
+        if (!(address instanceof Inet4Address)) return false;
+        byte[] octets = address.getAddress();
+        int first = octets[0] & 0xFF;
+        int second = octets[1] & 0xFF;
+        if (first == 10) return true;
+        if (first == 172 && second >= 16 && second <= 31) return true;
+        return first == 192 && second == 168;
+    }
+
+    /** 校验 URL 为 http/https 且其解析出的全部地址均为私网 IPv4。 */
+    static boolean isAllowedLanUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        try {
+            URL url = new URL(rawUrl.trim());
+            String protocol = url.getProtocol() == null ? "" : url.getProtocol().toLowerCase(Locale.ROOT);
+            if (!"http".equals(protocol) && !"https".equals(protocol)) return false;
+            String host = url.getHost();
+            if (host == null || host.isEmpty()) return false;
+            InetAddress[] addresses = InetAddress.getAllByName(host);
+            if (addresses.length == 0) return false;
+            for (InetAddress address : addresses) {
+                if (!isAllowedLanAddress(address)) return false;
+            }
+            return true;
+        } catch (IOException | SecurityException e) {
+            return false;
+        }
+    }
+
     private void soap(Device device, String action, String arguments) throws IOException {
+        if (!isAllowedLanUrl(device.controlUrl)) {
+            throw new IOException("拒绝访问非局域网 DLNA 控制地址");
+        }
         byte[] body = envelope(action, arguments).getBytes(StandardCharsets.UTF_8);
         HttpURLConnection connection = (HttpURLConnection) new URL(device.controlUrl).openConnection();
+        connection.setInstanceFollowRedirects(false);
         connection.setConnectTimeout(HTTP_TIMEOUT_MS);
         connection.setReadTimeout(HTTP_TIMEOUT_MS);
         connection.setDoOutput(true);
@@ -306,7 +394,11 @@ public final class DlnaClient {
     }
 
     private static String httpGet(String url) throws IOException {
+        if (!isAllowedLanUrl(url)) {
+            throw new IOException("拒绝访问非局域网 DLNA 描述地址");
+        }
         HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+        connection.setInstanceFollowRedirects(false);
         connection.setConnectTimeout(HTTP_TIMEOUT_MS);
         connection.setReadTimeout(HTTP_TIMEOUT_MS);
         try (InputStream in = connection.getInputStream()) {

@@ -15,6 +15,10 @@ if (!signingValue('storeFile', 'LIBRETV_KEYSTORE') && keystoreBase64) {
     decodedKeystore = new File(rootProject.buildDir, 'signing/libretv-release.jks')
     decodedKeystore.parentFile.mkdirs()
     decodedKeystore.bytes = keystoreBase64.replaceAll('\\s', '').decodeBase64()
+    def tempKeystoreFile = decodedKeystore
+    gradle.buildFinished {
+        if (tempKeystoreFile.exists()) tempKeystoreFile.delete()
+    }
 }
 
 android {
@@ -25,8 +29,8 @@ android {
         applicationId 'io.github.wxst.libretv'
         minSdk 24
         targetSdk 35
-        versionCode 5
-        versionName '1.2.0'
+        versionCode 6
+        versionName '1.2.1'
         buildConfigField 'boolean', 'IS_TV', 'false'
     }
 

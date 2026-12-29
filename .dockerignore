@@ -1,5 +1,11 @@
+.git/
 .github/
 node_modules/
+test/
+android/
+scripts/
+docs/
+*.md
 netlify*
 .gitignore
 .dockerignore
