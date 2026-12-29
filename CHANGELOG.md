@@ -2,6 +2,13 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.8.1 - 2026-12-29
+
+### Android
+
+- 使用官方发布签名证书重新构建并更新手机版 `download/LibreTV.apk`（`io.github.wxst.libretv`，`1.2.0` / `versionCode 5`）与电视版 `download/LibreTV-TV.apk`（`io.github.wxst.libretv.tv`，`1.2.0-tv` / `versionCode 5`），包含 `MainActivity` 的 `CookieManager.flush()` 登录态持久化修复。
+- 同步更新 `VERSION.txt`、`package.json`、`package-lock.json`、`js/config.js` 与 `service-worker.js` 至 `1.8.1` / `202612291335`。
+
 ## 1.8.0 - 2026-12-29
 
 ### 安全与服务端加固
