@@ -2,6 +2,13 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.9.2 - 2026-12-30
+
+### 变更
+
+- **设置密码统一改为默认关闭、由用户在设置面板内自行管理**：移除 `ADMINPASSWORD` / `ADMINPASSWORD_HASH` 环境变量与 `/api/auth/admin-login` 机制（`server-api/auth.mjs`、`server.mjs`、`functions/_middleware.js`、`functions/api/auth/[[action]].js` 统一忽略任何遗留环境变量，避免 Cloudflare Pages 等旧配置意外锁住设置）；在 `index.html` 设置面板新增「设置密码」卡片，`js/password.js`、`js/ui.js` 与 `js/tv-mode.js` 支持按当前设备添加、修改、关闭与立即锁定设置密码，以随机盐 SHA-256 哈希保存于 `localStorage`（`settingsPasswordV1`，不随配置导入导出泄露），退出登录或会话过期时自动重新锁定。
+- 保留 `v1.9.1` 全部「一键优选」响应性与禁用态修复，更新 `.env.example`、`docker-compose.yml`、`README.md` 与 `test/v191-fixes.test.mjs`。
+
 ## 1.9.1 - 2026-12-30
 
 ### 修复与恢复

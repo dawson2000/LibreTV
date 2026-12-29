@@ -23,12 +23,14 @@ function toggleSettings(e) {
     if (!panel) return;
     if (panel.classList.contains('show')) {
         panel.classList.remove('show');
+        window.closeSettingsPasswordForm?.();
         return;
     }
 
-    if (window.isAdminPasswordProtected?.() && !window.isAdminPasswordVerified?.()) {
-        window.showAdminPasswordModal?.(() => {
+    if (window.hasSettingsPassword?.() && !window.isSettingsPasswordVerified?.()) {
+        window.showSettingsPasswordModal?.(() => {
             panel.classList.add('show');
+            window.renderSettingsPasswordCard?.();
             const historyPanel = document.getElementById('historyPanel');
             if (historyPanel && historyPanel.classList.contains('show')) {
                 historyPanel.classList.remove('show');
@@ -38,6 +40,7 @@ function toggleSettings(e) {
     }
 
     panel.classList.add('show');
+    window.renderSettingsPasswordCard?.();
 
     // 如果历史记录面板是打开的，则关闭它
     const historyPanel = document.getElementById('historyPanel');

@@ -162,14 +162,9 @@ export async function onRequest(context) {
       password: env.PASSWORD || '',
       passwordHash: env.PASSWORD_HASH || ''
     });
-    const adminCanonicalHash = await resolvePasswordHash({
-      password: env.ADMINPASSWORD || '',
-      passwordHash: env.ADMINPASSWORD_HASH || ''
-    });
     // SESSION_SECRET 仅在服务端会话签名/校验阶段使用，不注入 HTML。
     const rendered = renderEnvInjection(html, {
-      passwordConfigured: Boolean(canonicalHash),
-      adminPasswordConfigured: Boolean(adminCanonicalHash)
+      passwordConfigured: Boolean(canonicalHash)
     });
 
     const headers = new Headers(response.headers);

@@ -1,7 +1,6 @@
 // 零依赖会话鉴权模块：仅使用 Web Crypto (globalThis.crypto)，兼容 Node 20+ 与 Cloudflare Workers。
 
 export const SESSION_COOKIE_NAME = 'libretv_session';
-export const ADMIN_SESSION_COOKIE_NAME = 'libretv_admin_session';
 export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 const ENCODER = new TextEncoder();
@@ -9,7 +8,6 @@ const HEX_64_RE = /^[a-f0-9]{64}$/;
 const HEX_32_RE = /^[a-f0-9]{32}$/;
 const TOKEN_VERSION = 'v1';
 const HMAC_KEY_SUFFIX = ':libretv-session-v1';
-const ADMIN_HMAC_KEY_SUFFIX = ':libretv-admin-v1';
 const MAX_CLOCK_SKEW_MS = 60_000;
 const MAX_HMAC_KEY_CACHE = 32;
 const HMAC_KEY_CACHE = new Map();
@@ -32,12 +30,11 @@ function normalizeSessionSecret(sessionSecret) {
   return '';
 }
 
-function buildHmacSecretMaterial(canonicalHash, sessionSecret = '', purpose = 'session') {
+function buildHmacSecretMaterial(canonicalHash, sessionSecret = '') {
   const secret = normalizeSessionSecret(sessionSecret);
-  const suffix = purpose === 'admin' ? ADMIN_HMAC_KEY_SUFFIX : HMAC_KEY_SUFFIX;
   return secret
-    ? `${canonicalHash}:${secret}${suffix}`
-    : `${canonicalHash}${suffix}`;
+    ? `${canonicalHash}:${secret}${HMAC_KEY_SUFFIX}`
+    : `${canonicalHash}${HMAC_KEY_SUFFIX}`;
 }
 
 async function getHmacKey(secretMaterial) {
@@ -62,8 +59,8 @@ async function getHmacKey(secretMaterial) {
   return key;
 }
 
-async function signPayload(payload, canonicalHash, sessionSecret = '', purpose = 'session') {
-  const key = await getHmacKey(buildHmacSecretMaterial(canonicalHash, sessionSecret, purpose));
+async function signPayload(payload, canonicalHash, sessionSecret = '') {
+  const key = await getHmacKey(buildHmacSecretMaterial(canonicalHash, sessionSecret));
   const signature = await globalThis.crypto.subtle.sign('HMAC', key, ENCODER.encode(payload));
   return bytesToHex(new Uint8Array(signature));
 }
@@ -135,8 +132,7 @@ export async function createSessionToken(
   canonicalHash,
   now = Date.now(),
   ttlMs = SESSION_TTL_MS,
-  sessionSecret = '',
-  purpose = 'session'
+  sessionSecret = ''
 ) {
   const normalizedHash = typeof canonicalHash === 'string' ? canonicalHash.trim().toLowerCase() : '';
   if (!HEX_64_RE.test(normalizedHash)) {
@@ -155,7 +151,7 @@ export async function createSessionToken(
   globalThis.crypto.getRandomValues(nonceBytes);
   const nonce = bytesToHex(nonceBytes);
   const payload = `${TOKEN_VERSION}.${expMs}.${nonce}`;
-  const signature = await signPayload(payload, normalizedHash, sessionSecret, purpose);
+  const signature = await signPayload(payload, normalizedHash, sessionSecret);
   return `${payload}.${signature}`;
 }
 
@@ -163,8 +159,7 @@ export async function verifySessionToken(
   token,
   canonicalHash,
   now = Date.now(),
-  sessionSecret = '',
-  purpose = 'session'
+  sessionSecret = ''
 ) {
   if (typeof token !== 'string' || typeof canonicalHash !== 'string') {
     return false;
@@ -189,7 +184,7 @@ export async function verifySessionToken(
   if (!(exp > current && exp <= current + SESSION_TTL_MS + MAX_CLOCK_SKEW_MS)) {
     return false;
   }
-  const expected = await signPayload(`${version}.${expStr}.${nonce}`, normalizedHash, sessionSecret, purpose);
+  const expected = await signPayload(`${version}.${expStr}.${nonce}`, normalizedHash, sessionSecret);
   return timingSafeEqualHex(signature, expected);
 }
 
@@ -220,10 +215,10 @@ export async function verifyPasswordInput({ password = '', hash = '' } = {}, can
   return false;
 }
 
-export function buildSetCookieHeader(token, { secure = true, maxAgeSeconds = 604800, cookieName = SESSION_COOKIE_NAME } = {}) {
+export function buildSetCookieHeader(token, { secure = true, maxAgeSeconds = 604800 } = {}) {
   const maxAge = Math.max(0, Math.floor(Number(maxAgeSeconds) || 0));
   const parts = [
-    `${cookieName}=${String(token ?? '')}`,
+    `${SESSION_COOKIE_NAME}=${String(token ?? '')}`,
     'Path=/',
     'HttpOnly',
     'SameSite=Lax',
@@ -235,14 +230,13 @@ export function buildSetCookieHeader(token, { secure = true, maxAgeSeconds = 604
   return parts.join('; ');
 }
 
-export function buildClearCookieHeader({ secure = true, cookieName = SESSION_COOKIE_NAME } = {}) {
-  return buildSetCookieHeader('', { secure, maxAgeSeconds: 0, cookieName });
+export function buildClearCookieHeader({ secure = true } = {}) {
+  return buildSetCookieHeader('', { secure, maxAgeSeconds: 0 });
 }
 
-export function renderEnvInjection(html, { passwordConfigured = false, adminPasswordConfigured = false } = {}) {
+export function renderEnvInjection(html, { passwordConfigured = false } = {}) {
   const flag = Boolean(passwordConfigured);
-  const adminFlag = Boolean(adminPasswordConfigured);
-  const replacement = `window.__ENV__.PASSWORD_PROTECTED = ${flag}; window.__ENV__.AUTH_MODE = "session"; window.__ENV__.ADMIN_PASSWORD_PROTECTED = ${adminFlag};`;
+  const replacement = `window.__ENV__.PASSWORD_PROTECTED = ${flag}; window.__ENV__.AUTH_MODE = "session";`;
   return String(html ?? '')
     .replace(/window\.__ENV__\.PASSWORD\s*=\s*["']\{\{PASSWORD\}\}["']\s*;?/g, replacement)
     .replace(/\{\{PASSWORD\}\}/g, '');
