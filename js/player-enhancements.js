@@ -53,11 +53,13 @@
     }
 
     function fetchCredentialsFor(targetUrl) {
+        const raw = String(targetUrl || '').trim();
+        if (raw.startsWith('/proxy/') || parseProxyUrl(raw)) return 'same-origin';
         try {
             const origin = (typeof location !== 'undefined' && location?.origin && location.origin !== 'null')
                 ? location.origin
                 : '';
-            if (origin && new URL(targetUrl, origin).origin === origin) return 'same-origin';
+            if (origin && new URL(raw, origin).origin === origin) return 'same-origin';
         } catch {}
         return 'omit';
     }
@@ -359,19 +361,36 @@
     // ---- Next-episode preload: warm the HTTP cache with the playlist and first segment ----
     function preloadTargets(text, baseUrl) {
         const lines = String(text || '').split(/\r?\n/).map(line => line.trim());
-        const resolve = uri => new URL(uri, baseUrl).toString();
+        const baseOrigin = getBaseOrigin();
+        const proxiedBase = parseProxyUrl(baseUrl);
+        const resolve = uri => {
+            try {
+                const rawUri = String(uri || '').trim();
+                if (!rawUri) return '';
+                if (proxiedBase && !rawUri.startsWith('/proxy/') && !/^https?:\/\//i.test(rawUri)) {
+                    return new URL(rawUri, proxiedBase.targetUrl).toString();
+                }
+                const resolvedBase = new URL(baseUrl, baseOrigin);
+                return new URL(rawUri, resolvedBase).toString();
+            } catch {
+                return '';
+            }
+        };
         for (let index = 0; index < lines.length; index++) {
             if (lines[index].startsWith('#EXT-X-STREAM-INF')) {
                 // hls.js starts on the first listed level when it has no bandwidth estimate.
                 const variant = lines.slice(index + 1).find(line => line && !line.startsWith('#'));
-                if (variant) return { playlist: resolve(variant), media: [] };
+                const resolvedVariant = variant ? resolve(variant) : '';
+                if (resolvedVariant) return { playlist: resolvedVariant, media: [] };
             }
         }
         const media = [];
         const map = lines.find(line => line.startsWith('#EXT-X-MAP'))?.match(/URI="([^"]+)"/)?.[1];
-        if (map) media.push(resolve(map));
+        const resolvedMap = map ? resolve(map) : '';
+        if (resolvedMap) media.push(resolvedMap);
         const first = lines.find(line => line && !line.startsWith('#'));
-        if (first) media.push(resolve(first));
+        const resolvedFirst = first ? resolve(first) : '';
+        if (resolvedFirst) media.push(resolvedFirst);
         return { playlist: null, media };
     }
 
