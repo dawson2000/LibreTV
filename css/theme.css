@@ -216,12 +216,12 @@ html body .gradient-text {
     transition: transform 0.25s var(--lt-ease), background 0.25s, border-color 0.25s, box-shadow 0.25s;
 }
 
-.lt-btn:hover {
+.lt-btn:hover:not(:disabled):not([aria-busy="true"]) {
     background: var(--lt-surface-3);
     border-color: var(--lt-line-strong);
 }
 
-.lt-btn:active { transform: scale(0.97); }
+.lt-btn:active:not(:disabled):not([aria-busy="true"]) { transform: scale(0.97); }
 .lt-btn.hidden { display: none; }
 
 .lt-btn-sm {
@@ -240,7 +240,7 @@ html body .gradient-text {
     box-shadow: 0 8px 24px -10px rgba(139, 92, 246, 0.8);
 }
 
-.lt-btn-primary:hover {
+.lt-btn-primary:hover:not(:disabled):not([aria-busy="true"]) {
     background: var(--lt-grad);
     background-size: 160% 160%;
     background-position: 100% 50%;
@@ -249,10 +249,19 @@ html body .gradient-text {
     transform: translateY(-1px);
 }
 
-.lt-btn-danger:hover {
+.lt-btn-danger:hover:not(:disabled):not([aria-busy="true"]) {
     color: #fecaca;
     border-color: rgba(248, 113, 113, 0.45);
     background: rgba(248, 113, 113, 0.12);
+}
+
+.lt-btn:disabled,
+.lt-btn[aria-busy="true"] {
+    opacity: 0.6;
+    cursor: not-allowed;
+    pointer-events: none;
+    transform: none;
+    box-shadow: none;
 }
 
 .lt-input {

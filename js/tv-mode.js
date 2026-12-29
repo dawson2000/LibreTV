@@ -235,6 +235,11 @@
             const overlay = document.getElementById(id);
             if (overlay && visible(overlay)) { overlay.remove(); return true; }
         }
+        const passwordModal = document.getElementById('passwordModal');
+        if (passwordModal && visible(passwordModal) && window.getPasswordModalMode?.() === 'admin') {
+            window.hidePasswordModal?.();
+            return true;
+        }
         const firstRunGuide = document.querySelector('.first-run-guide');
         if (firstRunGuide && visible(firstRunGuide)) {
             if (typeof dismissFirstRunGuide === 'function') dismissFirstRunGuide();

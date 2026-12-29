@@ -1,7 +1,11 @@
 // 密码保护功能（基于服务器端 HttpOnly 会话 Cookie）
 
 let sessionVerified = null;
+let adminSessionVerified = null;
+let passwordModalMode = 'site';
+let pendingAdminCallback = null;
 let authExpiredHandling = false;
+const ADMIN_PASSWORD_STORAGE_KEY = 'adminPasswordVerified';
 let authStatusCheckFailed = false;
 let lastAuthState = { ready: false, configured: false, authenticated: false, error: false, allowed: false };
 let resolvePasswordReady = null;
@@ -65,6 +69,7 @@ function handleAuthExpired() {
     authExpiredHandling = true;
     try {
         clearSessionVerified();
+        clearAdminSessionVerified();
         showPasswordModal();
     } finally {
         setTimeout(() => {
@@ -119,6 +124,81 @@ function clearSessionVerified() {
         localStorage.removeItem(getPasswordStorageKey());
     } catch {
         // 忽略存储不可用场景
+    }
+}
+
+function markAdminSessionVerified() {
+    adminSessionVerified = true;
+    try {
+        localStorage.setItem(ADMIN_PASSWORD_STORAGE_KEY, JSON.stringify({
+            verified: true,
+            timestamp: Date.now()
+        }));
+    } catch {
+        // 忽略存储不可用场景
+    }
+}
+
+function clearAdminSessionVerified() {
+    adminSessionVerified = false;
+    try {
+        localStorage.removeItem(ADMIN_PASSWORD_STORAGE_KEY);
+    } catch {
+        // 忽略存储不可用场景
+    }
+}
+
+function isAdminPasswordProtected() {
+    return Boolean(window.__ENV__?.ADMIN_PASSWORD_PROTECTED === true);
+}
+
+function isAdminPasswordVerified() {
+    if (!isAdminPasswordProtected()) return true;
+    if (adminSessionVerified === true) return true;
+    if (adminSessionVerified === false) return false;
+    try {
+        const stored = localStorage.getItem(ADMIN_PASSWORD_STORAGE_KEY);
+        if (!stored) return false;
+        const parsed = JSON.parse(stored);
+        if (!parsed || parsed.verified !== true || typeof parsed.timestamp !== 'number') {
+            return false;
+        }
+        return Date.now() - parsed.timestamp < getPasswordVerificationTTL();
+    } catch {
+        return false;
+    }
+}
+
+function getPasswordModalMode() {
+    return passwordModalMode;
+}
+
+async function verifyAdminPassword(password) {
+    try {
+        const response = await fetch('/api/auth/admin-login', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ password })
+        });
+        if (response.ok) {
+            markAdminSessionVerified();
+            return { ok: true };
+        }
+        if (response.status === 401) {
+            const payload = await response.json().catch(() => null);
+            if (payload?.code === 'session_required') {
+                handleAuthExpired();
+                return { ok: false, sessionExpired: true };
+            }
+        }
+        clearAdminSessionVerified();
+        return { ok: false };
+    } catch (error) {
+        console.error('验证设置密码时出错:', error);
+        return { ok: false };
     }
 }
 
@@ -262,6 +342,7 @@ async function logoutPassword(options = {}) {
         console.error('退出登录时出错:', error);
     } finally {
         clearSessionVerified();
+        clearAdminSessionVerified();
         clearSensitiveViewsForLogout();
         lastAuthState = { ...lastAuthState, authenticated: false, allowed: false };
         if (showModal) {
@@ -274,12 +355,16 @@ async function logoutPassword(options = {}) {
 window.isPasswordProtected = isPasswordProtected;
 window.isPasswordRequired = isPasswordRequired;
 window.isPasswordVerified = isPasswordVerified;
+window.isAdminPasswordProtected = isAdminPasswordProtected;
+window.isAdminPasswordVerified = isAdminPasswordVerified;
 window.verifyPassword = verifyPassword;
+window.verifyAdminPassword = verifyAdminPassword;
 window.logoutPassword = logoutPassword;
 window.ensurePasswordProtection = ensurePasswordProtection;
 window.checkSession = checkSession;
 window.waitForPasswordReady = waitForPasswordReady;
 window.getAuthState = getAuthState;
+window.getPasswordModalMode = getPasswordModalMode;
 window.isAuthReadyForApp = isAuthReadyForApp;
 window.handleAuthExpired = handleAuthExpired;
 
@@ -355,6 +440,8 @@ async function sha256(message) {
  * 显示密码验证弹窗
  */
 function showPasswordModal() {
+    passwordModalMode = 'site';
+    pendingAdminCallback = null;
     const passwordModal = document.getElementById('passwordModal');
     if (passwordModal) {
         // 防止出现豆瓣区域滚动条
@@ -424,6 +511,38 @@ function showPasswordModal() {
     }
 }
 
+function showAdminPasswordModal(onSuccess) {
+    passwordModalMode = 'admin';
+    pendingAdminCallback = typeof onSuccess === 'function' ? onSuccess : null;
+    const passwordModal = document.getElementById('passwordModal');
+    if (!passwordModal) return;
+
+    const passwordCancelBtn = document.getElementById('passwordCancelBtn');
+    if (passwordCancelBtn) passwordCancelBtn.classList.remove('hidden');
+
+    const title = passwordModal.querySelector('h2');
+    const description = passwordModal.querySelector('p');
+    const form = passwordModal.querySelector('form');
+    const errorMsg = document.getElementById('passwordError');
+    const existingRetryBtn = document.getElementById('passwordRetryBtn');
+    if (existingRetryBtn) existingRetryBtn.remove?.();
+
+    if (title) title.textContent = '设置访问验证';
+    if (description) description.textContent = '请输入设置密码以打开设置面板';
+    if (form) form.style.display = 'block';
+    if (errorMsg) {
+        errorMsg.textContent = '设置密码错误，请重试';
+        errorMsg.className = 'text-red-500 mt-2 hidden';
+    }
+
+    const passwordInput = document.getElementById('passwordInput');
+    if (passwordInput) passwordInput.value = '';
+    passwordModal.style.display = 'flex';
+    setTimeout(() => {
+        if (passwordInput) passwordInput.focus();
+    }, 100);
+}
+
 /**
  * 隐藏密码验证弹窗
  */
@@ -436,6 +555,12 @@ function hidePasswordModal() {
         if (passwordInput) passwordInput.value = '';
 
         passwordModal.style.display = 'none';
+
+        if (passwordModalMode === 'admin') {
+            passwordModalMode = 'site';
+            pendingAdminCallback = null;
+            return;
+        }
 
         if (isPasswordRequired() || (isPasswordProtected() && !isPasswordVerified())) {
             return;
@@ -476,6 +601,21 @@ function hidePasswordError() {
 async function handlePasswordSubmit() {
     const passwordInput = document.getElementById('passwordInput');
     const password = passwordInput ? passwordInput.value : '';
+    if (passwordModalMode === 'admin') {
+        const result = await verifyAdminPassword(password);
+        if (result.ok) {
+            const callback = pendingAdminCallback;
+            hidePasswordModal();
+            callback?.();
+        } else if (!result.sessionExpired) {
+            showPasswordError();
+            if (passwordInput) {
+                passwordInput.value = '';
+                passwordInput.focus();
+            }
+        }
+        return;
+    }
     if (await verifyPassword(password, { emitEvent: false })) {
         hidePasswordModal();
         emitAuthReady();
@@ -506,14 +646,18 @@ function initPasswordProtection() {
                 authStatusCheckFailed = false;
                 window.__ENV__ = window.__ENV__ || {};
                 window.__ENV__.PASSWORD_PROTECTED = Boolean(status.configured);
+                window.__ENV__.ADMIN_PASSWORD_PROTECTED = Boolean(status.adminConfigured);
 
                 if (!status.configured) {
                     clearSessionVerified();
+                    clearAdminSessionVerified();
                     showPasswordModal();
                     return;
                 }
                 if (status.authenticated) {
                     markSessionVerified();
+                    if (status.adminAuthenticated) markAdminSessionVerified();
+                    else clearAdminSessionVerified();
                     hidePasswordModal();
                     if (!wasVerified) {
                         document.dispatchEvent(new CustomEvent('passwordVerified'));
@@ -521,6 +665,7 @@ function initPasswordProtection() {
                     return;
                 }
                 clearSessionVerified();
+                clearAdminSessionVerified();
                 showPasswordModal();
                 return;
             }
@@ -543,6 +688,7 @@ function initPasswordProtection() {
 }
 
 window.showPasswordModal = showPasswordModal;
+window.showAdminPasswordModal = showAdminPasswordModal;
 window.hidePasswordModal = hidePasswordModal;
 window.handlePasswordSubmit = handlePasswordSubmit;
 window.initPasswordProtection = initPasswordProtection;

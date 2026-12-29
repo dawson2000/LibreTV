@@ -1,5 +1,6 @@
 import {
   SESSION_COOKIE_NAME,
+  ADMIN_SESSION_COOKIE_NAME,
   SESSION_TTL_MS,
   buildClearCookieHeader,
   buildSetCookieHeader,
@@ -81,7 +82,7 @@ function clearLoginFailures(clientIp, kv, kvKey, schedule) {
   }
 }
 
-function jsonResponse(payload, status = 200, extraHeaders = {}, { head = false, secure = false } = {}) {
+function jsonResponse(payload, status = 200, extraHeaders = {}, { head = false, secure = false, setCookies = [] } = {}) {
   const headers = new Headers({
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
@@ -90,6 +91,9 @@ function jsonResponse(payload, status = 200, extraHeaders = {}, { head = false, 
     'Permissions-Policy': PERMISSIONS_POLICY,
     ...extraHeaders
   });
+  for (const cookie of setCookies) {
+    headers.append('Set-Cookie', cookie);
+  }
   if (secure) {
     headers.set('Strict-Transport-Security', HSTS_HEADER);
   }
@@ -164,14 +168,26 @@ export async function onRequest(context) {
       password: env.PASSWORD || '',
       passwordHash: env.PASSWORD_HASH || ''
     });
+    const adminCanonicalHash = await resolvePasswordHash({
+      password: env.ADMINPASSWORD || '',
+      passwordHash: env.ADMINPASSWORD_HASH || ''
+    });
     const cookies = parseCookies(request.headers.get('Cookie') || '');
     const token = cookies[SESSION_COOKIE_NAME] || '';
+    const adminToken = cookies[ADMIN_SESSION_COOKIE_NAME] || '';
     const authenticated = Boolean(
-      canonicalHash && token && await verifySessionToken(token, canonicalHash, Date.now(), sessionSecret)
+      canonicalHash && token && await verifySessionToken(token, canonicalHash, Date.now(), sessionSecret, 'session')
+    );
+    const adminConfigured = Boolean(adminCanonicalHash);
+    const adminAuthenticated = Boolean(
+      adminConfigured && authenticated && adminToken &&
+      await verifySessionToken(adminToken, adminCanonicalHash, Date.now(), sessionSecret, 'admin')
     );
     return jsonResponse({
       configured: Boolean(canonicalHash),
-      authenticated
+      authenticated,
+      adminConfigured,
+      adminAuthenticated
     }, 200, {}, { head: request.method === 'HEAD', secure });
   }
 
@@ -245,6 +261,92 @@ export async function onRequest(context) {
     }, { secure });
   }
 
+  if (action === 'admin-login') {
+    if (request.method !== 'POST') {
+      return jsonResponse({ ok: false, error: 'Method Not Allowed' }, 405, { Allow: 'POST' }, { secure });
+    }
+    const canonicalHash = await resolvePasswordHash({
+      password: env.PASSWORD || '',
+      passwordHash: env.PASSWORD_HASH || ''
+    });
+    const cookies = parseCookies(request.headers.get('Cookie') || '');
+    const sessionToken = cookies[SESSION_COOKIE_NAME] || '';
+    const hasSiteSession = Boolean(
+      canonicalHash && sessionToken && await verifySessionToken(sessionToken, canonicalHash, Date.now(), sessionSecret, 'session')
+    );
+    if (!hasSiteSession) {
+      return jsonResponse({ ok: false, code: 'session_required', error: '请先完成访问验证' }, 401, {}, { secure });
+    }
+    const adminCanonicalHash = await resolvePasswordHash({
+      password: env.ADMINPASSWORD || '',
+      passwordHash: env.ADMINPASSWORD_HASH || ''
+    });
+    if (!adminCanonicalHash) {
+      return jsonResponse({ ok: false, error: '未配置设置密码' }, 503, {}, { secure });
+    }
+
+    const mediaType = (request.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+    if (mediaType !== 'application/json') {
+      return jsonResponse({ ok: false, error: 'Content-Type 必须为 application/json' }, 415, {}, { secure });
+    }
+
+    const clientIp = getClientIp(request);
+    const limitKey = `admin:${clientIp}`;
+    const kv = env.AUTH_RATE_LIMIT_KV || null;
+    const kvKey = kv ? `admin_auth_fail:${await sha256Hex(clientIp)}` : '';
+    const now = Date.now();
+    const limitState = await checkLoginLimit(limitKey, kv, kvKey, now);
+    if (limitState.blocked) {
+      return jsonResponse({ ok: false, error: '尝试次数过多，请稍后再试' }, 429, {
+        'Retry-After': String(limitState.retryAfter)
+      }, { secure });
+    }
+
+    let body;
+    try {
+      const read = await readBodyWithLimit(request, MAX_LOGIN_BODY_BYTES);
+      if (read.tooLarge) {
+        return jsonResponse({ ok: false, error: '请求体过大' }, 413, {}, { secure });
+      }
+      const trimmedText = read.text.trim();
+      if (!trimmedText) {
+        return jsonResponse({ ok: false, error: '无效的 JSON 请求' }, 400, {}, { secure });
+      }
+      body = JSON.parse(trimmedText);
+      if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+        return jsonResponse({ ok: false, error: '无效的 JSON 请求' }, 400, {}, { secure });
+      }
+    } catch {
+      return jsonResponse({ ok: false, error: '无效的 JSON 请求' }, 400, {}, { secure });
+    }
+
+    const recheck = await checkLoginLimit(limitKey, kv, kvKey, Date.now());
+    if (recheck.blocked) {
+      return jsonResponse({ ok: false, error: '尝试次数过多，请稍后再试' }, 429, {
+        'Retry-After': String(recheck.retryAfter)
+      }, { secure });
+    }
+
+    const password = typeof body?.password === 'string' ? body.password : '';
+    const hash = typeof body?.hash === 'string' ? body.hash : '';
+    const valid = await verifyPasswordInput({ password, hash }, adminCanonicalHash);
+    if (!valid) {
+      recordLoginFailure(limitKey, kv, kvKey, recheck.timestamps, Date.now(), schedule);
+      return jsonResponse({ ok: false, error: '设置密码错误' }, 401, {}, { secure });
+    }
+
+    clearLoginFailures(limitKey, kv, kvKey, schedule);
+    const token = await createSessionToken(adminCanonicalHash, Date.now(), SESSION_TTL_MS, sessionSecret, 'admin');
+    const maxAgeSeconds = Math.floor(SESSION_TTL_MS / 1000);
+    return jsonResponse({ ok: true }, 200, {
+      'Set-Cookie': buildSetCookieHeader(token, {
+        secure,
+        maxAgeSeconds,
+        cookieName: ADMIN_SESSION_COOKIE_NAME
+      })
+    }, { secure });
+  }
+
   if (action === 'logout') {
     if (request.method !== 'POST') {
       return jsonResponse({ ok: false, error: 'Method Not Allowed' }, 405, { Allow: 'POST' }, { secure });
@@ -257,9 +359,13 @@ export async function onRequest(context) {
     })) {
       return jsonResponse({ ok: false, error: '拒绝跨站退出登录请求' }, 403, {}, { secure });
     }
-    return jsonResponse({ ok: true }, 200, {
-      'Set-Cookie': buildClearCookieHeader({ secure })
-    }, { secure });
+    return jsonResponse({ ok: true }, 200, {}, {
+      secure,
+      setCookies: [
+        buildClearCookieHeader({ secure }),
+        buildClearCookieHeader({ secure, cookieName: ADMIN_SESSION_COOKIE_NAME })
+      ]
+    });
   }
 
   return jsonResponse({ ok: false, error: 'Not Found' }, 404, {}, { secure });
