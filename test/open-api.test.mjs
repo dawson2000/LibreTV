@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -405,8 +405,10 @@ test('Cloudflare /api/v1 fetcher omits unrequested Referer and cancels chunked r
 
 test('standalone.mjs CLI boot passes fetchText to probeSourceTiers and logs tiered sources', async t => {
   const repoRoot = fileURLToPath(new URL('..', import.meta.url));
-  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'libretv-standalone-cli-'));
-  t.after(() => rm(tmpDir, { recursive: true, force: true }));
+  const baseDir = await mkdtemp(path.join(os.tmpdir(), 'libretv-standalone-cli-'));
+  const tmpDir = path.join(baseDir, 'release');
+  const linkDir = path.join(baseDir, 'app');
+  t.after(() => rm(baseDir, { recursive: true, force: true }));
 
   await cp(path.join(repoRoot, 'package.json'), path.join(tmpDir, 'package.json'));
   await cp(path.join(repoRoot, 'server-api'), path.join(tmpDir, 'server-api'), { recursive: true });
@@ -427,7 +429,8 @@ export async function fetchText(url) {
 }
 `);
 
-  const child = spawn(process.execPath, [path.join(tmpDir, 'server-api', 'standalone.mjs')], {
+  await symlink(tmpDir, linkDir);
+  const child = spawn(process.execPath, [path.join(linkDir, 'server-api', 'standalone.mjs')], {
     env: { ...process.env, API_KEY: KEY, HOST: '127.0.0.1', PORT: '0' },
     stdio: ['ignore', 'pipe', 'pipe']
   });
