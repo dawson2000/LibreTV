@@ -152,6 +152,22 @@ class TunnelHttpsAgent extends https.Agent {
       host: this.targetHost,
       ...(net.isIP(this.targetHost) ? {} : { servername: this.targetHost })
     });
+    // 规避 Node 22.24+/24.24+ 上游回归 (nodejs/node#68144)：
+    // 对已连接 CONNECT 隧道调用 tls.connect({ socket }) 时 tlsSocket.connecting 为 false 且会立即发出 ClientHello，
+    // 而 TLSWrap.prototype.hasPendingRead 直接窥探底层 TCP 缓冲区，会把抢先到达的 ServerHello 或 TLS 1.3 NewSessionTicket
+    // 误判为复用长连接上的脏数据，导致 onSocketNT 以 ECONNRESET (socket hang up) 误杀新建隧道。
+    // TunnelHttpsAgent 严格单次使用（keepAlive: false, used = true），永不复用连接，仅在当前实例屏蔽误判。
+    if (tlsSocket._handle && typeof tlsSocket._handle.hasPendingRead === 'function') {
+      try {
+        Object.defineProperty(tlsSocket._handle, 'hasPendingRead', {
+          value: () => false,
+          configurable: true,
+          writable: true
+        });
+      } catch {
+        // 极端运行时若 handle 不可扩展，回退默认行为
+      }
+    }
     if (typeof this.onTlsSocket === 'function') {
       this.onTlsSocket(tlsSocket);
     }
