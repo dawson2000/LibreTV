@@ -32,7 +32,7 @@ async function waitForServer(child, pattern = /服务器运行在 http:\/\/([^:]
       const m = stdout.match(pattern);
       if (m) {
         clearTimeout(timer);
-        resolve({ host: m[1], port: Number(m[2]), stdout, stderr });
+        resolve({ host: m[1], port: Number(m[2]), stdout, stderr, getLogs: () => ({ stdout, stderr }) });
       }
     };
     child.stdout.on('data', check);
@@ -284,20 +284,45 @@ test('v1.8.0 server.mjs HTTPS_PROXY CONNECT E2E verifies TLS/IP-SAN, headers, HE
       }
     };
     const upstreamSocket = net.connect(tlsPort, '127.0.0.1', () => {
+      if (clientSocket.destroyed || upstreamSocket.destroyed) {
+        destroyBoth();
+        return;
+      }
       clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       if (head?.length) upstreamSocket.write(head);
       upstreamSocket.pipe(clientSocket);
       clientSocket.pipe(upstreamSocket);
     });
-    const closeBoth = () => {
+    let clientClosed = false;
+    let upstreamClosed = false;
+    const checkDone = () => {
+      if (clientClosed && upstreamClosed) dec();
+    };
+    const destroyBoth = () => {
+      clientClosed = true;
+      upstreamClosed = true;
       dec();
       if (!clientSocket.destroyed) clientSocket.destroy();
       if (!upstreamSocket.destroyed) upstreamSocket.destroy();
     };
-    clientSocket.on('close', closeBoth);
-    clientSocket.on('error', closeBoth);
-    upstreamSocket.on('close', closeBoth);
-    upstreamSocket.on('error', closeBoth);
+    clientSocket.on('close', () => {
+      clientClosed = true;
+      if (!upstreamSocket.destroyed) {
+        upstreamSocket.end();
+        upstreamSocket.resume();
+      }
+      checkDone();
+    });
+    upstreamSocket.on('close', () => {
+      upstreamClosed = true;
+      if (!clientSocket.destroyed) {
+        clientSocket.end();
+        clientSocket.resume();
+      }
+      checkDone();
+    });
+    clientSocket.on('error', destroyBoth);
+    upstreamSocket.on('error', destroyBoth);
   });
   await new Promise(resolve => connectProxy.listen(0, '127.0.0.1', resolve));
   t.after(() => connectProxy.close());
@@ -318,8 +343,12 @@ test('v1.8.0 server.mjs HTTPS_PROXY CONNECT E2E verifies TLS/IP-SAN, headers, HE
     stdio: ['ignore', 'pipe', 'pipe']
   });
   t.after(() => { if (child.exitCode === null) child.kill('SIGKILL'); });
-  const { port } = await waitForServer(child);
+  const { port, getLogs } = await waitForServer(child);
   const cookie = await loginCookie(port, pass);
+  const diag = (label, res) => {
+    const { stderr } = getLogs();
+    return `${label} failed: status=${res.status} body=${JSON.stringify(res.body)} stderr=${JSON.stringify(stderr.trim())}`;
+  };
 
   // 1. Valid DNS SAN through CONNECT tunnel + Cache-Control: private (never public) + pragma/expires stripped
   const okDns = await rawHttpRequest({
@@ -327,7 +356,7 @@ test('v1.8.0 server.mjs HTTPS_PROXY CONNECT E2E verifies TLS/IP-SAN, headers, HE
     path: `/proxy/${encodeURIComponent('https://proxy-e2e.example/hello')}`,
     headers: { Cookie: cookie }
   });
-  assert.equal(okDns.status, 200);
+  assert.equal(okDns.status, 200, diag('okDns', okDns));
   assert.equal(okDns.body, 'tunnel-ok');
   assert.equal(okDns.headers['cache-control'], 'private, max-age=60');
   assert.equal(okDns.headers.pragma, undefined);
@@ -340,7 +369,7 @@ test('v1.8.0 server.mjs HTTPS_PROXY CONNECT E2E verifies TLS/IP-SAN, headers, HE
     path: `/proxy/${encodeURIComponent('https://93.184.216.34/ip-ok')}`,
     headers: { Cookie: cookie }
   });
-  assert.equal(okIp.status, 200);
+  assert.equal(okIp.status, 200, diag('okIp', okIp));
   assert.equal(okIp.body, 'tunnel-ok');
   assert.ok(connectTargets.includes('93.184.216.34:443'));
 
@@ -350,9 +379,10 @@ test('v1.8.0 server.mjs HTTPS_PROXY CONNECT E2E verifies TLS/IP-SAN, headers, HE
     path: `/proxy/${encodeURIComponent('https://93.184.216.35/ip-ok')}`,
     headers: { Cookie: cookie }
   });
-  assert.equal(badIp.status, 502);
+  assert.equal(badIp.status, 502, diag('badIp', badIp));
   assert.equal(badIp.headers['cache-control'], 'no-store');
   assert.doesNotMatch(badIp.body, /ERR_TLS_CERT_ALTNAME_INVALID|93\.184\.216\.35|altnames/i);
+  assert.match(getLogs().stderr, /altnames|does not match certificate/i, `badIp must fail on TLS SAN verification, not spurious socket hang up: ${JSON.stringify(getLogs().stderr.trim())}`);
 
   // 4. HEAD sends upstream HEAD, not GET
   const headRes = await rawHttpRequest({
@@ -361,7 +391,7 @@ test('v1.8.0 server.mjs HTTPS_PROXY CONNECT E2E verifies TLS/IP-SAN, headers, HE
     path: `/proxy/${encodeURIComponent('https://proxy-e2e.example/hello')}`,
     headers: { Cookie: cookie }
   });
-  assert.equal(headRes.status, 200);
+  assert.equal(headRes.status, 200, diag('headRes', headRes));
   assert.equal(headRes.body, '');
   assert.equal(lastUpstreamMethod, 'HEAD');
 
@@ -371,7 +401,7 @@ test('v1.8.0 server.mjs HTTPS_PROXY CONNECT E2E verifies TLS/IP-SAN, headers, HE
     path: `/proxy/${encodeURIComponent('https://proxy-e2e.example/api/data')}`,
     headers: { Cookie: cookie }
   });
-  assert.equal(jsonRes.status, 200);
+  assert.equal(jsonRes.status, 200, diag('jsonRes', jsonRes));
   assert.equal(jsonRes.headers['cache-control'], 'no-store');
 
   // 6. Exact MIME parsing: text/html; x=svg -> text/plain; image/svg+xml preserved
@@ -380,12 +410,14 @@ test('v1.8.0 server.mjs HTTPS_PROXY CONNECT E2E verifies TLS/IP-SAN, headers, HE
     path: `/proxy/${encodeURIComponent('https://proxy-e2e.example/tricky-svg')}`,
     headers: { Cookie: cookie }
   });
+  assert.equal(trickySvg.status, 200, diag('trickySvg', trickySvg));
   assert.equal(trickySvg.headers['content-type'], 'text/plain; charset=utf-8');
   const realSvg = await rawHttpRequest({
     port,
     path: `/proxy/${encodeURIComponent('https://proxy-e2e.example/real-svg')}`,
     headers: { Cookie: cookie }
   });
+  assert.equal(realSvg.status, 200, diag('realSvg', realSvg));
   assert.equal(realSvg.headers['content-type'], 'image/svg+xml');
 
   // 7. Range request skips Accept-Encoding and preserves Content-Length on uncompressed 206
@@ -394,7 +426,7 @@ test('v1.8.0 server.mjs HTTPS_PROXY CONNECT E2E verifies TLS/IP-SAN, headers, HE
     path: `/proxy/${encodeURIComponent('https://proxy-e2e.example/range-video.mp4')}`,
     headers: { Cookie: cookie, Range: 'bytes=0-9' }
   });
-  assert.equal(rangeRes.status, 206);
+  assert.equal(rangeRes.status, 206, diag('rangeRes', rangeRes));
   assert.equal(lastUpstreamAcceptEncoding, '');
   assert.equal(rangeRes.headers['content-length'], '10');
   assert.equal(rangeRes.body, '0123456789');
@@ -419,11 +451,14 @@ test('v1.8.0 server.mjs HTTPS_PROXY CONNECT E2E verifies TLS/IP-SAN, headers, HE
     req.on('error', () => resolve({ status, bytes, aborted: true, errored: true }));
     req.end();
   });
-  assert.ok(probeAborted.bytes <= 2 * 1024 * 1024, `probe streamed ${probeAborted.bytes} bytes > 2 MiB`);
-  assert.ok(probeAborted.status === 413 || probeAborted.aborted, 'oversize probe must abort or return 413');
+  assert.equal(probeAborted.status, 200, `oversize probe must return clean 200 (stderr=${JSON.stringify(getLogs().stderr.trim())})`);
+  assert.equal(probeAborted.aborted, false, 'oversize probe must terminate cleanly without aborting');
+  assert.equal(probeAborted.bytes, 2 * 1024 * 1024, `probe must truncate at exact 2 MiB, got ${probeAborted.bytes}`);
 
   // 9. Zero leaked tunnel sockets after all requests finish
-  await new Promise(resolve => setTimeout(resolve, 150));
+  for (let i = 0; i < 25 && activeTunnels > 0; i++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
   assert.ok(totalTunnels >= 7, 'expected multiple CONNECT tunnels');
   assert.equal(activeTunnels, 0, `leaked ${activeTunnels} open CONNECT tunnels`);
 });
@@ -978,8 +1013,11 @@ test('v1.8.0 frontend blocks Douban tag XSS, enforces logout/401, and keeps scri
   for (const [, src, attrs] of bodyScripts) {
     assert.match(attrs, /\bdefer\b/, `index.html script ${src} must carry defer`);
   }
-  assert.ok(indexHtml.indexOf('libs/sha256.min.js') < indexHtml.indexOf('js/config.js'));
+  assert.doesNotMatch(indexHtml, /libs\/sha256\.min\.js/);
   assert.ok(indexHtml.indexOf('js/config.js') < indexHtml.indexOf('js/password.js'));
+  const passwordJs = await readProjectFile('js/password.js');
+  assert.match(passwordJs, /loadJsSha256Fallback/);
+  assert.match(passwordJs, /\/libs\/sha256\.min\.js/);
   assert.match(indexHtml, /onclick="logoutPassword\(\)"/);
   assert.doesNotMatch(indexHtml, /js\/proxy-auth\.js/);
   assert.match(diagHtml, /id="passwordModal"/);
@@ -1298,25 +1336,29 @@ test('v1.8.0 player fixes: danmaku MangoTV cap, hls-ad-filter EXT-X-MAP, goBack 
   // 5. cast-receiver.js validates stream URL schemes (rejects javascript:/data:, accepts https:// & same-origin /proxy/)
   const statusEl = { textContent: '' };
   const videoEl = { setAttribute() {}, addEventListener() {}, load() {}, src: '' };
+  const enhSrc = await readProjectFile('js/player-enhancements.js');
   const castSrc = await readProjectFile('js/cast-receiver.js');
   const runCastWithUrl = streamUrl => {
     statusEl.textContent = '';
     videoEl.src = '';
+    const castLoc = { origin: 'https://tv.example', search: `?url=${encodeURIComponent(streamUrl)}` };
     const castSandbox = {
       URL,
       URLSearchParams,
       console,
+      location: castLoc,
       document: {
         title: '',
         addEventListener() {},
         getElementById: id => (id === 'castVideo' ? videoEl : id === 'castStatus' ? statusEl : { textContent: '' })
       },
       window: {
-        location: { origin: 'https://tv.example', search: `?url=${encodeURIComponent(streamUrl)}` },
+        location: castLoc,
         addEventListener() {}
       }
     };
     vm.createContext(castSandbox);
+    vm.runInContext(enhSrc, castSandbox);
     vm.runInContext(castSrc, castSandbox);
     castSandbox.window.initCastReceiver();
     return { src: videoEl.src, status: statusEl.textContent };

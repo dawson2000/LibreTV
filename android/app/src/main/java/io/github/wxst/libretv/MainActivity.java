@@ -70,6 +70,7 @@ public class MainActivity extends Activity {
     private WebChromeClient.CustomViewCallback fullscreenCallback;
     private ValueCallback<Uri[]> fileCallback;
     private String siteUrl;
+    private volatile String currentUrl;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -101,6 +102,7 @@ public class MainActivity extends Activity {
 
     private void showSetup(String error) {
         exitFullscreen();
+        currentUrl = null;
         if (webView != null) {
             root.removeView(webView);
             webView.destroy();
@@ -233,6 +235,7 @@ public class MainActivity extends Activity {
         webView.setWebViewClient(new SiteClient());
         webView.setWebChromeClient(new Chrome());
         root.addView(webView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        currentUrl = siteUrl;
         webView.loadUrl(siteUrl);
     }
 
@@ -279,7 +282,34 @@ public class MainActivity extends Activity {
         return uri != null && isSameSite(siteUrl, uri.toString());
     }
 
+    private boolean isWebViewActive() {
+        return webView != null && !isFinishing() && !isDestroyed();
+    }
+
+    private boolean isBridgeOriginAllowed() {
+        return isSameSite(siteUrl, currentUrl);
+    }
+
+    private boolean isBridgeOriginAllowedOnMain() {
+        return webView != null && isSameSite(siteUrl, webView.getUrl());
+    }
+
     private final class SiteClient extends WebViewClient {
+        @Override
+        public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+            if (view == webView) currentUrl = url;
+        }
+
+        @Override
+        public void onPageFinished(WebView view, String url) {
+            if (view == webView) currentUrl = url;
+        }
+
+        @Override
+        public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+            if (view == webView) currentUrl = url;
+        }
+
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             Uri uri = request.getUrl();
@@ -295,12 +325,16 @@ public class MainActivity extends Activity {
 
         @Override
         public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-            if (!request.isForMainFrame()) return;
+            if (!request.isForMainFrame() || isFinishing() || isDestroyed()) return;
             new AlertDialog.Builder(MainActivity.this)
                     .setTitle("打不开网站")
                     .setMessage(siteUrl + "\n\n" + error.getDescription() + "\n\n请检查网络，或确认网址是否正确。")
-                    .setPositiveButton("重试", (d, w) -> view.reload())
-                    .setNegativeButton("更换网址", (d, w) -> showSetup(null))
+                    .setPositiveButton("重试", (d, w) -> {
+                        if (isWebViewActive() && view == webView) view.reload();
+                    })
+                    .setNegativeButton("更换网址", (d, w) -> {
+                        if (!isFinishing() && !isDestroyed()) showSetup(null);
+                    })
                     .setCancelable(false)
                     .show();
         }
@@ -405,11 +439,11 @@ public class MainActivity extends Activity {
                 exitFullscreen();
                 return true;
             }
-            if (webView != null) {
+            if (isWebViewActive()) {
                 // 先让网页处理（关闭选集、设置面板，退出网页全屏），网页没处理再后退或退出 App
                 webView.evaluateJavascript("(function(){try{return window.LibreTVBack&&window.LibreTVBack()===true}catch(e){return false}})()", handled -> {
-                    if ("true".equals(handled)) return;
-                    if (webView != null && webView.canGoBack()) webView.goBack();
+                    if ("true".equals(handled) || isFinishing() || isDestroyed()) return;
+                    if (isWebViewActive() && webView.canGoBack()) webView.goBack();
                     else finish();
                 });
                 return true;
@@ -426,7 +460,14 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        if (webView != null) webView.onResume();
+    }
+
+    @Override
     protected void onPause() {
+        if (webView != null) webView.onPause();
         flushCookies();
         super.onPause();
     }
@@ -434,8 +475,20 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         flushCookies();
+        if (fileCallback != null) {
+            fileCallback.onReceiveValue(null);
+            fileCallback = null;
+        }
+        exitFullscreen();
+        currentUrl = null;
+        main.removeCallbacksAndMessages(null);
+        dlna.close();
         worker.shutdownNow();
-        if (webView != null) webView.destroy();
+        if (webView != null) {
+            if (root != null) root.removeView(webView);
+            webView.destroy();
+            webView = null;
+        }
         super.onDestroy();
     }
 
@@ -444,29 +497,36 @@ public class MainActivity extends Activity {
     private void callPage(String function, JSONObject payload) {
         String script = "window.LibreTVCast && window.LibreTVCast." + function + "(" + payload + ")";
         main.post(() -> {
-            if (webView != null) webView.evaluateJavascript(script, null);
+            if (!isWebViewActive() || !isBridgeOriginAllowedOnMain()) return;
+            webView.evaluateJavascript(script, null);
         });
     }
 
     private final class Bridge {
         @JavascriptInterface
         public String version() {
-            return appVersion();
+            return isBridgeOriginAllowed() ? appVersion() : "";
         }
 
         @JavascriptInterface
         public String siteUrl() {
-            return siteUrl;
+            return isBridgeOriginAllowed() ? siteUrl : "";
         }
 
         @JavascriptInterface
         public void changeSite() {
-            main.post(() -> showSetup(null));
+            if (!isBridgeOriginAllowed()) return;
+            main.post(() -> {
+                if (isFinishing() || isDestroyed() || !isBridgeOriginAllowedOnMain()) return;
+                showSetup(null);
+            });
         }
 
         @JavascriptInterface
         public void keepScreenOn(boolean on) {
+            if (!isBridgeOriginAllowed()) return;
             main.post(() -> {
+                if (isFinishing() || isDestroyed() || !isBridgeOriginAllowedOnMain()) return;
                 if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             });
@@ -475,6 +535,7 @@ public class MainActivity extends Activity {
         /** 在局域网里查找电视，结果回调 LibreTVCast.onDevices({ devices, error }) */
         @JavascriptInterface
         public void discover() {
+            if (!isBridgeOriginAllowed()) return;
             worker.execute(() -> {
                 JSONObject result = new JSONObject();
                 WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
@@ -505,6 +566,7 @@ public class MainActivity extends Activity {
         /** 投屏；action 为 play / pause / resume / stop / seek，结果回调 LibreTVCast.onResult({ action, ok, error }) */
         @JavascriptInterface
         public void control(String deviceId, String action, String url, String title, double seconds) {
+            if (!isBridgeOriginAllowed()) return;
             worker.execute(() -> {
                 JSONObject result = new JSONObject();
                 try {

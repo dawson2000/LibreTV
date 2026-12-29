@@ -7,8 +7,21 @@ const read = path => readFile(new URL(`../${path}`, import.meta.url), 'utf8');
 const plain = value => JSON.parse(JSON.stringify(value));
 
 async function load(path, name) {
-  const sandbox = { window: {}, console, URL, document: { addEventListener() {} }, localStorage: { getItem: () => null, setItem() {} } };
-  vm.runInNewContext(await read(path), sandbox);
+  const sandbox = {
+    window: {},
+    console,
+    URL,
+    navigator: { onLine: true },
+    performance: { now: () => 0 },
+    setTimeout,
+    clearTimeout,
+    AbortController,
+    document: { readyState: 'loading', addEventListener() {}, getElementById: () => null, querySelectorAll: () => [] },
+    localStorage: { getItem: () => null, setItem() {} }
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(await read('js/config.js'), sandbox);
+  vm.runInContext(await read(path), sandbox);
   return sandbox.window[name];
 }
 
@@ -20,7 +33,7 @@ const siteMap = {
 const days = statuses => statuses.map((status, i) => ({ day: `2026-10-${String(20 + i).padStart(2, '0')}`, status, latencyMs: 500 }));
 
 test('probe results distinguish working, search-disabled and failing sources', async () => {
-  const { classify } = (await load('js/source-autopilot.js', 'SourceAutopilot')).logic;
+  const { classify } = (await load('js/source-health.js', 'SourceAutopilot')).logic;
   assert.equal(classify({ list: [{ vod_play_url: '正片$https://cdn.example/a/index.m3u8' }] }).status, 'ok');
   assert.equal(classify({ msg: 'Current API forbids keyword search.', list: [] }).status, 'forbidden');
   assert.equal(classify({ msg: '暂不支持搜索' }).status, 'forbidden');
@@ -31,7 +44,7 @@ test('probe results distinguish working, search-disabled and failing sources', a
 });
 
 test('history keeps one entry per day and the last ten days', async () => {
-  const { addEntry } = (await load('js/source-autopilot.js', 'SourceAutopilot')).logic;
+  const { addEntry } = (await load('js/source-health.js', 'SourceAutopilot')).logic;
   let history = {};
   history = addEntry(history, 'a', { day: '2026-10-01', status: 'failed' });
   history = addEntry(history, 'a', { day: '2026-10-01', status: 'ok' });
@@ -42,7 +55,7 @@ test('history keeps one entry per day and the last ten days', async () => {
 });
 
 test('a selected source is stopped only after repeated failures, and a healthy mirror takes over', async () => {
-  const { decide } = (await load('js/source-autopilot.js', 'SourceAutopilot')).logic;
+  const { decide } = (await load('js/source-health.js', 'SourceAutopilot')).logic;
   const healthy = days(['ok', 'ok', 'ok']);
   const base = { ysgc: healthy, ffzy: healthy, bfzy: healthy, wujin: healthy, huya: healthy, guangsu: days(['failed']) };
 
@@ -66,7 +79,7 @@ test('a selected source is stopped only after repeated failures, and a healthy m
 });
 
 test('adult, custom and restored sources are not stopped for an empty probe, and an outage run is ignored', async () => {
-  const { decide, isOutage } = (await load('js/source-autopilot.js', 'SourceAutopilot')).logic;
+  const { decide, isOutage } = (await load('js/source-health.js', 'SourceAutopilot')).logic;
   const healthy = days(['ok', 'ok', 'ok']);
   const empty = days(['failed', 'failed', 'failed']);
   const unreachable = empty.map(item => ({ ...item, reason: '无法访问' }));
@@ -87,7 +100,7 @@ test('adult, custom and restored sources are not stopped for an empty probe, and
 });
 
 test('suggestions are healthy, unselected, not mirrors of a selected source and respect dismissals', async () => {
-  const { decide } = (await load('js/source-autopilot.js', 'SourceAutopilot')).logic;
+  const { decide } = (await load('js/source-health.js', 'SourceAutopilot')).logic;
   const now = Date.parse('2026-10-28T12:00:00Z');
   const history = {
     ysgc: days(['ok', 'ok']), jszy: days(['ok', 'ok']),
@@ -104,7 +117,7 @@ test('suggestions are healthy, unselected, not mirrors of a selected source and 
 });
 
 test('health score prefers reliable, faster sources', async () => {
-  const { healthScore } = (await load('js/source-autopilot.js', 'SourceAutopilot')).logic;
+  const { healthScore } = (await load('js/source-health.js', 'SourceAutopilot')).logic;
   const fast = [{ status: 'ok', latencyMs: 300 }, { status: 'ok', latencyMs: 300 }];
   const slow = [{ status: 'ok', latencyMs: 3500 }, { status: 'ok', latencyMs: 3500 }];
   const flaky = [{ status: 'failed' }, { status: 'ok', latencyMs: 300 }];
@@ -155,6 +168,7 @@ test('learned hosts come from play lines, posters and played segments', async ()
   const hosts = sandbox.window.SourceHosts;
   hosts.learnItems([{ vod_play_url: '第1集$https://vv.jisuzyv.com/play/a$$$第1集$https://vv.jisuzyv.com/play/a/index.m3u8', vod_pic: 'https://img.jisuimage.com/a.jpg' }]);
   hosts.learnUrl('https://p.jisuts.com:999/hls/1/plist0.ts');
+  hosts.flush();
   assert.deepEqual(Object.keys(JSON.parse(values.get('sourceHostsV1'))).sort(), ['cdn:jisuts.com', 'cdn:jisuzyv.com', 'image:jisuimage.com']);
 });
 
@@ -166,7 +180,7 @@ test('existing users lose removed sources and gain the new defaults once', async
   const douban = await read('js/douban.js');
   assert.doesNotMatch(douban, /API_SITES\.dbzy/);
   const index = await read('index.html');
-  for (const script of ['source-autopilot', 'source-hosts']) {
+  for (const script of ['source-health', 'source-hosts']) {
     assert.match(index, new RegExp(`<script src="js/${script}\\.js"(?:\\s+defer)?></script>`));
     assert.match(await read('service-worker.js'), new RegExp(`'/js/${script}\\.js'`));
   }
@@ -196,7 +210,7 @@ test('config import skips malformed values and exports the newer settings', asyn
 });
 
 test('one-tap optimisation picks the fastest source of each family and keeps custom sources', async () => {
-  const { logic } = await load('js/source-benchmark.js', 'SourceBenchmark');
+  const { logic } = await load('js/source-health.js', 'SourceBenchmark');
   const { choose, weeklySwaps, firstEpisodeUrl, speedScore } = logic;
   const map = {
     a: { name: 'A' }, b: { name: 'B', family: 'x' }, c: { name: 'C', family: 'x' }, d: { name: 'D' }, e: { name: 'E' },

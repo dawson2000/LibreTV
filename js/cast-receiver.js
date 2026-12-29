@@ -30,36 +30,8 @@
         castHls = null;
     }
 
-    function parseProxyPath(url) {
-        const shared = window.PlayerUrlUtils?.parseProxyUrl || window.PlayerEnhancements?.parseProxyUrl;
-        if (typeof shared === 'function') return shared(url);
-        const raw = String(url || '').trim();
-        if (!raw) return null;
-        try {
-            const parsed = new URL(raw, window.location.origin);
-            if (!parsed.pathname.startsWith('/proxy/')) return null;
-            if (parsed.origin !== window.location.origin) return null;
-            const encoded = parsed.pathname.slice('/proxy/'.length);
-            if (!encoded) return null;
-            return { proxyUrl: parsed.href, targetUrl: decodeURIComponent(encoded), search: parsed.search, hash: parsed.hash };
-        } catch {
-            return null;
-        }
-    }
-
-    function isM3u8Url(url) {
-        const shared = window.PlayerUrlUtils?.isM3u8Url || window.PlayerEnhancements?.isM3u8Url;
-        if (typeof shared === 'function') return shared(url);
-        const raw = String(url || '').trim();
-        if (!raw) return false;
-        const proxied = parseProxyPath(raw);
-        const candidate = proxied ? proxied.targetUrl : raw;
-        try {
-            return /\.m3u8$/i.test(new URL(candidate, window.location.origin).pathname);
-        } catch {
-            return /\.m3u8(?:[?#]|$)/i.test(candidate);
-        }
-    }
+    const parseProxyPath = url => window.PlayerUrlUtils.parseProxyUrl(url);
+    const isM3u8Url = url => window.PlayerUrlUtils.isM3u8Url(url);
 
     function validateCastStreamUrl(raw) {
         const text = String(raw || '').trim();

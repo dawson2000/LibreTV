@@ -46,7 +46,7 @@
         return -1;
     }
     const read = (key, fallback) => { try { return JSON.parse(localStorage.getItem(key)) || fallback; } catch { return fallback; } };
-    const playable = value => /^https?:\/\/.+\.(m3u8|mp4|webm|mov|m4v|ts)(\?.*)?$/i.test(value || '');
+    const playable = value => window.SourceUtils.isPlayableMediaUrl(value);
     let state = null;
     let startupTimer = null;
     let requestToken = 0;

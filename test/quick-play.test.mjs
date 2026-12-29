@@ -4,7 +4,9 @@ import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 async function logic() {
   const sandbox = { window: {}, URL, URLSearchParams, console, setTimeout, clearTimeout };
-  vm.runInNewContext(await readFile(new URL('../js/quick-play.js', import.meta.url), 'utf8'), sandbox);
+  vm.createContext(sandbox);
+  vm.runInContext(await readFile(new URL('../js/config.js', import.meta.url), 'utf8'), sandbox);
+  vm.runInContext(await readFile(new URL('../js/quick-play.js', import.meta.url), 'utf8'), sandbox);
   return sandbox.window.QuickPlay.logic;
 }
 test('quick play rejects remakes, derivatives and different media types', async () => {
@@ -69,10 +71,7 @@ test('startup timeouts try only two alternates, then expose a manual error', asy
     history: { replaceState(_state, _title, url) { location = new URL(url); sandbox.location = location; } },
     localStorage: { getItem: key => values.get(key) || null, setItem: (key, value) => values.set(key, String(value)) },
     document: { getElementById(id) { if (!elements.has(id)) elements.set(id, element()); return elements.get(id); }, createElement: element },
-    API_SITES: Object.fromEntries(['a','b','c','d'].map(key => [key, {name:key}])), DEFAULT_SELECTED_APIS: [],
-    API_CONFIG: { search: {path: '?wd='} }, PROXY_URL: '/proxy/',
     getApiSearchContext: source => ({apiBaseUrl: `https://${source}.example/api`}),
-    getDetailApiParamsForSource: source => `&source=${source}`,
     setTimeout(callback, delay) { const timer = {callback, delay}; timers.push(timer); return timer; },
     clearTimeout(timer) { if (timer) timer.cancelled = true; },
     fetch: async url => ({ok:true, json: async () => String(url).startsWith('/api/detail')
@@ -81,7 +80,10 @@ test('startup timeouts try only two alternates, then expose a manual error', asy
   };
   sandbox.window.ProxyAuth = {addAuthToProxyUrl: async url => url};
   sandbox.window.showError = message => errors.push(message);
-  vm.runInNewContext(await readFile(new URL('../js/quick-play.js', import.meta.url), 'utf8'), sandbox);
+  vm.createContext(sandbox);
+  vm.runInContext(await readFile(new URL('../js/config.js', import.meta.url), 'utf8'), sandbox);
+  sandbox.window.extendAPISites(Object.fromEntries(['a','b','c','d'].map(key => [key, {name:key}])));
+  vm.runInContext(await readFile(new URL('../js/quick-play.js', import.meta.url), 'utf8'), sandbox);
   const quick = sandbox.window.QuickPlay;
   const video = () => ({readyState:0,addEventListener(){}});
   quick.useSelection = selection => { selected.push(selection.item.source_code); quick.attach(video()); };

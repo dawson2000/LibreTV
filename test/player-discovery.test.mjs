@@ -13,23 +13,24 @@ function memoryStorage(initial = {}) {
 async function loadAvailability({ responses = {}, storage = memoryStorage({ selectedAPIs: JSON.stringify(['a', 'b']) }) } = {}) {
   const calls = [];
   const sandbox = {
-    console, URL, setTimeout, localStorage: storage,
-    API_CONFIG: { search: { path: '?wd=' } },
+    console, URL, setTimeout, clearTimeout, localStorage: storage,
     window: {
-      DEFAULT_SELECTED_APIS: ['a', 'b'],
-      API_SITES: { a: { api: 'https://a.example' }, b: { api: 'https://b.example' } },
-      getApiSearchContext: id => ({ apiBaseUrl: `https://${id}.example` }),
-      fetchVodApiJson: async url => {
-        calls.push(url);
-        const host = new URL(url).hostname.split('.')[0];
-        const answer = responses[host];
-        if (answer instanceof Error) throw answer;
-        return answer ?? { list: [] };
-      }
+      localStorage: storage
     }
   };
-  sandbox.window.localStorage = storage;
-  vm.runInNewContext(await read('js/source-availability.js'), sandbox);
+  vm.createContext(sandbox);
+  vm.runInContext(await read('js/config.js'), sandbox);
+  sandbox.window.DEFAULT_SELECTED_APIS = ['a', 'b'];
+  sandbox.window.API_SITES = { a: { api: 'https://a.example' }, b: { api: 'https://b.example' } };
+  sandbox.window.getApiSearchContext = id => ({ apiBaseUrl: `https://${id}.example` });
+  sandbox.window.fetchVodApiJson = async url => {
+    calls.push(url);
+    const host = new URL(url).hostname.split('.')[0];
+    const answer = responses[host];
+    if (answer instanceof Error) throw answer;
+    return answer ?? { list: [] };
+  };
+  vm.runInContext(await read('js/source-availability.js'), sandbox);
   return { api: sandbox.window.SourceAvailability, calls, storage };
 }
 
@@ -56,11 +57,13 @@ test('a Douban title counts as available only for a matching playable copy', asy
 
 test('availability checks stop at the first source that has it and are cached', async () => {
   const found = { list: [{ vod_name: '复仇深潜', vod_year: '2026', type_name: '动作片', vod_play_url: m3u8(1) }] };
-  const { api, calls } = await loadAvailability({ responses: { a: found } });
+  const { api, calls, storage } = await loadAvailability({ responses: { a: found } });
   assert.equal(await api.check({ title: '复仇深潜', year: '2026', kind: 'movie' }), true);
   assert.equal(calls.length, 1);
   assert.equal(await api.check({ title: '复仇深潜', year: '2026', kind: 'movie' }), true);
   assert.equal(calls.length, 1, 'second check is served from the cache');
+  api.flush();
+  assert.equal(storage.values.has('sourceAvailabilityV1'), true, 'flush persists availability cache to storage');
 
   assert.equal(await api.check({ title: '一九八四', year: '2026', kind: 'movie' }), false);
   assert.equal(calls.length, 3, 'a missing title asks every selected source');

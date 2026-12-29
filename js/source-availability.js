@@ -7,21 +7,81 @@
     const FOUND_TTL = 3 * 24 * 60 * 60 * 1000;
     const MISSING_TTL = 6 * 60 * 60 * 1000;
     const CONCURRENCY = 4;
-    const PLAYABLE = /https?:\/\/[^#$\s]+?\.(?:m3u8|mp4|webm|mov|m4v)(?:\?[^#$\s]*)?(?=$|[#$\s])/i;
 
     const normalize = value => String(value || '').normalize('NFKC').toLowerCase().replace(/[\s·・:：,，.。!！?？'"“”‘’\-—_]+/g, '');
     const yearOf = value => Number(String(value || '').match(/(?:19|20)\d{2}/)?.[0] || 0);
     const pending = new Map();
     const queue = [];
     let running = 0;
+    let cacheMemory = null;
+    let flushTimer = null;
+    let idleHandle = null;
+    let dirty = false;
+
+    function selectedSources() {
+        const ids = window.SourceUtils.getSelectedSourceIds(window.DEFAULT_SELECTED_APIS || []);
+        const normalizedIds = ids.length ? ids : (window.DEFAULT_SELECTED_APIS || []);
+        const filtered = localStorage.getItem('yellowFilterEnabled') === 'true';
+        return normalizedIds.filter(id => {
+            const context = window.getApiSearchContext?.(id);
+            const adult = window.API_SITES?.[id]?.adult || (id.startsWith('custom_') && window.getCustomApiInfo?.(id.slice(7))?.isAdult);
+            return context && !(filtered && adult);
+        });
+    }
+
+    function sourceSignature() {
+        return [...new Set(selectedSources())].sort().join(',');
+    }
 
     function cacheKey({ title, year, kind }) {
-        return [normalize(title), yearOf(year) || '', kind || ''].join('|');
+        return [normalize(title), yearOf(year) || '', kind || '', sourceSignature()].join('|');
     }
 
     function readCache() {
-        if (window.SourceUtils?.readJson) return window.SourceUtils.readJson(CACHE_KEY, {}) || {};
-        try { return JSON.parse(localStorage.getItem(CACHE_KEY) || '{}') || {}; } catch { return {}; }
+        if (!cacheMemory) {
+            const loaded = window.SourceUtils.readJson(CACHE_KEY, {});
+            cacheMemory = loaded && typeof loaded === 'object' ? loaded : {};
+        }
+        return cacheMemory;
+    }
+
+    function flush() {
+        if (flushTimer !== null && typeof clearTimeout === 'function') {
+            clearTimeout(flushTimer);
+            flushTimer = null;
+        }
+        if (idleHandle !== null && typeof cancelIdleCallback === 'function') {
+            cancelIdleCallback(idleHandle);
+            idleHandle = null;
+        }
+        if (!dirty || !cacheMemory) return;
+        dirty = false;
+        window.SourceUtils.writeJson(CACHE_KEY, cacheMemory);
+    }
+
+    function scheduleFlush() {
+        dirty = true;
+        if (flushTimer !== null || idleHandle !== null) return;
+        if (typeof requestIdleCallback === 'function') {
+            idleHandle = requestIdleCallback(() => {
+                idleHandle = null;
+                flush();
+            }, { timeout: 1000 });
+        } else if (typeof setTimeout === 'function') {
+            flushTimer = setTimeout(() => {
+                flushTimer = null;
+                flush();
+            }, 300);
+        }
+    }
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('pagehide', flush);
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden') flush();
+        });
     }
 
     function cached(key, now = Date.now()) {
@@ -31,21 +91,18 @@
     }
 
     function remember(key, ok, cover = '') {
-        try {
-            const cache = readCache();
-            delete cache[key];
-            cache[key] = cover ? { ok, at: Date.now(), cover } : { ok, at: Date.now() };
-            const keys = Object.keys(cache);
-            for (const old of keys.slice(0, Math.max(0, keys.length - CACHE_LIMIT))) delete cache[old];
-            if (window.SourceUtils?.writeJson) window.SourceUtils.writeJson(CACHE_KEY, cache);
-            else localStorage.setItem(CACHE_KEY, JSON.stringify(cache));
-        } catch { /* storage full or blocked */ }
+        const cache = readCache();
+        delete cache[key];
+        cache[key] = cover ? { ok, at: Date.now(), cover } : { ok, at: Date.now() };
+        const keys = Object.keys(cache);
+        for (const old of keys.slice(0, Math.max(0, keys.length - CACHE_LIMIT))) delete cache[old];
+        scheduleFlush();
     }
 
     // Playable episodes in the best line: some sources put web-page links in the first line and m3u8 in another.
     function episodeCount(item) {
         return Math.max(0, ...String(item?.vod_play_url || '').split('$$$')
-            .map(group => group.split('#').filter(entry => PLAYABLE.test(entry)).length));
+            .map(group => group.split('#').filter(entry => window.SourceUtils.hasPlayableMediaUrl(entry)).length));
     }
 
     // Same title (ignoring spacing and punctuation), release year within one year when both are known,
@@ -68,27 +125,11 @@
         return true;
     }
 
-    function selectedSources() {
-        const ids = window.SourceUtils?.getSelectedSourceIds
-            ? window.SourceUtils.getSelectedSourceIds(window.DEFAULT_SELECTED_APIS || [])
-            : (() => {
-                let chosen;
-                try { chosen = JSON.parse(localStorage.getItem('selectedAPIs') || 'null'); } catch { chosen = null; }
-                return Array.isArray(chosen) && chosen.length ? chosen : (window.DEFAULT_SELECTED_APIS || []);
-            })();
-        const normalizedIds = ids.length ? ids : (window.DEFAULT_SELECTED_APIS || []);
-        const filtered = localStorage.getItem('yellowFilterEnabled') === 'true';
-        return normalizedIds.filter(id => {
-            const context = window.getApiSearchContext?.(id);
-            const adult = window.API_SITES?.[id]?.adult || (id.startsWith('custom_') && window.getCustomApiInfo?.(id.slice(7))?.isAdult);
-            return context && !(filtered && adult);
-        });
-    }
-
     // { ok: true|false|null, cover }: the cover of the playable copy stands in when Douban has no poster yet.
     async function searchSources(request) {
         let reached = 0;
         for (const id of selectedSources()) {
+            if (request.isWanted && !request.isWanted()) return { ok: null, cover: '' };
             const context = window.getApiSearchContext(id);
             try {
                 const data = await window.fetchVodApiJson(context.apiBaseUrl + API_CONFIG.search.path + encodeURIComponent(request.title));
@@ -142,5 +183,5 @@
         return readCache()[cacheKey(request)]?.cover || '';
     }
 
-    window.SourceAvailability = { check, coverOf, isPlayableMatch, cacheKey };
+    window.SourceAvailability = { check, coverOf, isPlayableMatch, cacheKey, flush };
 })();

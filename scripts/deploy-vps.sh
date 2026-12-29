@@ -218,7 +218,8 @@ if [ -d "$APP_DIR/node_modules" ]; then
   echo "Removed obsolete $APP_DIR/node_modules"
 fi
 
-chown -R "$APP_USER:$APP_GROUP" "$APP_DIR"
+chown -R root:"$APP_GROUP" "$APP_DIR"
+chmod -R u=rwX,g=rX,o=rX "$APP_DIR"
 
 # Install repo-managed daily updater script.
 install -m 0755 "$APP_DIR/scripts/libretv-update.sh" "$UPDATE_BIN"

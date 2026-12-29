@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
-const code=await readFile(new URL('../js/episode-context.js',import.meta.url),'utf8');
+const code=await readFile(new URL('../js/player-enhancements.js',import.meta.url),'utf8');
 function tab() {
  const data=new Map();const sandbox={window:{},sessionStorage:{getItem:key=>data.get(key)||null,setItem:(key,value)=>data.set(key,value)},Date};
  vm.runInNewContext(code,sandbox);return sandbox.window.EpisodeContext;

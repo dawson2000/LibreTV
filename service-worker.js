@@ -1,4 +1,4 @@
-const APP_VERSION = '202612291544';
+const APP_VERSION = '202612291610';
 const APP_SHELL_CACHE = `libretv-shell-${APP_VERSION}`;
 const OFFLINE_URL = '/offline.html';
 
@@ -17,7 +17,6 @@ const APP_SHELL_ASSETS = [
   '/manifest.json',
   '/css/modals.css',
   '/css/styles.css',
-  '/css/index.css',
   '/css/player.css',
   '/css/watch.css',
   '/css/theme.css',
@@ -26,12 +25,10 @@ const APP_SHELL_ASSETS = [
   '/js/source-speed.js',
   '/js/quick-play.js',
   '/js/source-availability.js',
-  '/js/source-autopilot.js',
   '/js/source-hosts.js',
   '/js/experience.js',
   '/js/player-recommendations.js',
   '/js/mobile-fullscreen.js',
-  '/js/episode-context.js',
   '/js/modal-accessibility.js',
   '/js/customer_site.js',
   '/js/ui.js',
@@ -45,7 +42,6 @@ const APP_SHELL_ASSETS = [
   '/js/source-health.js',
   '/js/onboarding.js',
   '/js/app.js',
-  '/js/player-errors.js',
   '/js/hls-ad-filter.js',
   '/js/player-enhancements.js',
   '/js/player-stats.js',
@@ -62,24 +58,13 @@ const APP_SHELL_ASSETS = [
   '/js/pwa-register.js',
   '/js/ios-install.js',
   '/js/app-cast.js',
-  '/js/source-benchmark.js',
   '/js/tv-mode.js',
   '/js/android-app.js',
-  '/libs/sha256.min.js',
-  '/libs/hls.min.js',
-  '/libs/artplayer.min.js',
-  '/libs/artplayer-plugin-danmuku.js',
-  '/libs/mux-mp4.min.js',
   '/image/logo.png',
   '/image/logo-black.png',
   '/image/icon-192.png',
   '/image/icon-512-maskable.png'
 ];
-
-// Optional precache assets whose absence must not block SW installation.
-const OPTIONAL_SHELL_ASSETS = new Set([
-  '/libs/mux-mp4.min.js'
-]);
 
 function isNetworkOnlyRequest(request) {
   const url = new URL(request.url);
@@ -169,14 +154,9 @@ async function cacheFirst(request) {
 }
 
 self.addEventListener('install', event => {
-  const coreAssets = APP_SHELL_ASSETS.filter(asset => !OPTIONAL_SHELL_ASSETS.has(asset));
-  const optionalAssets = APP_SHELL_ASSETS.filter(asset => OPTIONAL_SHELL_ASSETS.has(asset));
   event.waitUntil(
     caches.open(APP_SHELL_CACHE)
-      .then(async cache => {
-        await cache.addAll(coreAssets);
-        await Promise.allSettled(optionalAssets.map(asset => cache.add(asset)));
-      })
+      .then(cache => cache.addAll(APP_SHELL_ASSETS))
       .then(() => self.skipWaiting())
   );
 });

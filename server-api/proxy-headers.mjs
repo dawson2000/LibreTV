@@ -44,8 +44,11 @@ export const DROPPED_PROXY_HEADER_LIST = Object.freeze([
 
 export const DROPPED_PROXY_HEADERS = new Set(DROPPED_PROXY_HEADER_LIST);
 
-export const PROXY_CONTENT_SECURITY_POLICY = "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'";
+export const HSTS_HEADER = 'max-age=31536000; includeSubDomains';
+export const PERMISSIONS_POLICY = 'camera=(), microphone=(), geolocation=()';
+export const PROXY_CONTENT_SECURITY_POLICY = "sandbox; default-src 'none'";
 export const ACTIVE_CONTENT_MEDIA_TYPE_RE = /(?:html|xml|javascript|ecmascript)/i;
+export const NO_STORE_CONTENT_TYPE_RE = /json|xml|text\/event-stream/i;
 
 export function getMediaType(contentType) {
   return String(contentType || '').split(';')[0].trim().toLowerCase();
@@ -54,6 +57,40 @@ export function getMediaType(contentType) {
 export function isActiveContentMediaType(contentType) {
   const mediaType = getMediaType(contentType);
   return ACTIVE_CONTENT_MEDIA_TYPE_RE.test(mediaType) && mediaType !== 'image/svg+xml';
+}
+
+export function isNoStoreContentType(contentType) {
+  return NO_STORE_CONTENT_TYPE_RE.test(getMediaType(contentType));
+}
+
+export function normalizePrivateCacheControl(value, fallback = 'private, no-cache') {
+  const raw = Array.isArray(value) ? value.join(', ') : String(value || '').trim();
+  if (!raw) return fallback;
+  const directives = raw
+    .split(',')
+    .map(part => part.trim())
+    .filter(Boolean);
+  if (directives.some(d => d.toLowerCase() === 'no-store')) {
+    return 'no-store';
+  }
+  const safeDirectives = [];
+  for (const directive of directives) {
+    const lower = directive.toLowerCase();
+    if (
+      lower === 'public' ||
+      lower === 'private' ||
+      lower.startsWith('private=') ||
+      lower.startsWith('s-maxage=') ||
+      lower === 'proxy-revalidate'
+    ) {
+      continue;
+    }
+    safeDirectives.push(directive);
+  }
+  if (safeDirectives.length === 0) {
+    return fallback;
+  }
+  return `private, ${safeDirectives.join(', ')}`;
 }
 
 export function getTargetReferer(targetUrl) {
