@@ -205,7 +205,8 @@ test('Cloudflare Pages proxy preserves binary image/media responses', async () =
   const middleware = await readProjectFile('functions/_middleware.js');
   const dockerfile = await readProjectFile('Dockerfile');
 
-  assert.match(proxy, /arrayBuffer\(\)/);
+  assert.match(proxy, /response\.body/);
+  assert.doesNotMatch(proxy, /arrayBuffer\(\)/);
   assert.match(proxy, /isBinary/);
   assert.match(proxy, /!isBinary && kvNamespace/);
   assert.match(proxy, /verifySessionToken/);
@@ -267,7 +268,7 @@ test('pages expose PWA metadata and register the service worker', async () => {
     assert.match(html, /<meta name="theme-color" content="#0f1622">/);
     assert.match(html, /<meta name="mobile-web-app-capable" content="yes">/);
     assert.match(html, /<meta name="apple-mobile-web-app-capable" content="yes">/);
-    assert.match(html, /<script src="js\/pwa-register\.js"><\/script>/);
+    assert.match(html, /<script src="js\/pwa-register\.js"(?:\s+defer)?><\/script>/);
   }
 });
 
@@ -431,7 +432,8 @@ test('source health checks probe sources and expose a UI report', async () => {
   assert.match(diagnosticsHtml, />检测源</);
   assert.doesNotMatch(index, /source-health-panel|sourceHealthSummary|sourceHealthList|runSourceHealthCheck/);
   assert.doesNotMatch(index, /检测默认源/);
-  assert.match(index, /js\/source-health\.js/);
+  assert.doesNotMatch(index, /js\/source-health\.js/);
+  assert.match(diagnosticsHtml, /js\/source-health\.js/);
   assert.match(sw, /js\/source-health\.js/);
 });
 

@@ -167,7 +167,7 @@ test('existing users lose removed sources and gain the new defaults once', async
   assert.doesNotMatch(douban, /API_SITES\.dbzy/);
   const index = await read('index.html');
   for (const script of ['source-autopilot', 'source-hosts']) {
-    assert.match(index, new RegExp(`<script src="js/${script}\\.js"></script>`));
+    assert.match(index, new RegExp(`<script src="js/${script}\\.js"(?:\\s+defer)?></script>`));
     assert.match(await read('service-worker.js'), new RegExp(`'/js/${script}\\.js'`));
   }
   assert.match(index, /onclick="showClashRules\(\)"/);
