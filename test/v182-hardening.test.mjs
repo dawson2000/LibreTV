@@ -846,14 +846,11 @@ test('v1.8.2 source-benchmark and source-autopilot enforce outage guard, shared 
     clearTimeout,
     AbortController,
     navigator: { onLine: true },
-    document: { addEventListener() {}, getElementById: () => null, querySelectorAll: () => [] },
+    document: { readyState: 'loading', addEventListener() {}, getElementById: () => null, querySelectorAll: () => [] },
     localStorage: {
       getItem: k => storage.get(k) ?? null,
       setItem: (k, v) => storage.set(k, String(v))
     },
-    API_SITES: apiSites,
-    API_CONFIG: { search: { path: '?ac=videolist&wd=', headers: {} } },
-    DEFAULT_SELECTED_APIS: ['a', 'b'],
     getApiSearchContext: id => apiSites[id] ? { apiBaseUrl: apiSites[id].api } : null,
     fetchVodApiJson: async () => {
       if (failAllProbes) throw new Error('network down');
@@ -871,8 +868,10 @@ test('v1.8.2 source-benchmark and source-autopilot enforce outage guard, shared 
     }
   };
   vm.createContext(sandbox);
-  vm.runInContext(await readProjectFile('js/source-benchmark.js'), sandbox);
-  vm.runInContext(await readProjectFile('js/source-autopilot.js'), sandbox);
+  vm.runInContext(await readProjectFile('js/config.js'), sandbox);
+  sandbox.window.API_SITES = apiSites;
+  sandbox.window.DEFAULT_SELECTED_APIS = ['a', 'b'];
+  vm.runInContext(await readProjectFile('js/source-health.js'), sandbox);
 
   // 8a) Outage guard prevents overwriting existing sourceBenchmarkV1 and selectedAPIs
   const outageOutcome = await sandbox.SourceBenchmark.optimize({ mode: 'manual' });
@@ -956,10 +955,12 @@ test('v1.8.2 js/player-download.js rejects Range 200, stops 401 retries, require
     createObjectURL: blob => `blob:${blob.type}:${blob.size}`,
     revokeObjectURL: () => {}
   });
+  sandbox.location = { origin: 'https://tv.example' };
   sandbox.window = Object.assign(sandbox, {
     handleAuthExpired: () => { authExpired++; }
   });
   vm.createContext(sandbox);
+  vm.runInContext(await readProjectFile('js/player-enhancements.js'), sandbox);
   vm.runInContext(await readProjectFile('js/player-download.js'), sandbox);
   const { logic } = sandbox.window.PlayerDownload;
   const { createJob } = logic;

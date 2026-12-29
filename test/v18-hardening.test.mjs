@@ -289,15 +289,36 @@ test('v1.8.0 server.mjs HTTPS_PROXY CONNECT E2E verifies TLS/IP-SAN, headers, HE
       upstreamSocket.pipe(clientSocket);
       clientSocket.pipe(upstreamSocket);
     });
-    const closeBoth = () => {
+    let clientClosed = false;
+    let upstreamClosed = false;
+    const checkDone = () => {
+      if (clientClosed && upstreamClosed) dec();
+    };
+    const destroyBoth = () => {
+      clientClosed = true;
+      upstreamClosed = true;
       dec();
       if (!clientSocket.destroyed) clientSocket.destroy();
       if (!upstreamSocket.destroyed) upstreamSocket.destroy();
     };
-    clientSocket.on('close', closeBoth);
-    clientSocket.on('error', closeBoth);
-    upstreamSocket.on('close', closeBoth);
-    upstreamSocket.on('error', closeBoth);
+    clientSocket.on('close', () => {
+      clientClosed = true;
+      if (!upstreamSocket.destroyed) {
+        upstreamSocket.end();
+        upstreamSocket.resume();
+      }
+      checkDone();
+    });
+    upstreamSocket.on('close', () => {
+      upstreamClosed = true;
+      if (!clientSocket.destroyed) {
+        clientSocket.end();
+        clientSocket.resume();
+      }
+      checkDone();
+    });
+    clientSocket.on('error', destroyBoth);
+    upstreamSocket.on('error', destroyBoth);
   });
   await new Promise(resolve => connectProxy.listen(0, '127.0.0.1', resolve));
   t.after(() => connectProxy.close());
@@ -419,8 +440,9 @@ test('v1.8.0 server.mjs HTTPS_PROXY CONNECT E2E verifies TLS/IP-SAN, headers, HE
     req.on('error', () => resolve({ status, bytes, aborted: true, errored: true }));
     req.end();
   });
-  assert.ok(probeAborted.bytes <= 2 * 1024 * 1024, `probe streamed ${probeAborted.bytes} bytes > 2 MiB`);
-  assert.ok(probeAborted.status === 413 || probeAborted.aborted, 'oversize probe must abort or return 413');
+  assert.equal(probeAborted.status, 200, 'oversize probe must return clean 200');
+  assert.equal(probeAborted.aborted, false, 'oversize probe must terminate cleanly without aborting');
+  assert.equal(probeAborted.bytes, 2 * 1024 * 1024, `probe must truncate at exact 2 MiB, got ${probeAborted.bytes}`);
 
   // 9. Zero leaked tunnel sockets after all requests finish
   await new Promise(resolve => setTimeout(resolve, 150));
@@ -978,8 +1000,11 @@ test('v1.8.0 frontend blocks Douban tag XSS, enforces logout/401, and keeps scri
   for (const [, src, attrs] of bodyScripts) {
     assert.match(attrs, /\bdefer\b/, `index.html script ${src} must carry defer`);
   }
-  assert.ok(indexHtml.indexOf('libs/sha256.min.js') < indexHtml.indexOf('js/config.js'));
+  assert.doesNotMatch(indexHtml, /libs\/sha256\.min\.js/);
   assert.ok(indexHtml.indexOf('js/config.js') < indexHtml.indexOf('js/password.js'));
+  const passwordJs = await readProjectFile('js/password.js');
+  assert.match(passwordJs, /loadJsSha256Fallback/);
+  assert.match(passwordJs, /\/libs\/sha256\.min\.js/);
   assert.match(indexHtml, /onclick="logoutPassword\(\)"/);
   assert.doesNotMatch(indexHtml, /js\/proxy-auth\.js/);
   assert.match(diagHtml, /id="passwordModal"/);
@@ -1298,25 +1323,29 @@ test('v1.8.0 player fixes: danmaku MangoTV cap, hls-ad-filter EXT-X-MAP, goBack 
   // 5. cast-receiver.js validates stream URL schemes (rejects javascript:/data:, accepts https:// & same-origin /proxy/)
   const statusEl = { textContent: '' };
   const videoEl = { setAttribute() {}, addEventListener() {}, load() {}, src: '' };
+  const enhSrc = await readProjectFile('js/player-enhancements.js');
   const castSrc = await readProjectFile('js/cast-receiver.js');
   const runCastWithUrl = streamUrl => {
     statusEl.textContent = '';
     videoEl.src = '';
+    const castLoc = { origin: 'https://tv.example', search: `?url=${encodeURIComponent(streamUrl)}` };
     const castSandbox = {
       URL,
       URLSearchParams,
       console,
+      location: castLoc,
       document: {
         title: '',
         addEventListener() {},
         getElementById: id => (id === 'castVideo' ? videoEl : id === 'castStatus' ? statusEl : { textContent: '' })
       },
       window: {
-        location: { origin: 'https://tv.example', search: `?url=${encodeURIComponent(streamUrl)}` },
+        location: castLoc,
         addEventListener() {}
       }
     };
     vm.createContext(castSandbox);
+    vm.runInContext(enhSrc, castSandbox);
     vm.runInContext(castSrc, castSandbox);
     castSandbox.window.initCastReceiver();
     return { src: videoEl.src, status: statusEl.textContent };

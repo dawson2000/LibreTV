@@ -201,6 +201,7 @@ test('player can repair stale share-page URLs from detail data', async () => {
 
 test('Cloudflare Pages proxy preserves binary image/media responses', async () => {
   const proxy = await readProjectFile('functions/proxy/[[path]].js');
+  const proxyHeaders = await readProjectFile('server-api/proxy-headers.mjs');
   const server = await readProjectFile('server.mjs');
   const middleware = await readProjectFile('functions/_middleware.js');
   const dockerfile = await readProjectFile('Dockerfile');
@@ -215,13 +216,13 @@ test('Cloudflare Pages proxy preserves binary image/media responses', async () =
   assert.match(proxy, /'\.m4s'/);
   assert.match(proxy, /'\.key'/);
   assert.match(proxy, /application\/octet-stream/);
-  assert.match(proxy, /access-control-allow-origin/);
-  assert.match(proxy, /movie\.douban\.com/);
-  assert.match(server, /movie\.douban\.com/);
+  assert.match(proxyHeaders, /access-control-allow-origin/);
+  assert.match(proxyHeaders, /movie\.douban\.com/);
+  assert.match(proxy, /getTargetReferer/);
   assert.match(server, /verifySessionToken/);
   assert.match(server, /SESSION_COOKIE_NAME/);
   assert.match(server, /PASSWORD_HASH/);
-  assert.match(server, /getTargetReferer\(targetUrl\)/);
+  assert.match(server, /getTargetReferer\(/);
   assert.match(middleware, /PASSWORD_HASH/);
   assert.match(middleware, /renderEnvInjection/);
   assert.match(dockerfile, /^ENV CORS_ORIGIN=$/m);
@@ -239,11 +240,13 @@ test('manifest exposes installable PWA metadata', async () => {
   assert.ok(manifest.categories.includes('entertainment'));
 
   const icon192 = manifest.icons.find(icon => icon.sizes === '192x192');
-  const icon512 = manifest.icons.find(icon => icon.sizes === '512x512');
+  const icon512Any = manifest.icons.find(icon => icon.sizes === '512x512' && icon.purpose === 'any');
+  const icon512Maskable = manifest.icons.find(icon => icon.sizes === '512x512' && icon.purpose === 'maskable');
   assert.equal(icon192.src, 'image/icon-192.png');
-  assert.match(icon192.purpose, /maskable/);
-  assert.equal(icon512.src, 'image/icon-512-maskable.png');
-  assert.match(icon512.purpose, /maskable/);
+  assert.equal(icon192.purpose, 'any');
+  assert.equal(icon512Any.src, 'image/logo-black.png');
+  assert.equal(icon512Maskable.src, 'image/icon-512-maskable.png');
+  assert.equal(manifest.screenshots, undefined);
 });
 
 test('service worker provides an offline app shell without caching APIs or media', async () => {
@@ -432,7 +435,7 @@ test('source health checks probe sources and expose a UI report', async () => {
   assert.match(diagnosticsHtml, />检测源</);
   assert.doesNotMatch(index, /source-health-panel|sourceHealthSummary|sourceHealthList|runSourceHealthCheck/);
   assert.doesNotMatch(index, /检测默认源/);
-  assert.doesNotMatch(index, /js\/source-health\.js/);
+  assert.match(index, /js\/source-health\.js/);
   assert.match(diagnosticsHtml, /js\/source-health\.js/);
   assert.match(sw, /js\/source-health\.js/);
 });
@@ -488,9 +491,6 @@ test('source health checks run with a ten source concurrency limit', async () =>
     console,
     URL,
     window: {
-      API_SITES: {},
-      SITE_CONFIG: { version: 'test' },
-      PROXY_URL: '/proxy/',
       location: { origin: 'https://libretv.example' }
     },
     localStorage: {
@@ -499,10 +499,15 @@ test('source health checks run with a ten source concurrency limit', async () =>
       },
       setItem() {}
     },
+    navigator: { onLine: true },
     document: {
+      readyState: 'loading',
       addEventListener() {},
       getElementById() {
         return null;
+      },
+      querySelectorAll() {
+        return [];
       }
     },
     performance: {
@@ -527,6 +532,9 @@ test('source health checks run with a ten source concurrency limit', async () =>
     AbortController
   };
   vm.createContext(sandbox);
+  vm.runInContext(await readProjectFile('js/config.js'), sandbox);
+  sandbox.window.API_SITES = {};
+  sandbox.window.SITE_CONFIG = { version: 'test' };
   vm.runInContext(await readProjectFile('js/source-health.js'), sandbox);
 
   const sourceIds = Array.from({ length: 12 }, (_, index) => `source_${index}`);
@@ -536,7 +544,7 @@ test('source health checks run with a ten source concurrency limit', async () =>
   assert.equal(maxActiveSearches, 10);
 });
 
-test('source health checks report failed sources without silently mutating selection, while explicit unselectFailedSources updates selection', async () => {
+test('source health checks report failed sources without silently mutating selection', async () => {
   const storage = new Map([
     ['selectedAPIs', JSON.stringify(['ok_source', 'failed_source', 'custom_0'])]
   ]);
@@ -549,9 +557,6 @@ test('source health checks report failed sources without silently mutating selec
     console,
     URL,
     window: {
-      API_SITES: {},
-      SITE_CONFIG: { version: 'test' },
-      PROXY_URL: '/proxy/',
       location: { origin: 'https://libretv.example' }
     },
     localStorage: {
@@ -562,10 +567,15 @@ test('source health checks report failed sources without silently mutating selec
         storage.set(key, value);
       }
     },
+    navigator: { onLine: true },
     document: {
+      readyState: 'loading',
       addEventListener() {},
       getElementById(id) {
         return checkboxState.get(id) || null;
+      },
+      querySelectorAll() {
+        return [];
       }
     },
     performance: {
@@ -589,6 +599,9 @@ test('source health checks report failed sources without silently mutating selec
     AbortController
   };
   vm.createContext(sandbox);
+  vm.runInContext(await readProjectFile('js/config.js'), sandbox);
+  sandbox.window.API_SITES = {};
+  sandbox.window.SITE_CONFIG = { version: 'test' };
   vm.runInContext(await readProjectFile('js/source-health.js'), sandbox);
 
   const report = await sandbox.window.runSourceHealthCheck(['ok_source', 'failed_source', 'custom_0']);
@@ -598,12 +611,7 @@ test('source health checks report failed sources without silently mutating selec
   assert.equal(checkboxState.get('api_failed_source').checked, true);
   assert.deepEqual(Array.from(report.failedSourceIds), ['failed_source']);
   assert.deepEqual(Array.from(report.disabledSourceIds), []);
-
-  // Explicit unselectFailedSources still removes failed sources cleanly
-  const removed = sandbox.window.unselectFailedSources(report.sources);
-  assert.deepEqual(Array.from(removed), ['failed_source']);
-  assert.deepEqual(JSON.parse(storage.get('selectedAPIs')), ['ok_source', 'custom_0']);
-  assert.equal(checkboxState.get('api_failed_source').checked, false);
+  assert.equal(sandbox.window.unselectFailedSources, undefined);
 });
 
 test('yellow content filter skips adult sources and adult-looking search results', async () => {
@@ -1058,21 +1066,22 @@ test('the adult filter matches categories and explicit titles, not synopses or o
 });
 
 test('playback errors are classified and offer one-click source switching', async () => {
-  const playerErrors = await readProjectFile('js/player-errors.js');
+  const playerEnhancements = await readProjectFile('js/player-enhancements.js');
   const player = await readProjectFile('js/player.js');
   const playerHtml = await readProjectFile('player.html');
 
-  assert.match(playerErrors, /function classifyPlaybackError/);
-  assert.match(playerErrors, /403/);
-  assert.match(playerErrors, /404/);
-  assert.match(playerErrors, /timeout/);
-  assert.match(playerErrors, /proxy/);
-  assert.match(playerErrors, /browser/);
+  assert.match(playerEnhancements, /function classifyPlaybackError/);
+  assert.match(playerEnhancements, /403/);
+  assert.match(playerEnhancements, /404/);
+  assert.match(playerEnhancements, /timeout/);
+  assert.match(playerEnhancements, /proxy/);
+  assert.match(playerEnhancements, /browser/);
   assert.match(player, /classifyPlaybackError/);
   assert.match(player, /showResourceSwitchModal/);
   assert.match(player, /一键切换资源/);
   assert.match(playerHtml, /error-actions/);
-  assert.match(playerHtml, /js\/player-errors\.js/);
+  assert.match(playerHtml, /js\/player-enhancements\.js/);
+  assert.doesNotMatch(playerHtml, /js\/player-errors\.js/);
 });
 
 test('player modernization upgrades libraries and removes legacy DPlayer hooks', async () => {
@@ -1194,7 +1203,9 @@ test('player cast, menu hotzone, fullscreen, and duplicate controls are wired', 
   assert.match(player, /function restoreModalHome/);
   assert.match(player, /player-fullscreen-modal/);
   assert.match(playerStyles, /\.player-fullscreen-modal/);
+  assert.match(castHtml, /js\/player-enhancements\.js/);
   assert.match(castHtml, /js\/cast-receiver\.js/);
+  assert.ok(castHtml.indexOf('js/player-enhancements.js') < castHtml.indexOf('js/cast-receiver.js'));
   assert.match(castReceiver, /function initCastReceiver/);
   assert.match(castReceiver, /new Hls/);
   assert.match(sw, /cast\.html/);
@@ -1311,16 +1322,18 @@ test('release metadata is bumped for this update', async () => {
 
   const changelog = await readProjectFile('CHANGELOG.md');
 
-  assert.equal(packageJson.version, '1.8.2');
-  assert.equal(lockJson.version, '1.8.2');
-  assert.equal(lockJson.packages[''].version, '1.8.2');
-  assert.match(config, /version:\s*'1\.8\.2'/);
-  assert.match(serviceWorker, /const APP_VERSION = '202612291544'/);
-  assert.equal(versionTxt, '202612291544');
+  assert.equal(packageJson.version, '1.9.0');
+  assert.equal(packageJson.engines?.node, '>=20');
+  assert.equal(lockJson.version, '1.9.0');
+  assert.equal(lockJson.packages[''].version, '1.9.0');
+  assert.match(config, /version:\s*'1\.9\.0'/);
+  assert.match(serviceWorker, /const APP_VERSION = '202612291610'/);
+  assert.equal(versionTxt, '202612291610');
   assert.match(serviceWorker, /'\/js\/player-recommendations\.js'/);
   assert.match(serviceWorker, /'\/js\/mobile-fullscreen\.js'/);
   assert.match(serviceWorker, /'\/css\/theme\.css'/);
   assert.match(serviceWorker, /'\/js\/source-speed\.js'/);
+  assert.match(changelog, /## 1\.9\.0 - 2026-12-30[\s\S]*?http-utils\.mjs/);
   assert.match(changelog, /## 1\.8\.2 - 2026-12-29[\s\S]*?proxy-headers\.mjs/);
   assert.match(changelog, /## 1\.8\.1 - 2026-12-29[\s\S]*?CookieManager\.flush/);
   assert.match(changelog, /## 1\.8\.0 - 2026-12-29[\s\S]*?ssrf\.mjs/);

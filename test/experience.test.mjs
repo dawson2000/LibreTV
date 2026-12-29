@@ -5,8 +5,10 @@ import {readFile} from 'node:fs/promises';
 async function setup() {
   const values = new Map();
   const sandbox = {window:{},URL,URLSearchParams,console,Date,localStorage:{getItem:key=>values.get(key)||null,setItem:(key,value)=>values.set(key,String(value))}};
-  vm.runInNewContext(await readFile(new URL('../js/quick-play.js',import.meta.url),'utf8'),sandbox);
-  vm.runInNewContext(await readFile(new URL('../js/experience.js',import.meta.url),'utf8'),sandbox);
+  vm.createContext(sandbox);
+  vm.runInContext(await readFile(new URL('../js/config.js',import.meta.url),'utf8'),sandbox);
+  vm.runInContext(await readFile(new URL('../js/quick-play.js',import.meta.url),'utf8'),sandbox);
+  vm.runInContext(await readFile(new URL('../js/experience.js',import.meta.url),'utf8'),sandbox);
   return sandbox.window.LibreExperience;
 }
 test('search grouping keeps remakes and uncertain identities apart', async () => {

@@ -14,7 +14,7 @@ import vm from 'node:vm';
 import * as auth from '../server-api/auth.mjs';
 import { onRequest as middlewareOnRequest } from '../functions/_middleware.js';
 import { onRequest as authOnRequest } from '../functions/api/auth/[[action]].js';
-import { onRequest as proxyOnRequest, onOptions as proxyOnOptions } from '../functions/proxy/[[path]].js';
+import { onRequest as proxyOnRequest, onRequestOptions as proxyOnOptions } from '../functions/proxy/[[path]].js';
 
 const rootDir = path.resolve(import.meta.dirname, '..');
 const readProjectFile = rel => readFile(path.join(rootDir, rel), 'utf8');
@@ -916,12 +916,14 @@ test('Wave 2 frontend fixes: watch.js immediate redirect & returnUrl sanitizatio
   assert.equal((await vSandbox.checkForUpdates()).latest, '202612282120');
   assert.equal(remoteFetches, 1, 'second check within 12h must reuse cached latest version');
 
-  // 5) service-worker.js uses pure cacheFirst for versioned libs/images and marks mux-mp4 optional
+  // 5) service-worker.js uses pure runtime cacheFirst for versioned /libs/* (not precached)
   const sw = await readProjectFile('service-worker.js');
-  assert.match(sw, /'\/libs\/mux-mp4\.min\.js'/);
+  const precacheList = sw.match(/const APP_SHELL_ASSETS = \[([\s\S]*?)\];/)?.[1] || '';
+  assert.doesNotMatch(precacheList, /'\/libs\//);
+  assert.match(sw, /url\.pathname\.startsWith\('\/libs\/'\)/);
   assert.match(sw, /async function cacheFirst\(request\)/);
   assert.doesNotMatch(sw, /cacheFirstWithRefresh/);
-  assert.match(sw, /cache\.addAll\(coreAssets\)/);
+  assert.match(sw, /cache\.addAll\(APP_SHELL_ASSETS\)/);
   assert.equal(existsSync(path.join(rootDir, 'libs/mux-mp4.min.js')), true);
 
   // 6) Version consistency across package.json, js/config.js, VERSION.txt, and service-worker.js

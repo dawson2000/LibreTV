@@ -2,6 +2,26 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.9.0 - 2026-12-30
+
+### 架构精简与模块整合
+
+- **后端去重与传输统一**：新增零依赖跨运行时 `server-api/http-utils.mjs`（统一 `combineSignal`、CORS、`isAllowedLogoutOrigin`、`isHttpsWebRequest` 与流式文本限长读取）及 `server-api/rate-limit.mjs`（统一滑窗限流与锁定 IP 保留驱逐）；`server-api/proxy-headers.mjs` 统一 Node 与 CF Pages 的过滤头、安全头、缓存归一化与 Referer 映射；`server-api/node-fetch.mjs` 统一 Node 代理/重定向/SSRF/解压传输并赋予独立点播 API `HTTP(S)_PROXY`/`NO_PROXY`/`BLOCKED_HOSTS` 支持，精简 `server.mjs` 与 `functions/proxy/[[path]].js` 大量重复与死代码。
+- **前端与资源模块合并**：将 `js/source-autopilot.js` 与 `js/source-benchmark.js` 合并入 `js/source-health.js`（单锁、单启动调度器，移除死代码 `unselectFailedSources`），将 `js/episode-context.js` 与 `js/player-errors.js` 并入 `js/player-enhancements.js`，并在 `js/config.js` 统一 `getDetailApiParamsForSource` 与可播链接正则；删除已冗余的 `css/index.css` 及被 `css/theme.css` 覆盖的旧样式规则，替换 `js/ui.js` 超大内联 SVG 并清理 `js/app.js`/`js/version-check.js` 重复逻辑。
+- **Service Worker 与按需加载**：从 SW 预缓存清单移除所有 `/libs/*`（改为运行期纯 `cacheFirst`），将 `libs/sha256.min.js` 改为仅在无 `crypto.subtle` 环境下由 `js/password.js` 按需懒加载。
+
+### Android `1.2.1`（`versionCode 6`）
+
+- `MainActivity` 补全 `onResume`/`onPause` 转发与 `onDestroy` 资源清理（终止工作线程、关闭 DLNA 定时器、安全销毁 `WebView`），为所有 `LibreTVApp` JS 桥接方法增加同源校验（`isSameSite`），并防护已销毁/关闭中页面的回调异常。
+- `DlnaClient` 强制限制 SSDP `LOCATION` 与 HTTP/SOAP 目标仅解析为 RFC1918 私网 IPv4 且禁用重定向（防止局域网 SSRF），将起播跳转重试移至独立守护定时线程池。
+- 重新构建并发布官方签名手机版 `download/LibreTV.apk`（`1.2.1`）与电视版 `download/LibreTV-TV.apk`（`1.2.1-tv`），同时在 `android/app/build.gradle` 增加临时解码密钥清理钩子。
+
+### P3 体验、安全与运维增强
+
+- **API 与代理细化**：Node 与 CF `/api/auth/logout` 增加 `Origin`/`Sec-Fetch-Site` CSRF 校验（跨站返回 `403`）；Node `/proxy/*` `?probe=1` 与 CF 对齐实现精确 `2 MiB` 干净截断（`200`）并在未压缩 `200`/`206`/`HEAD` 上保留 `Content-Length`；`server-api/api.mjs` 修复 `/api/v1/browse` 空页 `has_more`、无年份地区解析与 `play_path` 边界；`server-api/catalog.mjs` 拦截纯标点查询；`server-api/stream.mjs` 优先显式分辨率变体；CF 代理收紧 `[:,]BANDWIDTH=` 匹配并拒绝非 M3U8 响应体（`502`）；`server-api/node-fetch.mjs` 完善 `NO_PROXY` IPv6 方括号与端口解析。
+- **页面性能、无障碍与存储健壮性**：`player.html` 将 `window.__ENV__` 移至 `<head>` 并为全部外链脚本启用 `defer`（同步覆盖 `diagnostics.html`）；`js/modal-accessibility.js` 将焦点陷阱与键盘无障碍扩展至全部 7 个弹窗；`js/source-availability.js` 与 `js/source-hosts.js` 实现源签名缓存键、循环内 `isWanted` 中断与防抖写入/`pagehide` 落盘；`js/player.js` 拒绝 `blob:` 回跳并改用 `SourceSpeed.linkSignals`；`js/experience.js` 补全存储写入异常兜底；`js/index-page.js` 与 `js/ios-install.js` 在鉴权就绪后再触发弹窗/提示；拆分 `manifest.json` 图标 `any`/`maskable` 用途并更新 `about.html` 隐私说明与 2026 版权年份。
+- **运维、Docker、CI 与文档**：`scripts/install-api.sh` 改为原子软链切换发布目录，`scripts/libretv-update.sh` 增加 `/server.mjs`（`404`）与 `/proxy/*`（`401`）冒烟校验并与 `scripts/deploy-vps.sh` 统一 `root:libretv` 只读权限；`docker-compose.yml` 强制要求设置 `PASSWORD`，精简 `.dockerignore`，更新 `.env.example` 与 `README.md`；`package.json` 声明 `engines.node >=20`；`.github/workflows/ci.yml` 增加 `npm audit --omit=dev --audit-level=high` 与 Android `lintPhoneDebug assemblePhoneDebug`；修复 `test/v18-hardening.test.mjs` Linux CI 偶发 CONNECT 502 抖动并新增 `test/v19-features.test.mjs`。
+
 ## 1.8.2 - 2026-12-29
 
 ### 安全加固（Node 与 Cloudflare Pages）
