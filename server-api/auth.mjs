@@ -9,6 +9,8 @@ const HEX_32_RE = /^[a-f0-9]{32}$/;
 const TOKEN_VERSION = 'v1';
 const HMAC_KEY_SUFFIX = ':libretv-session-v1';
 const MAX_CLOCK_SKEW_MS = 60_000;
+const MAX_HMAC_KEY_CACHE = 32;
+const HMAC_KEY_CACHE = new Map();
 
 function bytesToHex(bytes) {
   let out = '';
@@ -18,14 +20,47 @@ function bytesToHex(bytes) {
   return out;
 }
 
-async function signPayload(payload, canonicalHash) {
+function normalizeSessionSecret(sessionSecret) {
+  if (typeof sessionSecret === 'string') {
+    return sessionSecret;
+  }
+  if (sessionSecret && typeof sessionSecret === 'object' && typeof sessionSecret.sessionSecret === 'string') {
+    return sessionSecret.sessionSecret;
+  }
+  return '';
+}
+
+function buildHmacSecretMaterial(canonicalHash, sessionSecret = '') {
+  const secret = normalizeSessionSecret(sessionSecret);
+  return secret
+    ? `${canonicalHash}:${secret}${HMAC_KEY_SUFFIX}`
+    : `${canonicalHash}${HMAC_KEY_SUFFIX}`;
+}
+
+async function getHmacKey(secretMaterial) {
+  const cached = HMAC_KEY_CACHE.get(secretMaterial);
+  if (cached) {
+    HMAC_KEY_CACHE.delete(secretMaterial);
+    HMAC_KEY_CACHE.set(secretMaterial, cached);
+    return cached;
+  }
   const key = await globalThis.crypto.subtle.importKey(
     'raw',
-    ENCODER.encode(`${canonicalHash}${HMAC_KEY_SUFFIX}`),
+    ENCODER.encode(secretMaterial),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign']
   );
+  if (HMAC_KEY_CACHE.size >= MAX_HMAC_KEY_CACHE) {
+    const oldestKey = HMAC_KEY_CACHE.keys().next().value;
+    HMAC_KEY_CACHE.delete(oldestKey);
+  }
+  HMAC_KEY_CACHE.set(secretMaterial, key);
+  return key;
+}
+
+async function signPayload(payload, canonicalHash, sessionSecret = '') {
+  const key = await getHmacKey(buildHmacSecretMaterial(canonicalHash, sessionSecret));
   const signature = await globalThis.crypto.subtle.sign('HMAC', key, ENCODER.encode(payload));
   return bytesToHex(new Uint8Array(signature));
 }
@@ -93,7 +128,12 @@ export function parseCookies(cookieHeader) {
   return cookies;
 }
 
-export async function createSessionToken(canonicalHash, now = Date.now(), ttlMs = SESSION_TTL_MS) {
+export async function createSessionToken(
+  canonicalHash,
+  now = Date.now(),
+  ttlMs = SESSION_TTL_MS,
+  sessionSecret = ''
+) {
   const normalizedHash = typeof canonicalHash === 'string' ? canonicalHash.trim().toLowerCase() : '';
   if (!HEX_64_RE.test(normalizedHash)) {
     throw new Error('Invalid canonical password hash');
@@ -111,11 +151,16 @@ export async function createSessionToken(canonicalHash, now = Date.now(), ttlMs 
   globalThis.crypto.getRandomValues(nonceBytes);
   const nonce = bytesToHex(nonceBytes);
   const payload = `${TOKEN_VERSION}.${expMs}.${nonce}`;
-  const signature = await signPayload(payload, normalizedHash);
+  const signature = await signPayload(payload, normalizedHash, sessionSecret);
   return `${payload}.${signature}`;
 }
 
-export async function verifySessionToken(token, canonicalHash, now = Date.now()) {
+export async function verifySessionToken(
+  token,
+  canonicalHash,
+  now = Date.now(),
+  sessionSecret = ''
+) {
   if (typeof token !== 'string' || typeof canonicalHash !== 'string') {
     return false;
   }
@@ -139,7 +184,7 @@ export async function verifySessionToken(token, canonicalHash, now = Date.now())
   if (!(exp > current && exp <= current + SESSION_TTL_MS + MAX_CLOCK_SKEW_MS)) {
     return false;
   }
-  const expected = await signPayload(`${version}.${expStr}.${nonce}`, normalizedHash);
+  const expected = await signPayload(`${version}.${expStr}.${nonce}`, normalizedHash, sessionSecret);
   return timingSafeEqualHex(signature, expected);
 }
 
@@ -153,7 +198,12 @@ export async function verifyPasswordInput({ password = '', hash = '' } = {}, can
   }
   if (typeof password === 'string' && password.length > 0) {
     const hashed = await sha256Hex(password);
-    return timingSafeEqualHex(hashed, normalizedCanonical);
+    const matchesHashed = timingSafeEqualHex(hashed, normalizedCanonical);
+    const lowerPassword = password.toLowerCase();
+    const matchesDirectHex = HEX_64_RE.test(lowerPassword)
+      ? timingSafeEqualHex(lowerPassword, normalizedCanonical)
+      : false;
+    return matchesHashed || matchesDirectHex;
   }
   if (typeof hash === 'string' && hash.trim().length > 0) {
     const normalizedInputHash = hash.trim().toLowerCase();
