@@ -113,7 +113,7 @@ test('player page header, layout and error overlay', async () => {
   const player = await read('js/player.js');
   assert.match(player, /window\.location\.href = `\/\?s=\$\{encodeURIComponent\(query\)\}`/);
   const index = await read('index.html');
-  assert.match(index, /<script src="js\/source-availability\.js"><\/script>/);
+  assert.match(index, /<script src="js\/source-availability\.js"(?:\s+defer)?><\/script>/);
   assert.match(await read('service-worker.js'), /'\/js\/source-availability\.js'/);
 });
 

@@ -437,10 +437,18 @@ export async function fetchText(url) {
   child.stderr.on('data', chunk => { stderr += chunk.toString(); });
   t.after(() => { if (child.exitCode === null) child.kill('SIGKILL'); });
 
+  let listenLoggedAt = -1;
+  let probeLoggedAt = -1;
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`standalone boot timeout\nstdout=${stdout}\nstderr=${stderr}`)), 10000);
     const check = () => {
-      if (stdout.includes('点播 API 运行在')) {
+      if (listenLoggedAt < 0 && stdout.includes('点播 API 运行在')) {
+        listenLoggedAt = stdout.indexOf('点播 API 运行在');
+      }
+      if (probeLoggedAt < 0 && stdout.includes('能用的资源站（主 2 / 备用 1）')) {
+        probeLoggedAt = stdout.indexOf('能用的资源站（主 2 / 备用 1）');
+      }
+      if (listenLoggedAt >= 0 && probeLoggedAt >= 0) {
         clearTimeout(timer);
         resolve();
       }
@@ -452,6 +460,7 @@ export async function fetchText(url) {
     });
   });
 
+  assert.ok(listenLoggedAt >= 0 && probeLoggedAt > listenLoggedAt, 'standalone should listen before async probe completes');
   assert.match(stdout, /能用的资源站（主 2 \/ 备用 1）/);
   assert.doesNotMatch(stdout + stderr, /所有资源站都连不上|fetchText is not a function/);
 

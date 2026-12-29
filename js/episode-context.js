@@ -3,7 +3,9 @@
     const key = 'libretvEpisodeContextV1';
     function write({source, id, episodes, episodeNames = []}) {
         if (!Array.isArray(episodes) || !episodes.length) return;
-        sessionStorage.setItem(key, JSON.stringify({source: String(source || ''), id: String(id || ''), episodes, episodeNames, savedAt: Date.now()}));
+        try {
+            sessionStorage.setItem(key, JSON.stringify({source: String(source || ''), id: String(id || ''), episodes, episodeNames, savedAt: Date.now()}));
+        } catch { /* storage unavailable or quota exceeded */ }
     }
     function read({source, id, url}) {
         try {

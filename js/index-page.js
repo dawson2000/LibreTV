@@ -7,14 +7,19 @@ document.addEventListener('DOMContentLoaded', function() {
     if (!hasSeenDisclaimer) {
         // 显示弹窗
         const disclaimerModal = document.getElementById('disclaimerModal');
-        disclaimerModal.style.display = 'flex';
+        const acceptBtn = document.getElementById('acceptDisclaimerBtn');
+        if (disclaimerModal) {
+            disclaimerModal.style.display = 'flex';
+        }
         
         // 添加接受按钮事件
-        document.getElementById('acceptDisclaimerBtn').addEventListener('click', function() {
+        acceptBtn?.addEventListener('click', function() {
             // 保存用户已看过声明的状态
             localStorage.setItem('hasSeenDisclaimer', 'true');
             // 隐藏弹窗
-            disclaimerModal.style.display = 'none';
+            if (disclaimerModal) {
+                disclaimerModal.style.display = 'none';
+            }
         });
     }
 
@@ -24,6 +29,41 @@ document.addEventListener('DOMContentLoaded', function() {
         // 播放URL，不做额外处理，watch.html会处理重定向
         return;
     }
+
+    const runWhenReady = (keyword, updateHistory) => {
+        const searchInput = document.getElementById('searchInput');
+        if (searchInput) {
+            searchInput.value = keyword;
+        }
+        if (typeof toggleClearButton === 'function') {
+            toggleClearButton();
+        }
+
+        const execute = () => {
+            if (typeof search === 'function') {
+                search();
+            }
+            updateHistory();
+        };
+
+        const runAfterAuth = async () => {
+            if (typeof window.waitForPasswordReady === 'function') {
+                await window.waitForPasswordReady();
+            }
+            if (
+                window.isPasswordRequired?.()
+                || (window.isPasswordProtected?.() && !window.isPasswordVerified?.())
+            ) {
+                document.addEventListener('passwordVerified', execute, { once: true });
+                return;
+            }
+            execute();
+        };
+
+        setTimeout(() => {
+            void runAfterAuth();
+        }, 300);
+    };
     
     // 检查页面路径中的搜索参数 (格式: /s=keyword)
     const path = window.location.pathname;
@@ -31,16 +71,14 @@ document.addEventListener('DOMContentLoaded', function() {
     
     if (path.startsWith(searchPrefix)) {
         // 提取搜索关键词
-        const keyword = decodeURIComponent(path.substring(searchPrefix.length));
+        let keyword = '';
+        try {
+            keyword = decodeURIComponent(path.substring(searchPrefix.length));
+        } catch (e) {
+            console.warn('解码搜索路径关键词失败:', e);
+        }
         if (keyword) {
-            // 设置搜索框的值
-            document.getElementById('searchInput').value = keyword;
-            // 显示清空按钮
-            toggleClearButton();
-            // 执行搜索
-            setTimeout(() => {
-                // 使用setTimeout确保其他DOM加载和初始化完成
-                search();
+            runWhenReady(keyword, () => {
                 // 更新浏览器历史，不改变URL (保持搜索参数在地址栏)
                 try {
                     window.history.replaceState(
@@ -51,7 +89,8 @@ document.addEventListener('DOMContentLoaded', function() {
                 } catch (e) {
                     console.error('更新浏览器历史失败:', e);
                 }
-            }, 300);
+            });
+            return;
         }
     }
     
@@ -60,11 +99,7 @@ document.addEventListener('DOMContentLoaded', function() {
     const searchQuery = urlParams.get('s');
     
     if (searchQuery) {
-        // 设置搜索框的值
-        document.getElementById('searchInput').value = searchQuery;
-        // 执行搜索
-        setTimeout(() => {
-            search();
+        runWhenReady(searchQuery, () => {
             // 更新URL为规范格式
             try {
                 window.history.replaceState(
@@ -75,6 +110,6 @@ document.addEventListener('DOMContentLoaded', function() {
             } catch (e) {
                 console.error('更新浏览器历史失败:', e);
             }
-        }, 300);
+        });
     }
 });

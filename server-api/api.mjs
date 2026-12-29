@@ -1,11 +1,12 @@
 // 点播 API（/api/v1）：只读、只接受 GET、key 只认请求头。Cloudflare 与 Node 共用这一份，
-// 由各平台传入 fetchText(url, { timeout, accept }) => { body, url }。
+// 由各平台传入 fetchText(url, { timeout, accept, referer, signal }) => { body, url }。
 import { DoubanFilter, SearchFilter, SITES } from './shared.mjs';
 import * as catalog from './catalog.mjs';
 import { loadPlaylist } from './stream.mjs';
 import { guide, openapi } from './docs.mjs';
 
 const MIN_KEY_LENGTH = 16;
+const MAX_EXCLUDE_LENGTH = 400;
 const KINDS = ['电影', '剧集', '动漫', '综艺', '纪录片', '短剧'];
 const SORTS = { mixed: 'T', hot: 'U', new: 'R', score: 'S' };
 // 出现在网址里的这些参数一律当作「把 key 写进了网址」
@@ -16,6 +17,29 @@ class ApiError extends Error {
     super(message);
     Object.assign(this, { status, code, hint, extra });
   }
+}
+
+function combineSignal(outerSignal, innerController) {
+  if (!outerSignal) return { signal: innerController.signal, cleanup: () => {} };
+  if (typeof AbortSignal.any === 'function') {
+    return { signal: AbortSignal.any([outerSignal, innerController.signal]), cleanup: () => {} };
+  }
+  const combined = new AbortController();
+  const onOuter = () => combined.abort(outerSignal.reason);
+  const onInner = () => combined.abort(innerController.signal.reason);
+  if (outerSignal.aborted) onOuter();
+  else if (innerController.signal.aborted) onInner();
+  else {
+    outerSignal.addEventListener('abort', onOuter, { once: true });
+    innerController.signal.addEventListener('abort', onInner, { once: true });
+  }
+  return {
+    signal: combined.signal,
+    cleanup: () => {
+      outerSignal.removeEventListener('abort', onOuter);
+      innerController.signal.removeEventListener('abort', onInner);
+    }
+  };
 }
 
 const id = { description: '片目编号，来自 search 或 play 的返回值，形如 ffzy:12345，不要自己编' };
@@ -55,8 +79,11 @@ export const ROUTES = {
       year, kind,
       episode: { maxLength: 40, description: '第几集：数字、分集名（如「第5期上」），或 latest 表示最新一集。不填为第一集' },
       index: { type: 'integer', min: 1, max: 10000, description: '分集在该片目列表里的序号，配合 id 使用，来自返回的 next / previous；与 episode 二选一' },
+      fallback_title: { maxLength: 60, description: '配合 id 使用：仅当原片目失效或源站不可达时，按该片名回退查找其他线路' },
+      fallback_year: { type: 'integer', min: 1900, max: 2100, description: '配合 id 与 fallback_title 使用的回退年份' },
+      fallback_kind: { enum: KINDS, description: '配合 id 与 fallback_title 使用的回退类别' },
       max_height: maxHeight,
-      exclude: { maxLength: 400, description: '不要用的线路（片目编号，逗号分隔）。换线路时直接请求返回的 switch_line_path 即可' }
+      exclude: { maxLength: MAX_EXCLUDE_LENGTH, description: '不要用的线路（片目编号，逗号分隔，最多 400 字符，自动保留最近的编号）。换线路时直接请求返回的 switch_line_path 即可' }
     },
     run: play
   },
@@ -83,11 +110,18 @@ export const ROUTES = {
 
 const markdown = body => new Response(body, { headers: { 'content-type': 'text/markdown; charset=utf-8' } });
 
-function readParams(route, query) {
+function safeParamName(name, apiKey) {
+  if (/^[a-z][a-z0-9_]{0,23}$/i.test(name) && !KEY_PARAMS.test(name) && !(apiKey && name.includes(apiKey))) {
+    return name;
+  }
+  return '(已隐藏)';
+}
+
+function readParams(route, query, apiKey = '') {
   const values = {};
   for (const name of new Set(query.keys())) {
     if (!Object.hasOwn(route.params, name)) {
-      throw new ApiError(400, 'unknown_parameter', `不支持参数 ${name.slice(0, 40)}`, `可用参数：${Object.keys(route.params).join('、') || '无'}`);
+      throw new ApiError(400, 'unknown_parameter', `不支持参数 ${safeParamName(name, apiKey)}`, `可用参数：${Object.keys(route.params).join('、') || '无'}`);
     }
     if (query.getAll(name).length > 1) throw new ApiError(400, 'invalid_parameter', `参数 ${name} 只能出现一次`);
   }
@@ -116,14 +150,14 @@ function readParams(route, query) {
 
 const upstream = error => new ApiError(502, 'upstream_unavailable', '资源站暂时没有响应', '稍后重试一次；仍失败就告诉用户片源暂时不可用', { detail: String(error?.message || '').slice(0, 120) });
 
-async function findGroups(title, params, fetchText, yearSlack = 0) {
+async function findGroups(title, params, fetchText, yearSlack = 0, signal) {
   let groups;
-  try { groups = await catalog.searchTitles(title, fetchText); } catch (error) { throw upstream(error); }
+  try { groups = await catalog.searchTitles(title, fetchText, signal); } catch (error) { throw upstream(error); }
   const found = groups.map(group => ({ group, info: catalog.summarize(group) })).filter(({ info }) => !params.kind || info.kind === params.kind);
   if (!params.year) return found;
   const within = slack => found.filter(({ group }) => group.some(item => {
-    const year = Number(SearchFilter.yearOf(item));
-    return year && Math.abs(year - params.year) <= slack;
+    const itemYear = Number(SearchFilter.yearOf(item));
+    return itemYear && Math.abs(itemYear - params.year) <= slack;
   }));
   const same = within(0);
   return same.length || !yearSlack ? same : within(yearSlack);
@@ -131,8 +165,8 @@ async function findGroups(title, params, fetchText, yearSlack = 0) {
 
 const publicInfo = ({ source_ids, ...info }) => ({ ...info, lines: source_ids.length });
 
-async function search(params, { fetchText }) {
-  const found = await findGroups(params.q, params, fetchText);
+async function search(params, { fetchText, signal }) {
+  const found = await findGroups(params.q, params, fetchText, 0, signal);
   return {
     query: params.q, total: found.length,
     results: found.slice(0, params.limit).map(({ info }) => publicInfo(info)),
@@ -140,87 +174,151 @@ async function search(params, { fetchText }) {
   };
 }
 
-async function fetchItem(value, fetchText) {
+async function fetchItem(value, fetchText, signal) {
   let item;
-  try { item = await catalog.getItem(value, fetchText); } catch (error) { throw upstream(error); }
+  try { item = await catalog.getItem(value, fetchText, signal); } catch (error) { throw upstream(error); }
   if (!item) throw new ApiError(404, 'not_found', '没有这个片目', '片目编号可能已失效，请用片名重新搜索');
   return item;
 }
 
-async function detail(params, { fetchText }) {
-  return catalog.describeItem(await fetchItem(params.id, fetchText));
+async function detail(params, { fetchText, signal }) {
+  return catalog.describeItem(await fetchItem(params.id, fetchText, signal));
 }
 
 const queryPath = (path, params) => `/api/v1${path}?${new URLSearchParams(Object.entries(params).filter(([, value]) => value !== null && value !== undefined && value !== ''))}`;
 
-async function play(params, { fetchText }) {
+async function resolveLinesByTitle({ title, year, kind, episode }, fetchText, signal) {
+  const found = await findGroups(title, { year, kind }, fetchText, 1, signal); // 豆瓣和资源站登记的年份常差一年
+  if (!found.length) throw new ApiError(404, 'not_found', `没有找到《${title}》`, '检查片名，或去掉年份和类别再试；也可以先用 search 搜片名的一部分');
+  const name = catalog.normalizeTitle(title);
+  // 依次看：片名完全相同；没说第几季就当第一季；别名相同
+  const names = [
+    item => catalog.normalizeTitle(item.vod_name) === name,
+    item => catalog.normalizeTitle(item.vod_name) === `${name}第一季`,
+    item => String(item.vod_sub || '').split(/[,，/]/).some(value => catalog.normalizeTitle(value) === name)
+  ];
+  const exact = names.map(same => found.filter(({ group }) => group.some(same))).find(list => list.length) || [];
+  if (exact.length !== 1) {
+    throw new ApiError(409, 'needs_choice', exact.length ? `有 ${exact.length} 部片都叫这个名字` : '没有完全同名的片，找到这些相近的',
+      '把候选念给用户选，再用选中的 id 请求 play', { choices: (exact.length ? exact : found).slice(0, 6).map(({ info }) => publicInfo(info)) });
+  }
+  const candidates = exact[0].group.map(item => {
+    const episodes = catalog.episodesOf(item);
+    return { item, episodes, at: catalog.findEpisode(episodes, episode) };
+  });
+  // 「最新一集」以更新最快的线路为准
+  if (episode === 'latest') candidates.sort((a, b) => b.episodes.length - a.episodes.length);
+  const lines = candidates.filter(line => line.at >= 0 && (episode !== 'latest' || line.episodes.length === candidates[0].episodes.length));
+  if (!lines.length) {
+    const longest = candidates.sort((a, b) => b.episodes.length - a.episodes.length)[0];
+    throw episodeMissing(longest.item, longest.episodes);
+  }
+  return lines;
+}
+
+const fitsHeight = (ready, maxHeight) => !maxHeight || !ready?.stream?.height || ready.stream.height <= maxHeight;
+
+async function play(params, { fetchText, signal }) {
   if (Boolean(params.title) === Boolean(params.id)) throw new ApiError(400, 'invalid_parameter', 'title 和 id 要给且只能给一个');
   if (params.index && (params.episode || !params.id)) throw new ApiError(400, 'invalid_parameter', 'index 只能和 id 一起用，且不能再给 episode');
+  if (!params.id && (params.fallback_title || params.fallback_year || params.fallback_kind)) {
+    throw new ApiError(400, 'invalid_parameter', 'fallback_* 参数只能和 id 一起用');
+  }
   const excluded = new Set((params.exclude || '').split(',').map(value => value.trim()).filter(Boolean));
 
-  let lines;
-  let wanted = params.episode;
   if (params.id) {
-    const own = await fetchItem(params.id, fetchText);
+    let own;
+    try {
+      own = await fetchItem(params.id, fetchText, signal);
+    } catch (error) {
+      if (params.fallback_title && !signal?.aborted && (error?.status === 404 || error?.status === 502)) {
+        const fallbackEpisode = params.episode || (params.index ? String(params.index) : null);
+        const fallbackLines = (await resolveLinesByTitle({
+          title: params.fallback_title,
+          year: params.fallback_year,
+          kind: params.fallback_kind,
+          episode: fallbackEpisode
+        }, fetchText, signal)).filter(line => !excluded.has(catalog.idOf(line.item)));
+        if (!fallbackLines.length) throw new ApiError(404, 'no_more_lines', '没有其他线路了', '去掉 exclude 可以从第一条线路重新开始');
+        return playback(await firstPlayable(fallbackLines, params, fetchText, signal), params, excluded);
+      }
+      throw error;
+    }
+
     const episodes = catalog.episodesOf(own);
-    const at = params.index ? params.index - 1 : catalog.findEpisode(episodes, wanted);
+    const at = params.index ? params.index - 1 : catalog.findEpisode(episodes, params.episode);
     if (!episodes[at]) throw episodeMissing(own, episodes);
-    // 自己这条线路能用就不必再搜其他源，切下一集更快
+
+    let ownTooHigh = null;
+    let ownFailed = false;
+    // 自己这条线路可用且满足 max_height 时直接返回，切下一集更快；
+    // 超出 max_height 时记为备选并继续查其他线路，避免提前返回高码率版本；
+    // 失败时不塞回 lines，避免对同一条失效 m3u8 二次抓取。
     if (!excluded.has(params.id)) {
-      const ready = await firstPlayable([{ item: own, episodes, at }], params, fetchText);
-      if (ready?.verified) return playback(ready, params, excluded);
-      lines = [{ item: own, episodes, at }];
-    } else lines = [];
-    const found = await findGroups(own.vod_name, {}, fetchText).catch(() => []);
+      const ready = await firstPlayable([{ item: own, episodes, at }], params, fetchText, signal);
+      if (ready?.verified) {
+        if (fitsHeight(ready, params.max_height)) return playback(ready, params, excluded);
+        ownTooHigh = ready;
+      } else {
+        ownFailed = true;
+      }
+    }
+
+    const found = await findGroups(own.vod_name, {}, fetchText, 0, signal).catch(() => []);
     const group = findMatchingGroup(found, params.id, own);
-    wanted = episodes[at].name;
+    const wanted = episodes[at].name;
+    const lines = [];
     for (const item of group) {
-      if (catalog.idOf(item) === params.id) continue;
+      const candidateId = catalog.idOf(item);
+      if (candidateId === params.id || excluded.has(candidateId)) continue;
       const list = catalog.episodesOf(item);
       const same = episodes.length === 1 && list.length === 1 ? 0 : catalog.findEpisode(list, wanted || String(at + 1));
       if (list[same]) lines.push({ item, episodes: list, at: same });
     }
-  } else {
-    const found = await findGroups(params.title, params, fetchText, 1); // 豆瓣和资源站登记的年份常差一年
-    if (!found.length) throw new ApiError(404, 'not_found', `没有找到《${params.title}》`, '检查片名，或去掉年份和类别再试；也可以先用 search 搜片名的一部分');
-    const name = catalog.normalizeTitle(params.title);
-    // 依次看：片名完全相同；没说第几季就当第一季；别名相同
-    const names = [
-      item => catalog.normalizeTitle(item.vod_name) === name,
-      item => catalog.normalizeTitle(item.vod_name) === `${name}第一季`,
-      item => String(item.vod_sub || '').split(/[,，/]/).some(value => catalog.normalizeTitle(value) === name)
-    ];
-    const exact = names.map(same => found.filter(({ group }) => group.some(same))).find(list => list.length) || [];
-    if (exact.length !== 1) {
-      throw new ApiError(409, 'needs_choice', exact.length ? `有 ${exact.length} 部片都叫这个名字` : '没有完全同名的片，找到这些相近的',
-        '把候选念给用户选，再用选中的 id 请求 play', { choices: (exact.length ? exact : found).slice(0, 6).map(({ info }) => publicInfo(info)) });
+
+    if (lines.length) {
+      const chosen = await firstPlayable(lines, params, fetchText, signal);
+      if (chosen?.verified && fitsHeight(chosen, params.max_height)) {
+        return playback(chosen, params, excluded);
+      }
+      if (ownTooHigh && (!chosen?.verified || (chosen.stream?.height || Infinity) >= (ownTooHigh.stream?.height || Infinity))) {
+        return playback(ownTooHigh, params, excluded);
+      }
+      if (chosen?.verified) {
+        return playback(chosen, params, excluded);
+      }
+      if (ownFailed) {
+        return playback({ item: own, episodes, at, verified: false, stream: null }, params, excluded);
+      }
+      return playback(chosen, params, excluded);
     }
-    const candidates = exact[0].group.map(item => {
-      const episodes = catalog.episodesOf(item);
-      return { item, episodes, at: catalog.findEpisode(episodes, wanted) };
-    });
-    // 「最新一集」以更新最快的线路为准
-    if (wanted === 'latest') candidates.sort((a, b) => b.episodes.length - a.episodes.length);
-    lines = candidates.filter(line => line.at >= 0 && (wanted !== 'latest' || line.episodes.length === candidates[0].episodes.length));
-    if (!lines.length) {
-      const longest = candidates.sort((a, b) => b.episodes.length - a.episodes.length)[0];
-      throw episodeMissing(longest.item, longest.episodes);
-    }
+
+    if (ownTooHigh) return playback(ownTooHigh, params, excluded);
+    if (ownFailed) return playback({ item: own, episodes, at, verified: false, stream: null }, params, excluded);
+    throw new ApiError(404, 'no_more_lines', '没有其他线路了', '去掉 exclude 可以从第一条线路重新开始');
   }
-  lines = lines.filter(line => !excluded.has(catalog.idOf(line.item)));
+
+  const lines = (await resolveLinesByTitle({
+    title: params.title,
+    year: params.year,
+    kind: params.kind,
+    episode: params.episode
+  }, fetchText, signal)).filter(line => !excluded.has(catalog.idOf(line.item)));
   if (!lines.length) throw new ApiError(404, 'no_more_lines', '没有其他线路了', '去掉 exclude 可以从第一条线路重新开始');
-  return playback(await firstPlayable(lines, params, fetchText), params, excluded);
+  return playback(await firstPlayable(lines, params, fetchText, signal), params, excluded);
 }
 
 function findMatchingGroup(found, itemId, own) {
   const exactId = found.find(entry => entry.group.some(item => catalog.idOf(item) === itemId));
   if (exactId) return exactId.group;
-  // 原线路超时未进 GRACE 或已被下架时，退回按片名 + 类别 + 年份（±1）匹配唯一候选组
+  // 原线路未出现在搜索结果时，退回按片名 + 类别（「其他」视作通配）+ 年份（±1）匹配唯一候选组
   const ownInfo = catalog.summarize([own]);
   const ownName = catalog.normalizeTitle(own.vod_name);
   const ownYear = Number(ownInfo.year) || 0;
   const sameName = found.filter(({ group }) => group.some(item => catalog.normalizeTitle(item.vod_name) === ownName));
-  const pool = ownInfo.kind ? sameName.filter(({ info }) => !info.kind || info.kind === ownInfo.kind) : sameName;
+  const pool = ownInfo.kind && ownInfo.kind !== '其他'
+    ? sameName.filter(({ info }) => !info.kind || info.kind === '其他' || info.kind === ownInfo.kind)
+    : sameName;
   let matched = pool;
   if (ownYear && pool.length) {
     const exactYear = pool.filter(({ group }) => group.some(item => Number(SearchFilter.yearOf(item)) === ownYear));
@@ -240,38 +338,59 @@ function episodeMissing(item, episodes) {
 
 // 四条一批同时试，最先确认可用的胜出，同时取消同批其余请求。资源站可能只拦截服务器所在地区而终端能播，
 // 所以全都连不上时仍返回第一条，并标明 verified: false。
-async function firstPlayable(lines, params, fetchText) {
-  const fits = ready => !params.max_height || !ready.stream.height || ready.stream.height <= params.max_height;
+async function firstPlayable(lines, params, fetchText, outerSignal) {
   const tooHigh = [];
   for (let start = 0; start < Math.min(lines.length, 8); start += 4) {
+    if (outerSignal?.aborted) throw outerSignal.reason || new DOMException('Aborted', 'AbortError');
     const controller = new AbortController();
+    const { signal, cleanup } = combineSignal(outerSignal, controller);
     const tries = lines.slice(start, start + 4).map(async line => {
       const { url } = line.episodes[line.at];
       if (!/\.m3u8(\?|$)/i.test(url)) throw new Error('不是播放列表');
-      const ready = { ...line, verified: true, stream: await loadPlaylist(url, params.max_height, fetchText, controller.signal) };
-      if (fits(ready)) return ready;
+      const ready = { ...line, verified: true, stream: await loadPlaylist(url, params.max_height, fetchText, signal) };
+      if (fitsHeight(ready, params.max_height)) return ready;
       tooHigh.push(ready);
       throw new Error('清晰度超过上限');
     });
     try { return await Promise.any(tries); } catch { /* 这一批都不行，试下一批 */ } finally {
       controller.abort();
+      cleanup();
     }
   }
+  if (outerSignal?.aborted) throw outerSignal.reason || new DOMException('Aborted', 'AbortError');
   return tooHigh.sort((a, b) => a.stream.height - b.stream.height)[0] || { ...lines[0], verified: false, stream: null };
 }
 
-function buildSwitchLinePath(itemId, info, episodes, at, extra, nextExclude) {
+function buildNextExclude(excluded, itemId, maxLen = MAX_EXCLUDE_LENGTH) {
+  const ids = [];
+  for (const value of excluded) {
+    if (value && value !== itemId) ids.push(value);
+  }
+  ids.push(itemId);
+  const kept = [];
+  let totalLen = 0;
+  for (let i = ids.length - 1; i >= 0; i--) {
+    const entry = ids[i];
+    const added = entry.length + (kept.length ? 1 : 0);
+    if (totalLen + added > maxLen) break;
+    kept.push(entry);
+    totalLen += added;
+  }
+  return kept.reverse().join(',');
+}
+
+function buildSwitchLinePath(itemId, info, at, extra, nextExclude) {
   const yearNum = /^\d{4}$/.test(String(info.year || '')) ? Number(info.year) : 0;
   const validYear = yearNum >= 1900 && yearNum <= 2100 ? yearNum : null;
   const validKind = KINDS.includes(info.kind) ? info.kind : null;
-  if (info.title && info.title.length <= 60) {
-    const episodeName = episodes[at].name;
-    const episode = episodes.length === 1
-      ? null
-      : (episodeName && episodeName !== 'latest' && episodeName.length <= 40 ? episodeName : String(at + 1));
-    return queryPath('/play', { title: info.title, year: validYear, kind: validKind, episode, ...extra, exclude: nextExclude });
-  }
-  return queryPath('/play', { id: itemId, index: at + 1, ...extra, exclude: nextExclude });
+  const fallbackTitle = info.title && info.title.length <= 60 ? info.title : null;
+  return queryPath('/play', {
+    id: itemId,
+    index: at + 1,
+    ...(fallbackTitle ? { fallback_title: fallbackTitle, fallback_year: validYear, fallback_kind: validKind } : {}),
+    ...extra,
+    exclude: nextExclude
+  });
 }
 
 function playback({ item, episodes, at, stream, verified }, params, excluded) {
@@ -282,7 +401,7 @@ function playback({ item, episodes, at, stream, verified }, params, excluded) {
   const episode = index => episodes[index] && { index: index + 1, name: episodes[index].name || `第${index + 1}集` };
   const link = index => episodes[index] ? { ...episode(index), play_path: queryPath('/play', { id: itemId, index: index + 1, ...extra }) } : null;
   const { source_ids, ...info } = catalog.summarize([item]);
-  const nextExclude = [...new Set([...excluded, itemId])].join(',');
+  const nextExclude = buildNextExclude(excluded, itemId);
   return {
     id: itemId, title: info.title, year: info.year, kind: info.kind, source: SITES[item.source].name,
     episode: { ...episode(at), total: episodes.length },
@@ -296,25 +415,25 @@ function playback({ item, episodes, at, stream, verified }, params, excluded) {
       duration_seconds: stream?.seconds ?? null,
       height: stream?.height ?? null
     },
-    switch_line_path: buildSwitchLinePath(itemId, info, episodes, at, extra, nextExclude)
+    switch_line_path: buildSwitchLinePath(itemId, info, at, extra, nextExclude)
   };
 }
 
-async function playlist(params, { fetchText }) {
-  const item = await fetchItem(params.id, fetchText);
+async function playlist(params, { fetchText, signal }) {
+  const item = await fetchItem(params.id, fetchText, signal);
   const episodes = catalog.episodesOf(item);
   const entry = episodes[params.index - 1];
   if (!entry) throw episodeMissing(item, episodes);
   if (!/\.m3u8(\?|$)/i.test(entry.url)) throw new ApiError(404, 'not_hls', '这条线路是整个视频文件，没有播放列表', '直接播放 play 返回的 direct_url');
   let result;
-  try { result = await loadPlaylist(entry.url, params.max_height, fetchText); } catch (error) {
+  try { result = await loadPlaylist(entry.url, params.max_height, fetchText, signal); } catch (error) {
     throw new ApiError(502, 'playlist_unavailable', '服务器取不到这条线路的播放列表', '多半是资源站不让服务器所在地区访问：直接播放 play 返回的 direct_url（可能带广告），放不了再请求 switch_line_path 换线路',
       { detail: String(error?.message || '').slice(0, 120) });
   }
   return new Response(result.content, { headers: { 'content-type': 'application/vnd.apple.mpegurl', 'x-ads-removed-seconds': String(result.adSeconds) } });
 }
 
-async function browse(params, { fetchText }) {
+async function browse(params, { fetchText, signal }) {
   const doubanKind = params.kind === '电影' ? 'movie' : 'tv';
   const filter = { ...DoubanFilter.defaultFilter(doubanKind), genre: params.genre || '', region: params.region || '', year: params.year || '', sort: SORTS[params.sort] };
   if (doubanKind === 'tv') filter.format = params.kind;
@@ -329,7 +448,15 @@ async function browse(params, { fetchText }) {
     ? DoubanFilter.buildTagUrl(doubanKind, params.kind === '综艺' ? '综艺' : '热门', start, params.limit)
     : DoubanFilter.buildRecommendUrl(doubanKind, filter, start, params.limit);
   let data;
-  try { data = DoubanFilter.mapRecommend(JSON.parse((await fetchText(url, { timeout: 8000, accept: 'application/json', referer: 'https://movie.douban.com/' })).body)); } catch (error) { throw upstream(error); }
+  try {
+    const res = await fetchText(url, {
+      timeout: 8000,
+      accept: 'application/json',
+      referer: 'https://movie.douban.com/',
+      ...(signal ? { signal } : {})
+    });
+    data = DoubanFilter.mapRecommend(JSON.parse(res.body));
+  } catch (error) { throw upstream(error); }
   return {
     kind: params.kind, page: params.page, has_more: start + data.received < data.total,
     results: data.subjects.map(item => ({
@@ -349,7 +476,7 @@ async function authorize(request, url, apiKey) {
   }
   // 网址会留在日志和历史记录里：key 出现在网址里就拒绝，即使请求头也是对的
   for (const [name, value] of url.searchParams) {
-    if (KEY_PARAMS.test(name) || value.includes(apiKey)) {
+    if (KEY_PARAMS.test(name) || name.includes(apiKey) || value.includes(apiKey)) {
       throw new ApiError(401, 'key_in_url', 'key 不能写在网址里', '放进请求头：Authorization: Bearer <key>。写进过网址的 key 建议更换');
     }
   }
@@ -360,18 +487,20 @@ async function authorize(request, url, apiKey) {
   }
 }
 
-export async function handleApi(request, { apiKey = '', fetchText }) {
+export async function handleApi(request, { apiKey = '', fetchText, signal } = {}) {
+  const reqSignal = signal ?? request.signal;
+  const trimmedKey = String(apiKey).trim();
   let response;
   try {
     const url = new URL(request.url);
-    await authorize(request, url, String(apiKey).trim());
+    await authorize(request, url, trimmedKey);
     if (request.method !== 'GET') throw new ApiError(405, 'method_not_allowed', 'API 只读，只接受 GET');
-    const path = url.pathname.replace(/^\/api\/v1/, '').replace(/\/+$/, '') || '/';
+    const path = url.pathname.replace(/^\/api\/v1(?=\/|$)/, '').replace(/\/+$/, '') || '/';
     if (!Object.hasOwn(ROUTES, path)) throw new ApiError(404, 'unknown_endpoint', '没有这个接口', '接口清单见 /api/v1，用法见 /api/v1/guide');
-    const result = await ROUTES[path].run(readParams(ROUTES[path], url.searchParams), { fetchText });
+    const result = await ROUTES[path].run(readParams(ROUTES[path], url.searchParams, trimmedKey), { fetchText, signal: reqSignal });
     response = result instanceof Response ? result : Response.json(result);
   } catch (error) {
-    if (!(error instanceof ApiError)) console.error('点播 API 出错:', error);
+    if (!(error instanceof ApiError) && !reqSignal?.aborted) console.error('点播 API 出错:', error);
     const known = error instanceof ApiError ? error : new ApiError(500, 'internal_error', '服务器内部错误');
     response = Response.json({ error: { code: known.code, message: known.message, ...(known.hint ? { hint: known.hint } : {}), ...known.extra } }, { status: known.status });
     if (known.status === 405) response.headers.set('allow', 'GET');

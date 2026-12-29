@@ -22,6 +22,11 @@
     <link rel="stylesheet" href="css/index.css">
     <link rel="stylesheet" href="css/theme.css">
     <link rel="stylesheet" href="css/tailwind.css">
+    <!-- 环境变量注入脚本（由服务端替换） -->
+    <script>
+        window.__ENV__ = window.__ENV__ || {};
+        window.__ENV__.PASSWORD = "{{PASSWORD}}";
+    </script>
 </head>
 <body class="page-bg text-white">
     <!-- 历史记录面板 -->
@@ -202,6 +207,7 @@
                 </div>
                 <button onclick="showFirstRunGuide(true)" class="lt-btn lt-btn-block mb-2">首次使用指南</button>
                 <button onclick="window.location.href='diagnostics.html'" class="lt-btn lt-btn-block mb-2">诊断页（密码、代理、资源站详细检测）</button>
+                <button onclick="logoutPassword()" class="lt-btn lt-btn-block mb-2">退出登录</button>
                 <button onclick="clearLocalStorage()" class="lt-btn lt-btn-block lt-btn-danger">清除Cookie</button>
             </div>
         </div>
@@ -467,56 +473,40 @@
     }
     </script>
 
-    <!-- 引入纯 JS sha256（HTTP 下依然可用） -->
-    <script src="libs/sha256.min.js"></script>
-    <script>
-        // 保存原始 js‑sha256 实现，避免被 password.js 覆盖
-        window._jsSha256 = window.sha256;
-    </script>
-    <script src="js/config.js"></script>
-    <script src="js/proxy-auth.js"></script>
-    <script src="js/source-speed.js"></script>
-    <script src="js/customer_site.js"></script>
-    <script src="js/ui.js"></script>
-    <script src="js/api.js"></script>
-    <script src="js/douban-filter.js"></script>
-    <script src="js/douban.js"></script>
-    <script src="js/password.js"></script>
-    <script src="js/search.js"></script>
-    <script src="js/search-filter.js"></script>
-    <script src="js/quick-play.js"></script>
-    <script src="js/source-availability.js"></script>
-    <script src="js/source-autopilot.js"></script>
-    <script src="js/source-benchmark.js"></script>
-    <script src="js/source-hosts.js"></script>
-    <script src="js/experience.js"></script>
-    <script src="js/episode-context.js"></script>
-    <script src="js/modal-accessibility.js"></script>
-    <script src="js/config-manager.js"></script>
-    <script src="js/source-health.js"></script>
-    <script src="js/onboarding.js"></script>
-    <script src="js/app.js"></script>
+    <!-- 引入纯 JS sha256（HTTP 下依然可用；config.js 会先保存为 window._jsSha256） -->
+    <script src="libs/sha256.min.js" defer></script>
+    <script src="js/config.js" defer></script>
+    <script src="js/source-speed.js" defer></script>
+    <script src="js/customer_site.js" defer></script>
+    <script src="js/ui.js" defer></script>
+    <script src="js/api.js" defer></script>
+    <script src="js/douban-filter.js" defer></script>
+    <script src="js/douban.js" defer></script>
+    <script src="js/password.js" defer></script>
+    <script src="js/search.js" defer></script>
+    <script src="js/search-filter.js" defer></script>
+    <script src="js/quick-play.js" defer></script>
+    <script src="js/source-availability.js" defer></script>
+    <script src="js/source-autopilot.js" defer></script>
+    <script src="js/source-benchmark.js" defer></script>
+    <script src="js/source-hosts.js" defer></script>
+    <script src="js/experience.js" defer></script>
+    <script src="js/episode-context.js" defer></script>
+    <script src="js/modal-accessibility.js" defer></script>
+    <script src="js/config-manager.js" defer></script>
+    <script src="js/onboarding.js" defer></script>
+    <script src="js/app.js" defer></script>
 
     <!-- PWA 注册 -->
-    <script src="js/tv-mode.js"></script>
-    <script src="js/pwa-register.js"></script>
-    <script src="js/ios-install.js"></script>
-    <script src="js/android-app.js"></script>
-
-    <!-- 环境变量注入脚本 -->
-    <script>
-        // 创建全局环境变量对象
-        window.__ENV__ = window.__ENV__ || {};
-        
-        // 注入服务器端环境变量 (将由服务器端替换)
-        // PASSWORD 变量将在这里被服务器端注入
-        window.__ENV__.PASSWORD = "{{PASSWORD}}";
-    </script>
+    <script src="js/tv-mode.js" defer></script>
+    <script src="js/pwa-register.js" defer></script>
+    <script src="js/ios-install.js" defer></script>
+    <script src="js/android-app.js" defer></script>
 
     <!-- 版本检测脚本 -->
-    <script src="js/version-check.js"></script>
+    <script src="js/version-check.js" defer></script>
 
     <!-- 添加弹窗和URL搜索参数处理脚本 -->
-    <script src="js/index-page.js"></script>
+    <script src="js/index-page.js" defer></script>
 </body>
 </html>

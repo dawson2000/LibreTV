@@ -11,8 +11,8 @@ function setDiagnosticStatus(id, label, state, detail) {
 async function getPasswordDiagnostic() {
     let status = null;
     try {
-        if (window.ProxyAuth?.checkSession) {
-            status = await window.ProxyAuth.checkSession();
+        if (typeof window.checkSession === 'function') {
+            status = await window.checkSession();
         } else {
             const response = await fetch('/api/auth/status', {
                 method: 'GET',
@@ -88,6 +88,10 @@ function getSourceDiagnostic() {
 }
 
 async function renderDiagnostics() {
+    if (typeof window.waitForPasswordReady === 'function') {
+        await window.waitForPasswordReady();
+    }
+
     const password = await getPasswordDiagnostic();
     setDiagnosticStatus('password-status', '密码保护', password.state, password.detail);
 
@@ -108,6 +112,7 @@ async function runDiagnosticsSourceHealth() {
 }
 
 document.addEventListener('DOMContentLoaded', renderDiagnostics);
+document.addEventListener('passwordVerified', renderDiagnostics);
 
 window.renderDiagnostics = renderDiagnostics;
 window.runDiagnosticsSourceHealth = runDiagnosticsSourceHealth;

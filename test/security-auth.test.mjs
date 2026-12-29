@@ -189,9 +189,10 @@ test('Cloudflare Pages middleware, auth endpoint, and proxy enforce session cook
   assert.ok(!mwHtml.includes(hash));
   assert.ok(!mwHtml.includes('{{PASSWORD}}'));
 
-  // Auth endpoint: unconfigured, methods, limits, login, status, logout
+  // Auth endpoint: unconfigured, methods, content-type, limits, login, status, logout
+  const jsonHeaders = { 'Content-Type': 'application/json' };
   assert.equal((await authOnRequest({
-    request: new Request('https://tv.example/api/auth/login', { method: 'POST', body: JSON.stringify({ password: 'x' }) }),
+    request: new Request('https://tv.example/api/auth/login', { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ password: 'x' }) }),
     env: {},
     params: { action: ['login'] }
   })).status, 503);
@@ -201,23 +202,28 @@ test('Cloudflare Pages middleware, auth endpoint, and proxy enforce session cook
     params: { action: ['login'] }
   })).status, 405);
   assert.equal((await authOnRequest({
-    request: new Request('https://tv.example/api/auth/login', { method: 'POST', body: JSON.stringify({ password: 'a'.repeat(5000) }) }),
+    request: new Request('https://tv.example/api/auth/login', { method: 'POST', body: JSON.stringify({ password: pass }) }),
+    env: { PASSWORD: pass },
+    params: { action: ['login'] }
+  })).status, 415);
+  assert.equal((await authOnRequest({
+    request: new Request('https://tv.example/api/auth/login', { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ password: 'a'.repeat(5000) }) }),
     env: { PASSWORD: pass },
     params: { action: ['login'] }
   })).status, 413);
   assert.equal((await authOnRequest({
-    request: new Request('https://tv.example/api/auth/login', { method: 'POST', body: '{bad' }),
+    request: new Request('https://tv.example/api/auth/login', { method: 'POST', headers: jsonHeaders, body: '{bad' }),
     env: { PASSWORD: pass },
     params: { action: ['login'] }
   })).status, 400);
   assert.equal((await authOnRequest({
-    request: new Request('https://tv.example/api/auth/login', { method: 'POST', body: JSON.stringify({ password: 'wrong' }) }),
+    request: new Request('https://tv.example/api/auth/login', { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ password: 'wrong' }) }),
     env: { PASSWORD: pass },
     params: { action: ['login'] }
   })).status, 401);
 
   const loginRes = await authOnRequest({
-    request: new Request('https://tv.example/api/auth/login', { method: 'POST', body: JSON.stringify({ password: pass }) }),
+    request: new Request('https://tv.example/api/auth/login', { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ password: pass }) }),
     env: { PASSWORD: pass },
     params: { action: ['login'] }
   });
@@ -343,7 +349,9 @@ test('Cloudflare Pages middleware, auth endpoint, and proxy enforce session cook
   }
 });
 
-test('frontend password.js, proxy-auth.js, api.js, and diagnostics.js use session auth without duplicate events or leaks', async () => {
+test('frontend password.js, api.js, and diagnostics.js use session auth without duplicate events or leaks', async () => {
+  assert.equal(existsSync(path.join(rootDir, 'js/proxy-auth.js')), false, 'obsolete js/proxy-auth.js should be removed');
+  assert.equal(existsSync(path.join(rootDir, 'js/sha256.js')), false, 'obsolete js/sha256.js should be removed');
   const storage = new Map([
     ['userPassword', 'legacy-secret'],
     ['passwordHash', 'a'.repeat(64)],
@@ -402,13 +410,13 @@ test('frontend password.js, proxy-auth.js, api.js, and diagnostics.js use sessio
   sandbox.window.localStorage = localStorage;
   vm.createContext(sandbox);
   vm.runInContext(await readProjectFile('js/config.js'), sandbox);
-  vm.runInContext(await readProjectFile('js/proxy-auth.js'), sandbox);
   vm.runInContext(await readProjectFile('js/password.js'), sandbox);
   vm.runInContext(await readProjectFile('js/api.js'), sandbox);
   vm.runInContext(await readProjectFile('js/diagnostics.js'), sandbox);
 
-  // proxy-auth leaves URL unchanged (no ?auth=)
-  assert.equal(await sandbox.window.ProxyAuth.addAuthToProxyUrl('/proxy/https%3A%2F%2Fcdn.example%2Fa.m3u8'), '/proxy/https%3A%2F%2Fcdn.example%2Fa.m3u8');
+  assert.equal(typeof sandbox.window.checkSession, 'function');
+  assert.equal(typeof sandbox.window.waitForPasswordReady, 'function');
+  assert.equal(typeof sandbox.window.handleAuthExpired, 'function');
 
   // api.js passes /api/auth/* and /api/v1/* straight through to original fetch,
   // and blocks unverified /api/search, /api/detail, /api/special with 401 JSON Response

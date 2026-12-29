@@ -22,8 +22,8 @@
     const FRAME_TOLERANCE = 0.0015; // seconds; playlists round lengths to the microsecond or so
     const MIN_GRID_SHARE = 0.97; // the episode's own segments that must be whole frames
 
-    // Tags that describe only the following segment and go away with it.
-    const SEGMENT_TAG = /^#(?:EXTINF|EXT-X-BYTERANGE|EXT-X-PROGRAM-DATE-TIME|EXT-X-GAP)\b/;
+    // Tags that describe only the following segment (or an ad block's init section) and go away with it.
+    const SEGMENT_TAG = /^#(?:EXTINF|EXT-X-BYTERANGE|EXT-X-PROGRAM-DATE-TIME|EXT-X-GAP|EXT-X-MAP)\b/;
     const DISCONTINUITY = /^#EXT-X-DISCONTINUITY\s*$/;
 
     function parse(text) {

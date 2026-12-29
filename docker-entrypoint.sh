@@ -7,6 +7,62 @@ has_unsafe_chars() {
   [ "$cleaned" != "$value" ]
 }
 
+percent_decode() {
+  input="$1"
+  case "$input" in
+    *%*) ;;
+    *)
+      printf '%s' "$input"
+      return 0
+      ;;
+  esac
+
+  out=""
+  rem="$input"
+  while [ -n "$rem" ]; do
+    case "$rem" in
+      %*)
+        prefix=""
+        rest_after="${rem#%}"
+        ;;
+      *%*)
+        prefix="${rem%%\%*}"
+        rest_after="${rem#*\%}"
+        ;;
+      *)
+        out="${out}${rem}"
+        break
+        ;;
+    esac
+    out="${out}${prefix}"
+
+    if [ "${#rest_after}" -ge 2 ]; then
+      c1="${rest_after%"${rest_after#?}"}"
+      tail1="${rest_after#?}"
+      c2="${tail1%"${tail1#?}"}"
+      hex="${c1}${c2}"
+      case "$hex" in
+        [0-9A-Fa-f][0-9A-Fa-f])
+          # 拒绝解码出 NUL、控制字符或空白（防 proxychains.conf 配置注入）
+          case "$hex" in
+            0[0-9A-Fa-f]|1[0-9A-Fa-f]|20|7[fF])
+              return 1
+              ;;
+          esac
+          oct="$(printf '%03o' "$((0x$hex))")"
+          ch="$(printf "\\$oct")"
+          out="${out}${ch}"
+          rem="${tail1#?}"
+          continue
+          ;;
+      esac
+    fi
+    out="${out}%"
+    rem="$rest_after"
+  done
+  printf '%s' "$out"
+}
+
 if [ -n "${PROXY_URL:-}" ]; then
   if has_unsafe_chars "$PROXY_URL"; then
     echo "Invalid PROXY_URL" >&2
@@ -31,16 +87,36 @@ if [ -n "${PROXY_URL:-}" ]; then
   esac
 
   rest="${PROXY_URL#*://}"
-  authority="${rest%%[/?#]*}"
 
-  case "$authority" in
+  # 支持密码中直接包含 / ? # @，同时兼容 host:port 后的可选 /path?query#frag
+  case "$rest" in
     *@*)
-      userinfo="${authority%@*}"
-      hostport="${authority##*@}"
+      prefix_cand="${rest%@*}"
+      suffix_cand="${rest##*@}"
+      hostport_cand="${suffix_cand%%[/?#]*}"
+      case "$hostport_cand" in
+        *:*)
+          userinfo="$prefix_cand"
+          hostport="$hostport_cand"
+          ;;
+        *)
+          authority="${rest%%[/?#]*}"
+          case "$authority" in
+            *@*)
+              userinfo="${authority%@*}"
+              hostport="${authority##*@}"
+              ;;
+            *)
+              userinfo=""
+              hostport="$authority"
+              ;;
+          esac
+          ;;
+      esac
       ;;
     *)
       userinfo=""
-      hostport="$authority"
+      hostport="${rest%%[/?#]*}"
       ;;
   esac
 
@@ -56,6 +132,10 @@ if [ -n "${PROXY_URL:-}" ]; then
         proxy_user="$userinfo"
         ;;
     esac
+    if ! proxy_user="$(percent_decode "$proxy_user")" || ! proxy_pass="$(percent_decode "$proxy_pass")"; then
+      echo "Invalid PROXY_URL credentials" >&2
+      exit 1
+    fi
     if has_unsafe_chars "$proxy_user" || has_unsafe_chars "$proxy_pass"; then
       echo "Invalid PROXY_URL credentials" >&2
       exit 1
@@ -120,18 +200,19 @@ if [ -n "${PROXY_URL:-}" ]; then
   fi
 
   conf="/tmp/proxychains.conf"
+  rm -f "$conf"
   old_umask="$(umask)"
   umask 077
   {
-    echo "strict_chain"
-    echo "proxy_dns"
-    echo "remote_dns_subnet 224"
-    echo "tcp_read_time_out 15000"
-    echo "tcp_connect_time_out 8000"
-    echo "localnet 127.0.0.0/255.0.0.0"
-    echo "localnet ::1/128"
-    echo "[ProxyList]"
-    echo "$proxy_entry"
+    printf '%s\n' "strict_chain"
+    printf '%s\n' "proxy_dns"
+    printf '%s\n' "remote_dns_subnet 224"
+    printf '%s\n' "tcp_read_time_out 15000"
+    printf '%s\n' "tcp_connect_time_out 8000"
+    printf '%s\n' "localnet 127.0.0.0/255.0.0.0"
+    printf '%s\n' "localnet ::1/128"
+    printf '%s\n' "[ProxyList]"
+    printf '%s\n' "$proxy_entry"
   } > "$conf"
   umask "$old_umask"
 

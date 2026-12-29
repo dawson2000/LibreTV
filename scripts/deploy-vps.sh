@@ -63,6 +63,8 @@ const ALLOWED_KEYS = [
   'BLOCKED_HOSTS',
   'BLOCKED_IP_PREFIXES',
   'COOKIE_SECURE',
+  'STEALTH_MODE',
+  'SESSION_SECRET',
   'TRUST_PROXY',
   'CORS_ORIGIN',
   'PROXY_RATE_LIMIT',
@@ -233,8 +235,6 @@ User=$APP_USER
 Group=$APP_GROUP
 WorkingDirectory=$APP_DIR
 EnvironmentFile=$ENV_FILE
-Environment=HOST=127.0.0.1
-Environment=PORT=$PORT
 ExecStart=$NODE_BIN $APP_DIR/server.mjs
 Restart=always
 RestartSec=5

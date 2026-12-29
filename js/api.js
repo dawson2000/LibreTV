@@ -85,10 +85,7 @@ async function handleApiRequest(url) {
             const timeoutId = setTimeout(() => controller.abort(), 10000);
             
             try {
-                // 添加鉴权参数到代理URL
-                const proxiedUrl = await window.ProxyAuth?.addAuthToProxyUrl ? 
-                    await window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(apiUrl)) :
-                    PROXY_URL + encodeURIComponent(apiUrl);
+                const proxiedUrl = PROXY_URL + encodeURIComponent(apiUrl);
                     
                 const response = await fetch(proxiedUrl, {
                     headers: API_CONFIG.search.headers,
@@ -97,6 +94,9 @@ async function handleApiRequest(url) {
                 
                 clearTimeout(timeoutId);
                 
+                if (response.status === 401) {
+                    window.handleAuthExpired?.();
+                }
                 if (!response.ok) {
                     throw new Error(`API请求失败: ${response.status}`);
                 }
@@ -174,10 +174,7 @@ async function handleApiRequest(url) {
             const timeoutId = setTimeout(() => controller.abort(), 10000);
             
             try {
-                // 添加鉴权参数到代理URL
-                const proxiedUrl = await window.ProxyAuth?.addAuthToProxyUrl ? 
-                    await window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(detailUrl)) :
-                    PROXY_URL + encodeURIComponent(detailUrl);
+                const proxiedUrl = PROXY_URL + encodeURIComponent(detailUrl);
                     
                 const response = await fetch(proxiedUrl, {
                     headers: API_CONFIG.detail.headers,
@@ -186,6 +183,9 @@ async function handleApiRequest(url) {
                 
                 clearTimeout(timeoutId);
                 
+                if (response.status === 401) {
+                    window.handleAuthExpired?.();
+                }
                 if (!response.ok) {
                     throw new Error(`详情请求失败: ${response.status}`);
                 }
@@ -257,10 +257,7 @@ async function handleCustomApiSpecialDetail(id, customApi) {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 10000);
         
-        // 添加鉴权参数到代理URL
-        const proxiedUrl = await window.ProxyAuth?.addAuthToProxyUrl ? 
-            await window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(detailUrl)) :
-            PROXY_URL + encodeURIComponent(detailUrl);
+        const proxiedUrl = PROXY_URL + encodeURIComponent(detailUrl);
             
         // 获取详情页HTML
         const response = await fetch(proxiedUrl, {
@@ -272,6 +269,9 @@ async function handleCustomApiSpecialDetail(id, customApi) {
         
         clearTimeout(timeoutId);
         
+        if (response.status === 401) {
+            window.handleAuthExpired?.();
+        }
         if (!response.ok) {
             throw new Error(`自定义API详情页请求失败: ${response.status}`);
         }
@@ -324,10 +324,7 @@ async function handleSpecialSourceDetail(id, sourceCode) {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 10000);
         
-        // 添加鉴权参数到代理URL
-        const proxiedUrl = await window.ProxyAuth?.addAuthToProxyUrl ? 
-            await window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(detailUrl)) :
-            PROXY_URL + encodeURIComponent(detailUrl);
+        const proxiedUrl = PROXY_URL + encodeURIComponent(detailUrl);
             
         // 获取详情页HTML
         const response = await fetch(proxiedUrl, {
@@ -339,6 +336,9 @@ async function handleSpecialSourceDetail(id, sourceCode) {
         
         clearTimeout(timeoutId);
         
+        if (response.status === 401) {
+            window.handleAuthExpired?.();
+        }
         if (!response.ok) {
             throw new Error(`详情页请求失败: ${response.status}`);
         }

@@ -522,6 +522,8 @@ input:checked + .slider:before {
 
 /* 资源信息卡片区 */
 #resourceInfoBarContainer {
+    flex-wrap: wrap;
+    gap: 8px;
     align-items: center;
     border-radius: 0.5rem;
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
@@ -540,6 +542,10 @@ input:checked + .slider:before {
     font-weight: normal;
     margin-left: 10px;
     color: #ccc;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .resource-switch-btn {
@@ -625,7 +631,6 @@ input:checked + .slider:before {
 .quick-play-status button, .quick-play-status a, .quick-player-actions button { min-height: 44px; padding: 8px 12px; border: 1px solid #475569; border-radius: 8px; color: #e2e8f0; background: #172538; }
 .quick-play-choices { display: grid; gap: 8px; margin-top: 12px; max-height: 45vh; overflow-y: auto; }
 .quick-play-choices button { text-align: left; overflow-wrap: anywhere; }
-#resourceInfoBarContainer { flex-wrap: wrap; gap: 8px; align-items: center; }
 #resourceInfoBarContainer .resource-info-bar-left { flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
 #resourceInfoBarContainer .resource-switch-btn { min-height: 44px; }
 #modalContent > p { line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -1110,13 +1115,6 @@ input:checked + .slider:before {
 .player-shortcut-help dd {
     margin: 0;
     color: #d6d8ea;
-}
-
-.resource-info-bar-videos {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
 }
 
 /* 统计信息（仿 YouTube「详细统计信息」） */

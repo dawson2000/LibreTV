@@ -2,6 +2,27 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.8.0 - 2026-12-29
+
+### 安全与服务端加固
+
+- 新增零依赖 `server-api/ssrf.mjs`（Node 与 Cloudflare Workers 共用）：修复 `192.0.0.0/16` 误拦（收窄为 `192.0.0.0/24`、`192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`）、IPv6 嵌入私有地址与 `%zone`、尾部点号域名绕过；默认清空 `BLOCKED_IP_PREFIXES` 以放行 Cloudflare 节点地址。
+- `server.mjs` 与 `server-api/auth.mjs`：修复 `HTTPS_PROXY` CONNECT 隧道复用与 TLS SNI/IP-SAN 校验并防止隧道泄漏；修复 64 位十六进制 `PASSWORD` 登录永久 `401`；增加 `SESSION_SECRET` 与 `COOKIE_SECURE` 配置、并发登录限流（每 IP 在途 `<= 2` 回 `429`）、请求体 `5s` 超时（`408`）与保留锁定 IP 的批次清理；强制代理响应 `Cache-Control: private`/`no-store`、精确 MIME 过滤 `image/svg+xml`、流式 `?probe=1` 2 MiB 上限、`HEAD`/`Range`/`206` 处理、安全响应头（CSP/HSTS/Referrer-Policy/Permissions-Policy，移除 `X-XSS-Protection`）、弱 `ETag`/`304`、非 GET 方法 `405` 及可选 `STEALTH_MODE=1` 隐藏非公开路径。
+- `Dockerfile` 固定 `node:22-alpine` 与非 root `USER node`，`docker-entrypoint.sh` 安全解码 `PROXY_URL` 凭据并以 `0600` 写入配置。
+- Cloudflare Pages `functions/`：`/proxy/*` 改用共享 `ssrf.mjs`、流式透传二进制响应、修复 KV 缓存键与头信息并保留 `#EXT-X-MEDIA` 轨道；`/api/auth/*` 增加 `Content-Type: application/json`（`415`）、`4 KiB` 上限（`413`）、`HEAD /api/auth/status` 与防并发覆盖的 15 次/15 分钟限流；`_middleware.js` 剥离改写后过期 `ETag`/`Content-Length` 并补齐安全响应头。
+
+### 接口、播放器与前端修复
+
+- `server-api/api.mjs`、`stream.mjs`、`catalog.mjs`、`standalone.mjs`：锚定 `switch_line_path` 为 `id`+`index` 并携带 `fallback_*` 参数、兼容分类 `'其他'`、限制 `exclude` 长度 `<= 400`、修复 `max_height` 早退与失败线路二次拉取、容错畸形 M3U8 URI、增加 16 MiB/60 条缓存与并发去重、非阻塞启动探测并对 `TRACE`/`TRACK`/`CONNECT` 返回 `405`。
+- 播放器与周边模块：统一 `PlayerUrlUtils`（支持编码后的 `/proxy/...m3u8`），对齐会话 Cookie 预加载与全局 `401` 重认证（避免 `#player-loading` 卡死），修复 `goBack()` 开放重定向、`switchToResource` 参数编码、弹幕芒果窗口节流、fMP4 分片 `#EXT-X-MAP` 过滤与下载、WebGL 资源释放及 `cast-receiver` 地址校验。
+- 网页端与清理：修复豆瓣自定义标签 DOM XSS 与导入清洗；新增设置页「退出登录」按钮；将 `window.__ENV__` 移至 `<head>` 并全部启用 `<script defer>`；移除已废弃的 `js/proxy-auth.js` 与 `js/sha256.js`；清理无效 CSS 与动态 HTML 预缓存。
+
+### Android、CI、运维脚本与依赖
+
+- Android `MainActivity` 在 `onPause`/`onDestroy` 安全调用 `CookieManager.flush()`，抽出纯 Java URL 辅助函数并新增 `MainActivityUrlTest`（`versionCode` `5` / `versionName` `'1.2.0'`）；`.github/workflows/ci.yml` 增加 `android-test` 任务。
+- 加固 `scripts/{smoke-experience,smoke-quick-play}.mjs`（真实会话 Cookie 登录）、`libretv-update.sh`（去掉 `/tmp` 锁回退、回滚后执行健康检查）、`deploy-vps.sh`（移除重复 `HOST`/`PORT` 行并保留 `STEALTH_MODE`/`SESSION_SECRET`）、`deploy-api.sh`（安全转义临时目录）及 `install-api.sh`（`0.0.0.0`/`::` 自检回环地址）。
+- 通过 `npm audit fix` 升级 `postcss-selector-parser` 至 `6.1.6`（`npm audit` 零漏洞）。
+
 ## 1.7.1 - 2026-12-28
 
 ### 修复

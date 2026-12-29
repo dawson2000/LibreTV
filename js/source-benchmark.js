@@ -14,9 +14,11 @@
     const PLAYABLE = /^https?:\/\/[^#$\s]+?\.(?:m3u8|mp4)(?:[?#].*)?$/i;
 
     const read = (key, fallback) => {
+        if (window.SourceUtils?.readJson) return window.SourceUtils.readJson(key, fallback);
         try { return JSON.parse(localStorage.getItem(key) || 'null') ?? fallback; } catch { return fallback; }
     };
     const write = (key, value) => {
+        if (window.SourceUtils?.writeJson) return window.SourceUtils.writeJson(key, value);
         try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage full or blocked */ }
     };
     const sites = () => window.API_SITES || {};
@@ -174,18 +176,17 @@
     // ---- 应用与撤销 ----
 
     function currentSelected() {
+        if (window.SourceUtils?.getSelectedSourceIds) return window.SourceUtils.getSelectedSourceIds(window.DEFAULT_SELECTED_APIS || []);
         const saved = read('selectedAPIs', null);
         return Array.isArray(saved) ? saved : [...(window.DEFAULT_SELECTED_APIS || [])];
     }
 
     function applySelection(ids) {
-        const normalized = [...new Set(Array.from(ids || []))];
-        if (typeof window.setSelectedApiIds === 'function') {
-            window.setSelectedApiIds(normalized);
+        if (window.SourceUtils?.setSelectedSourceIds) {
+            window.SourceUtils.setSelectedSourceIds(ids);
             return;
         }
-        write('selectedAPIs', normalized);
-        try { if (typeof selectedAPIs !== 'undefined' && Array.isArray(selectedAPIs)) selectedAPIs = [...normalized]; } catch { /* app.js not loaded */ }
+        write('selectedAPIs', [...new Set(Array.from(ids || []))]);
     }
 
     function nameOf(id) {
@@ -198,11 +199,19 @@
         return `可用 · 搜索 ${(result.searchMs / 1000).toFixed(1)} 秒`;
     }
 
+    function isAuthBlocked() {
+        return Boolean(
+            window.isPasswordRequired?.()
+            || (window.isPasswordProtected?.() && !window.isPasswordVerified?.())
+        );
+    }
+
     let running = null;
 
     // mode: manual（设置里的按钮）/ first-run（第一次使用，后台）/ weekly（每周复测，只换明显变慢的）
     async function optimize({ mode = 'manual', onProgress } = {}) {
         if (running) return running;
+        if (isAuthBlocked()) return { selected: currentSelected(), added: [], removed: [], changed: false, results: {}, light: savingData() };
         running = (async () => {
             const before = currentSelected();
             const { results, light } = await benchmark({ onProgress });
@@ -309,7 +318,7 @@
         if (!document.getElementById('apiCheckboxes')) return;
         setTimeout(() => {
             if (navigator.onLine === false) return;
-            if (window.isPasswordProtected?.() && !window.isPasswordVerified?.()) return;
+            if (isAuthBlocked()) return;
             const store = read(STORE_KEY, null);
             if (!store?.at) void optimize({ mode: 'first-run' }).catch(error => console.warn('自动优选失败:', error));
             else if (Date.now() - store.at > WEEK_MS) void optimize({ mode: 'weekly' }).catch(error => console.warn('每周测速失败:', error));

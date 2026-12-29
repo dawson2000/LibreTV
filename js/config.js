@@ -1,4 +1,9 @@
 // 全局常量配置
+// 保存原始 js-sha256 实现，避免后续被 password.js 的全局 sha256 声明覆盖
+if (typeof window !== 'undefined' && typeof window._jsSha256 !== 'function' && typeof window.sha256 === 'function') {
+    window._jsSha256 = window.sha256;
+}
+
 const PROXY_URL = '/proxy/';    // 适用于 Cloudflare Pages、Node 和 Docker 部署
 // const HOPLAYER_URL = 'https://hoplayer.com/index.html';
 const SEARCH_HISTORY_KEY = 'videoSearchHistory';
@@ -17,7 +22,7 @@ const SITE_CONFIG = {
     url: '',
     description: '免费在线视频搜索与观看平台',
     logo: 'image/logo.png',
-    version: '1.7.1'
+    version: '1.8.0'
 };
 
 const DEFAULT_SELECTED_APIS = ['ysgc', 'ffzy', 'bfzy', 'jszy', 'wujin'];
@@ -87,10 +92,7 @@ async function setImageProxyFallback(img, originalUrl, fallbackText = '无封面
     img.dataset.proxyFallbackTried = 'true';
 
     try {
-        const proxyUrl = PROXY_URL + encodeURIComponent(normalizedUrl);
-        img.src = window.ProxyAuth?.addAuthToProxyUrl
-            ? await window.ProxyAuth.addAuthToProxyUrl(proxyUrl)
-            : proxyUrl;
+        img.src = PROXY_URL + encodeURIComponent(normalizedUrl);
     } catch (error) {
         console.warn('图片代理回退失败:', normalizedUrl, error);
         setImagePlaceholder(img, fallbackText);
@@ -116,6 +118,78 @@ function extendAPISites(newSites) {
     Object.assign(API_SITES, newSites);
 }
 
+const PLAYABLE_MEDIA_URL_PATTERN = /^https?:\/\/.+\.(m3u8|mp4|webm|mov|m4v|ts)(\?.*)?$/i;
+
+function readJsonStorage(key, fallback) {
+    try {
+        const raw = localStorage.getItem(key);
+        return raw ? JSON.parse(raw) : fallback;
+    } catch {
+        return fallback;
+    }
+}
+
+function writeJsonStorage(key, value) {
+    try {
+        localStorage.setItem(key, JSON.stringify(value));
+    } catch {
+        // 忽略存储不可用或空间已满场景
+    }
+}
+
+function getSelectedSourceIds(fallback = DEFAULT_SELECTED_APIS) {
+    const saved = readJsonStorage('selectedAPIs', null);
+    return Array.isArray(saved) ? saved : [...(fallback || [])];
+}
+
+function setSelectedSourceIds(sourceIds) {
+    const normalized = [...new Set(Array.from(sourceIds || []))];
+    if (typeof window !== 'undefined' && typeof window.setSelectedApiIds === 'function') {
+        window.setSelectedApiIds(normalized);
+        return true;
+    }
+    writeJsonStorage('selectedAPIs', normalized);
+    try {
+        if (typeof selectedAPIs !== 'undefined' && Array.isArray(selectedAPIs)) {
+            selectedAPIs = [...normalized];
+        }
+    } catch {
+        // selectedAPIs 仅在加载了 app.js 的页面中存在
+    }
+    return false;
+}
+
+async function mapWithConcurrency(items, limit, mapper, onResult) {
+    const list = Array.from(items || []);
+    if (list.length === 0) return [];
+
+    const workerCount = Math.min(Math.max(1, Number(limit) || 1), list.length);
+    const results = new Array(list.length);
+    let nextIndex = 0;
+
+    async function runWorker() {
+        while (nextIndex < list.length) {
+            const index = nextIndex;
+            nextIndex += 1;
+            const result = await mapper(list[index], index);
+            results[index] = result;
+            onResult?.(result, index, results.filter(Boolean));
+        }
+    }
+
+    await Promise.all(Array.from({ length: workerCount }, runWorker));
+    return results;
+}
+
+const SourceUtils = {
+    readJson: readJsonStorage,
+    writeJson: writeJsonStorage,
+    getSelectedSourceIds,
+    setSelectedSourceIds,
+    mapWithConcurrency,
+    isPlayableMediaUrl: url => PLAYABLE_MEDIA_URL_PATTERN.test(String(url || '').trim())
+};
+
 // 暴露到全局
 window.API_SITES = API_SITES;
 window.extendAPISites = extendAPISites;
@@ -130,6 +204,7 @@ window.normalizeImageUrl = normalizeImageUrl;
 window.setImageProxyFallback = setImageProxyFallback;
 window.setImagePlaceholder = setImagePlaceholder;
 window.getCustomApiInfo = getCustomApiInfo;
+window.SourceUtils = SourceUtils;
 
 
 // 抽象API请求配置

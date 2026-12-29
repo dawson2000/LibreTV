@@ -42,14 +42,6 @@ const YELLOW_TITLE_KEYWORDS = [
     '抖阴', '国产自拍', '无码流出', '色情片', '情色片', '福利视频', '福利片', '伦理片', '三级片', '美女主播', '私拍'
 ];
 
-const SEARCH_TITLE_FIELDS = [
-    'vod_name',
-    'vod_sub',
-    'vod_en',
-    'title',
-    'name'
-];
-
 function isYellowContentFilterEnabled() {
     return localStorage.getItem('yellowFilterEnabled') === 'true';
 }
@@ -79,41 +71,6 @@ function shouldShowAdultRecommendTag() {
 
 function normalizeFilterText(value) {
     return String(value || '').toLowerCase();
-}
-
-function normalizeSearchText(value) {
-    return String(value || '').toLowerCase().replace(/\s+/g, '');
-}
-
-function getSearchTitleTexts(item) {
-    return SEARCH_TITLE_FIELDS
-        .map(field => normalizeSearchText(item?.[field]))
-        .filter(Boolean);
-}
-
-function doesResultMatchQuery(item, query) {
-    const compactQuery = normalizeSearchText(query);
-    if (!compactQuery) return true;
-
-    const titleTexts = getSearchTitleTexts(item);
-    if (titleTexts.some(text => text.includes(compactQuery))) {
-        return true;
-    }
-
-    const queryTerms = String(query || '')
-        .toLowerCase()
-        .split(/\s+/)
-        .map(normalizeSearchText)
-        .filter(Boolean);
-
-    return queryTerms.length > 1 && queryTerms.every(term =>
-        titleTexts.some(text => text.includes(term))
-    );
-}
-
-function filterResultsByQuery(results, query) {
-    const list = Array.isArray(results) ? results : [];
-    return list.filter(item => doesResultMatchQuery(item, query));
 }
 
 function matchesYellowContent(item) {
@@ -345,7 +302,7 @@ function addAdultAPI() {
                        class="form-checkbox h-3 w-3 text-blue-600 bg-[#222] border border-[#333] api-adult" 
                        ${checked ? 'checked' : ''} 
                        data-api="${apiKey}">
-                <label for="api_${apiKey}" class="ml-1 text-xs text-pink-400 truncate">${api.name}</label>
+                <label for="api_${apiKey}" class="ml-1 text-xs text-pink-400 truncate">${escapeHtmlAttr(api.name || '')}</label>
             `;
             adultdiv.appendChild(checkbox);
 
@@ -674,22 +631,6 @@ function removeCustomApi(index) {
     showToast('已移除自定义API: ' + apiName, 'info');
 }
 
-function toggleSettings(e) {
-    const settingsPanel = document.getElementById('settingsPanel');
-    if (!settingsPanel) return;
-
-    if (settingsPanel.classList.contains('show')) {
-        settingsPanel.classList.remove('show');
-    } else {
-        settingsPanel.classList.add('show');
-    }
-
-    if (e) {
-        e.preventDefault();
-        e.stopPropagation();
-    }
-}
-
 // 设置事件监听器
 function setupEventListeners() {
     // 回车搜索
@@ -797,15 +738,6 @@ function resetSearchArea() {
     } catch (e) {
         console.error('更新浏览器历史失败:', e);
     }
-}
-
-// 获取自定义API信息
-function getCustomApiInfo(customApiIndex) {
-    const index = parseInt(customApiIndex);
-    if (isNaN(index) || index < 0 || index >= customAPIs.length) {
-        return null;
-    }
-    return customAPIs[index];
 }
 
 // 搜索功能 - 修改为支持多选API和多页结果
@@ -995,11 +927,7 @@ function renderSearchResults(query, groups, completed, total) {
         // 添加XSS保护，使用textContent和属性转义
         const safeResults = entries.map(({ group, index: resultIndex, rating }) => {
             const item = group[0];
-            const safeId = item.vod_id ? item.vod_id.toString().replace(/[^\w-]/g, '') : '';
-            const safeName = (item.vod_name || '').toString()
-                .replace(/</g, '&lt;')
-                .replace(/>/g, '&gt;')
-                .replace(/"/g, '&quot;');
+            const safeName = escapeHtmlAttr(item.vod_name || '');
             const resultTypeLabel = getResultTypeLabel(item);
             const safeTypeLabel = escapeHtmlAttr(resultTypeLabel);
             const resultTypeClass = getResultTypeLabelClass(item);
@@ -1012,7 +940,7 @@ function renderSearchResults(query, groups, completed, total) {
 
             // 添加API URL属性，用于详情获取
             const apiUrlAttr = item.api_url ?
-                `data-api-url="${item.api_url.replace(/"/g, '&quot;')}"` : '';
+                `data-api-url="${escapeHtmlAttr(item.api_url)}"` : '';
 
             // 修改为水平卡片布局，图片在左侧，文本在右侧，并优化样式
             const hasCover = Boolean(coverUrl);
@@ -1325,12 +1253,17 @@ function htmlToPlainText(html) {
 
 // 显示详情 - 修改为支持自定义API
 async function showDetails(id, vod_name, sourceCode) {
-    // 密码保护校验
-    if (window.isPasswordProtected && window.isPasswordVerified) {
-        if (window.isPasswordProtected() && !window.isPasswordVerified()) {
-            showPasswordModal && showPasswordModal();
+    // 强化的密码保护校验
+    try {
+        if (window.ensurePasswordProtection) {
+            window.ensurePasswordProtection();
+        } else if (window.isPasswordProtected?.() && !window.isPasswordVerified?.()) {
+            showPasswordModal?.();
             return;
         }
+    } catch (error) {
+        console.warn('Password protection check failed:', error.message);
+        return;
     }
     if (!id) {
         showToast('视频ID无效', 'error');
@@ -1432,12 +1365,17 @@ async function showDetails(id, vod_name, sourceCode) {
 
 // 播放视频：直接跳转到 player.html，避免 watch.html 中间跳转延迟
 function playVideo(url, vod_name, sourceCode, episodeIndex = 0, vodId = '') {
-    // 密码保护校验
-    if (window.isPasswordProtected && window.isPasswordVerified) {
-        if (window.isPasswordProtected() && !window.isPasswordVerified()) {
-            showPasswordModal && showPasswordModal();
+    // 强化的密码保护校验
+    try {
+        if (window.ensurePasswordProtection) {
+            window.ensurePasswordProtection();
+        } else if (window.isPasswordProtected?.() && !window.isPasswordVerified?.()) {
+            showPasswordModal?.();
             return;
         }
+    } catch (error) {
+        console.warn('Password protection check failed:', error.message);
+        return;
     }
 
     // 获取当前路径作为返回页面
@@ -1514,30 +1452,6 @@ function closeVideoPlayer(home = false) {
         // 刷新主页
         window.location.href = '/'
     }
-}
-
-// 播放上一集
-function playPreviousEpisode(sourceCode) {
-    if (currentEpisodeIndex > 0) {
-        const prevIndex = currentEpisodeIndex - 1;
-        const prevUrl = currentEpisodes[prevIndex];
-        playVideo(prevUrl, currentVideoTitle, sourceCode, prevIndex);
-    }
-}
-
-// 播放下一集
-function playNextEpisode(sourceCode) {
-    if (currentEpisodeIndex < currentEpisodes.length - 1) {
-        const nextIndex = currentEpisodeIndex + 1;
-        const nextUrl = currentEpisodes[nextIndex];
-        playVideo(nextUrl, currentVideoTitle, sourceCode, nextIndex);
-    }
-}
-
-// 处理播放器加载错误
-function handlePlayerError() {
-    hideLoading();
-    showToast('视频播放加载失败，请尝试其他视频源', 'error');
 }
 
 // 辅助函数用于渲染剧集按钮（使用当前的排序状态）
@@ -1749,8 +1663,6 @@ function saveStringAsFile(content, fileName) {
 window.getSearchableApiIds = getSearchableApiIds;
 window.getSelectedAdultApiIds = getSelectedAdultApiIds;
 window.shouldShowAdultRecommendTag = shouldShowAdultRecommendTag;
-window.doesResultMatchQuery = doesResultMatchQuery;
-window.filterResultsByQuery = filterResultsByQuery;
 window.filterYellowContentResults = filterYellowContentResults;
 window.matchesYellowContent = matchesYellowContent;
 window.getResultTypeLabel = getResultTypeLabel;

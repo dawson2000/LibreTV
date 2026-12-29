@@ -51,6 +51,9 @@
         const cached = readPosterCache()[id];
         if (cached) return Promise.resolve(cached);
         if (!posterRequests.has(id)) {
+            if (posterRequests.size >= POSTER_CACHE_LIMIT) {
+                posterRequests.delete(posterRequests.keys().next().value);
+            }
             posterRequests.set(id, new Promise(resolve => {
                 posterQueue.push(async () => {
                     let url = '';
@@ -62,6 +65,8 @@
                         } catch { /* wrong subject type or blocked: try the other one */ }
                     }
                     if (url) writePosterCache(id, url);
+                    // Remove settled entry so transient failures can retry and map stays bounded.
+                    posterRequests.delete(id);
                     resolve(url);
                 });
                 runPosterQueue();
@@ -90,8 +95,7 @@
             }
             if (stage === 'douban' && doubanUrl) {
                 stage = 'proxy';
-                const proxied = PROXY_URL + encodeURIComponent(doubanUrl);
-                image.src = window.ProxyAuth?.addAuthToProxyUrl ? await window.ProxyAuth.addAuthToProxyUrl(proxied) : proxied;
+                image.src = PROXY_URL + encodeURIComponent(doubanUrl);
                 return;
             }
             image.onerror = null;
@@ -350,14 +354,25 @@
     }
 
     // Found once per title, so a later source switch (whose source may lack the ID) shows the same list.
+    const KNOWN_TITLES_LIMIT = 200;
     const knownTitles = new Map();
+
+    function rememberKnownTitle(key, value) {
+        knownTitles.delete(key);
+        knownTitles.set(key, value);
+        while (knownTitles.size > KNOWN_TITLES_LIMIT) {
+            knownTitles.delete(knownTitles.keys().next().value);
+        }
+    }
 
     async function findRelated(current, info, franchiseSearch, signal) {
         const titleKey = `${normalizeTitle(current.title)}|${current.year}`;
-        const found = current.doubanId ? { doubanId: current.doubanId, kind: current.kind } : knownTitles.get(titleKey) || await franchiseSearch.catch(() => ({}));
+        const cachedTitle = knownTitles.get(titleKey);
+        if (cachedTitle) rememberKnownTitle(titleKey, cachedTitle);
+        const found = current.doubanId ? { doubanId: current.doubanId, kind: current.kind } : cachedTitle || await franchiseSearch.catch(() => ({}));
         const id = found.doubanId || 0;
         const kind = current.kind || found.kind || '';
-        if (id) knownTitles.set(titleKey, { doubanId: id, kind });
+        if (id) rememberKnownTitle(titleKey, { doubanId: id, kind });
         if (id) {
             const items = relatedList(await doubanSimilar(id, kind, signal), { ...current, kind, doubanId: id });
             if (items.length) return { items, title: '相似推荐', note: '看过的人也喜欢' };
@@ -401,11 +416,13 @@
         relatedTarget.textContent = '正在查找相似作品…';
         franchiseSection.hidden = true;
         activeRequest = (async () => {
+            await window.waitForPasswordReady?.();
             let detail = window.QuickPlay?.currentDetail?.();
             if (!detail && source && id) {
                 try {
                     const response = await fetch(`/api/detail?id=${encodeURIComponent(id)}${window.getDetailApiParamsForSource(source)}`, {signal});
-                    if (response.ok) detail = await response.json();
+                    if (response.status === 401) window.handleAuthExpired?.();
+                    else if (response.ok) detail = await response.json();
                 } catch { /* Direct links still show title and broad recommendations. */ }
             }
             const info = detail?.videoInfo || {};

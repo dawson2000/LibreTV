@@ -26,6 +26,7 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
+import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -43,7 +44,10 @@ import android.widget.TextView;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -160,19 +164,30 @@ public class MainActivity extends Activity {
     static String normalizeSiteUrl(String raw) {
         String value = raw == null ? "" : raw.trim();
         if (value.isEmpty() || value.contains(" ")) return null;
-        if (!value.matches("(?i)^https?://.*")) value = "https://" + value;
-        Uri uri = Uri.parse(value);
+        if (value.matches("(?i)^[a-z][a-z0-9+.-]*://.*")) {
+            if (!value.matches("(?i)^https?://.*")) return null;
+        } else {
+            value = "https://" + value;
+        }
+        URI uri;
+        try {
+            uri = new URI(value);
+        } catch (URISyntaxException e) {
+            return null;
+        }
         String scheme = uri.getScheme();
         String host = uri.getHost();
         if (scheme == null || host == null || (!host.contains(".") && !"localhost".equalsIgnoreCase(host))) return null;
-        scheme = scheme.toLowerCase(java.util.Locale.ROOT);
-        host = host.toLowerCase(java.util.Locale.ROOT);
+        scheme = scheme.toLowerCase(Locale.ROOT);
+        if (!"http".equals(scheme) && !"https".equals(scheme)) return null;
+        host = host.toLowerCase(Locale.ROOT);
         int rawPort = uri.getPort();
+        if (rawPort > 65535) return null;
         boolean isDefaultPort = (rawPort <= 0)
                 || ("http".equals(scheme) && rawPort == 80)
                 || ("https".equals(scheme) && rawPort == 443);
         String port = isDefaultPort ? "" : ":" + rawPort;
-        String path = uri.getEncodedPath();
+        String path = uri.getRawPath();
         if (path == null || path.isEmpty()) {
             path = "/";
         } else {
@@ -229,24 +244,39 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static int effectivePort(Uri uri) {
-        if (uri.getPort() > 0) return uri.getPort();
-        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(java.util.Locale.ROOT);
+    static int effectivePort(URI uri) {
+        if (uri == null) return -1;
+        int port = uri.getPort();
+        if (port > 0) return port;
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
         if ("https".equals(scheme)) return 443;
         if ("http".equals(scheme)) return 80;
         return -1;
     }
 
+    static boolean isSameSite(String baseUrl, String targetUrl) {
+        if (baseUrl == null || targetUrl == null) return false;
+        try {
+            URI site = new URI(baseUrl);
+            URI target = new URI(targetUrl);
+            String scheme = target.getScheme();
+            String siteScheme = site.getScheme();
+            String host = target.getHost();
+            String siteHost = site.getHost();
+            if (scheme == null || siteScheme == null || host == null || siteHost == null) return false;
+            int targetPort = effectivePort(target);
+            int sitePort = effectivePort(site);
+            return targetPort > 0
+                    && targetPort == sitePort
+                    && scheme.equalsIgnoreCase(siteScheme)
+                    && host.equalsIgnoreCase(siteHost);
+        } catch (URISyntaxException e) {
+            return false;
+        }
+    }
+
     private boolean isSameSite(Uri uri) {
-        Uri site = Uri.parse(siteUrl);
-        String scheme = uri.getScheme();
-        String siteScheme = site.getScheme();
-        String host = uri.getHost();
-        String siteHost = site.getHost();
-        if (scheme == null || siteScheme == null || host == null || siteHost == null) return false;
-        return scheme.equalsIgnoreCase(siteScheme)
-                && host.equalsIgnoreCase(siteHost)
-                && effectivePort(uri) == effectivePort(site);
+        return uri != null && isSameSite(siteUrl, uri.toString());
     }
 
     private final class SiteClient extends WebViewClient {
@@ -388,8 +418,22 @@ public class MainActivity extends Activity {
         return super.onKeyDown(keyCode, event);
     }
 
+    private void flushCookies() {
+        try {
+            CookieManager.getInstance().flush();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        flushCookies();
+        super.onPause();
+    }
+
     @Override
     protected void onDestroy() {
+        flushCookies();
         worker.shutdownNow();
         if (webView != null) webView.destroy();
         super.onDestroy();
