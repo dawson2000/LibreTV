@@ -241,18 +241,36 @@ void main() {
         const shader = gl.createShader(type);
         gl.shaderSource(shader, source);
         gl.compileShader(shader);
-        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) || '着色器编译失败');
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+            const message = gl.getShaderInfoLog(shader) || '着色器编译失败';
+            gl.deleteShader(shader);
+            throw new Error(message);
+        }
         return shader;
     }
 
     function program(gl, fragment) {
         const result = gl.createProgram();
-        gl.attachShader(result, compile(gl, gl.VERTEX_SHADER, VERTEX));
-        gl.attachShader(result, compile(gl, gl.FRAGMENT_SHADER, fragment));
-        gl.bindAttribLocation(result, 0, 'position');
-        gl.linkProgram(result);
-        if (!gl.getProgramParameter(result, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(result) || '着色器链接失败');
-        return result;
+        let vs = null;
+        let fs = null;
+        try {
+            vs = compile(gl, gl.VERTEX_SHADER, VERTEX);
+            fs = compile(gl, gl.FRAGMENT_SHADER, fragment);
+            gl.attachShader(result, vs);
+            gl.attachShader(result, fs);
+            gl.bindAttribLocation(result, 0, 'position');
+            gl.linkProgram(result);
+            if (!gl.getProgramParameter(result, gl.LINK_STATUS)) {
+                throw new Error(gl.getProgramInfoLog(result) || '着色器链接失败');
+            }
+            return result;
+        } catch (error) {
+            gl.deleteProgram(result);
+            throw error;
+        } finally {
+            if (vs) gl.deleteShader(vs);
+            if (fs) gl.deleteShader(fs);
+        }
     }
 
     function texture(gl, filter) {
@@ -281,6 +299,8 @@ void main() {
         let easu = null;
         let rcas = null;
         let restore = null;
+        let uniforms = null;
+        const statsPixels = new Uint8Array(STATS_SIZE.width * STATS_SIZE.height * 4);
         let sourceTexture = null;
         let restoreTexture = null;
         let statsTexture = null;
@@ -302,31 +322,72 @@ void main() {
 
         function setup() {
             if (gl) return true;
-            gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: false, preserveDrawingBuffer: false, powerPreference: 'high-performance' });
-            if (!gl) return false;
-            easu = program(gl, EASU);
-            rcas = program(gl, RCAS);
-            restore = program(gl, RESTORE);
-            const buffer = gl.createBuffer();
-            gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-            gl.enableVertexAttribArray(0);
-            gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-            sourceTexture = texture(gl, gl.LINEAR);
-            middleTexture = texture(gl, gl.NEAREST);
-            restoreTexture = texture(gl, gl.LINEAR);
-            statsTexture = texture(gl, gl.NEAREST);
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, STATS_SIZE.width, STATS_SIZE.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-            framebuffer = gl.createFramebuffer();
-            // A lost context (GPU reset, Android reclaiming it in the background) would leave the
-            // video hidden behind a dead canvas: fall back to the plain picture.
-            canvas.addEventListener('webglcontextlost', event => {
-                event.preventDefault();
-                stop();
+            const context = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: false, preserveDrawingBuffer: false, powerPreference: 'high-performance' });
+            if (!context) return false;
+            try {
+                gl = context;
+                easu = program(gl, EASU);
+                rcas = program(gl, RCAS);
+                restore = program(gl, RESTORE);
+                uniforms = {
+                    restore: {
+                        source: gl.getUniformLocation(restore, 'source'),
+                        levels: gl.getUniformLocation(restore, 'levels'),
+                        saturation: gl.getUniformLocation(restore, 'saturation')
+                    },
+                    easu: {
+                        source: gl.getUniformLocation(easu, 'source'),
+                        sourceSize: gl.getUniformLocation(easu, 'sourceSize'),
+                        outputSize: gl.getUniformLocation(easu, 'outputSize'),
+                        upscale: gl.getUniformLocation(easu, 'upscale')
+                    },
+                    rcas: {
+                        source: gl.getUniformLocation(rcas, 'source'),
+                        sharpness: gl.getUniformLocation(rcas, 'sharpness')
+                    }
+                };
+                const buffer = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+                gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+                gl.enableVertexAttribArray(0);
+                gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+                sourceTexture = texture(gl, gl.LINEAR);
+                middleTexture = texture(gl, gl.NEAREST);
+                restoreTexture = texture(gl, gl.LINEAR);
+                statsTexture = texture(gl, gl.NEAREST);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, STATS_SIZE.width, STATS_SIZE.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+                framebuffer = gl.createFramebuffer();
+                // A lost context (GPU reset, Android reclaiming it in the background) would leave the
+                // video hidden behind a dead canvas: fall back to the plain picture.
+                canvas.addEventListener('webglcontextlost', event => {
+                    event.preventDefault();
+                    stop();
+                    gl = null;
+                    uniforms = null;
+                    onContextLost();
+                }, { once: true });
+                return true;
+            } catch (error) {
+                if (easu) context.deleteProgram(easu);
+                if (rcas) context.deleteProgram(rcas);
+                if (restore) context.deleteProgram(restore);
+                if (sourceTexture) context.deleteTexture(sourceTexture);
+                if (middleTexture) context.deleteTexture(middleTexture);
+                if (restoreTexture) context.deleteTexture(restoreTexture);
+                if (statsTexture) context.deleteTexture(statsTexture);
+                if (framebuffer) context.deleteFramebuffer(framebuffer);
                 gl = null;
-                onContextLost();
-            }, { once: true });
-            return true;
+                easu = null;
+                rcas = null;
+                restore = null;
+                uniforms = null;
+                sourceTexture = null;
+                middleTexture = null;
+                restoreTexture = null;
+                statsTexture = null;
+                framebuffer = null;
+                throw error;
+            }
         }
 
         function layout() {
@@ -345,7 +406,7 @@ void main() {
         }
 
         function render() {
-            if (!gl || mode === 'off' || video.readyState < 2 || !layout()) return;
+            if (!gl || !uniforms || mode === 'off' || video.readyState < 2 || !layout()) return;
             const width = video.videoWidth;
             const height = video.videoHeight;
             gl.bindTexture(gl.TEXTURE_2D, sourceTexture);
@@ -371,9 +432,9 @@ void main() {
                 gl.useProgram(restore);
                 gl.activeTexture(gl.TEXTURE0);
                 gl.bindTexture(gl.TEXTURE_2D, sourceTexture);
-                gl.uniform1i(gl.getUniformLocation(restore, 'source'), 0);
-                gl.uniform2f(gl.getUniformLocation(restore, 'levels'), levels.lo, levels.hi);
-                gl.uniform1f(gl.getUniformLocation(restore, 'saturation'), 1.1);
+                gl.uniform1i(uniforms.restore.source, 0);
+                gl.uniform2f(uniforms.restore.levels, levels.lo, levels.hi);
+                gl.uniform1f(uniforms.restore.saturation, 1.1);
                 gl.drawArrays(gl.TRIANGLES, 0, 3);
                 input = restoreTexture;
             }
@@ -384,17 +445,17 @@ void main() {
             gl.useProgram(easu);
             gl.activeTexture(gl.TEXTURE0);
             gl.bindTexture(gl.TEXTURE_2D, input);
-            gl.uniform1i(gl.getUniformLocation(easu, 'source'), 0);
-            gl.uniform2f(gl.getUniformLocation(easu, 'sourceSize'), width, height);
-            gl.uniform2f(gl.getUniformLocation(easu, 'outputSize'), size.width, size.height);
-            gl.uniform1i(gl.getUniformLocation(easu, 'upscale'), size.width > width || size.height > height ? 1 : 0);
+            gl.uniform1i(uniforms.easu.source, 0);
+            gl.uniform2f(uniforms.easu.sourceSize, width, height);
+            gl.uniform2f(uniforms.easu.outputSize, size.width, size.height);
+            gl.uniform1i(uniforms.easu.upscale, size.width > width || size.height > height ? 1 : 0);
             gl.drawArrays(gl.TRIANGLES, 0, 3);
             // Pass 2: RCAS to the canvas.
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
             gl.useProgram(rcas);
             gl.bindTexture(gl.TEXTURE_2D, middleTexture);
-            gl.uniform1i(gl.getUniformLocation(rcas, 'source'), 0);
-            gl.uniform1f(gl.getUniformLocation(rcas, 'sharpness'), MODES[mode].sharpness);
+            gl.uniform1i(uniforms.rcas.source, 0);
+            gl.uniform1f(uniforms.rcas.sharpness, MODES[mode].sharpness);
             gl.drawArrays(gl.TRIANGLES, 0, 3);
             // Follow the brightness gesture of the mobile fullscreen layer.
             if (canvas.style.filter !== video.style.filter) canvas.style.filter = video.style.filter;
@@ -412,14 +473,13 @@ void main() {
             gl.useProgram(easu);
             gl.activeTexture(gl.TEXTURE0);
             gl.bindTexture(gl.TEXTURE_2D, sourceTexture);
-            gl.uniform1i(gl.getUniformLocation(easu, 'source'), 0);
-            gl.uniform2f(gl.getUniformLocation(easu, 'sourceSize'), width, height);
-            gl.uniform2f(gl.getUniformLocation(easu, 'outputSize'), STATS_SIZE.width, STATS_SIZE.height);
-            gl.uniform1i(gl.getUniformLocation(easu, 'upscale'), 0);
+            gl.uniform1i(uniforms.easu.source, 0);
+            gl.uniform2f(uniforms.easu.sourceSize, width, height);
+            gl.uniform2f(uniforms.easu.outputSize, STATS_SIZE.width, STATS_SIZE.height);
+            gl.uniform1i(uniforms.easu.upscale, 0);
             gl.drawArrays(gl.TRIANGLES, 0, 3);
-            const pixels = new Uint8Array(STATS_SIZE.width * STATS_SIZE.height * 4);
-            gl.readPixels(0, 0, STATS_SIZE.width, STATS_SIZE.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-            levels = blendLevels(levels, computeLevels(pixels));
+            gl.readPixels(0, 0, STATS_SIZE.width, STATS_SIZE.height, gl.RGBA, gl.UNSIGNED_BYTE, statsPixels);
+            levels = blendLevels(levels, computeLevels(statsPixels));
         }
 
         function loop() {

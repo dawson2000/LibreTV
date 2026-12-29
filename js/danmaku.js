@@ -8,8 +8,22 @@
     const SITE_ORDER = ['qq', 'qiyi', 'imgo'];
     const CATEGORY = { 1: 'movie', 2: 'tv', 3: 'variety', 4: 'anime' };
     const CONCURRENCY = 8;
+    const MGTV_CONCURRENCY = 3;
+    const MGTV_WINDOW_BEFORE_MINUTES = 2;
+    const MGTV_WINDOW_MINUTES = 12;
+    const MGTV_LAZY_STEP_MINUTES = 6;
+    const MGTV_LIST_CACHE_LIMIT = 20;
+    const SEARCH_CACHE_LIMIT = 50;
     const MAX_TEXT = 40;
     const ENOUGH = 100; // comments that make a platform worth stopping at
+
+    function setBounded(map, key, value, limit) {
+        map.delete(key);
+        map.set(key, value);
+        while (map.size > limit) {
+            map.delete(map.keys().next().value);
+        }
+    }
 
     const normalize = value => String(value || '').normalize('NFKC').toLowerCase()
         .replace(/<[^>]+>/g, '').replace(/[\s·・:：,，.。!！?？'"“”‘’《》「」【】()（）\-—_]+/g, '');
@@ -139,15 +153,20 @@
     const mgtvLists = new Map();
     async function mgtvEpisodes(cid, vid, signal) {
         const key = `${cid}`;
-        if (mgtvLists.has(key)) return mgtvLists.get(key);
+        if (mgtvLists.has(key)) {
+            const cached = mgtvLists.get(key);
+            setBounded(mgtvLists, key, cached, MGTV_LIST_CACHE_LIMIT);
+            return cached;
+        }
         const headers = API_CONFIG.search.headers;
         const list = await window.fetchVodApiJson(`https://pcweb.api.mgtv.com/episode/list?video_id=${vid}&page=1&size=50`, headers, signal);
         const items = Array.isArray(list?.data?.list) ? list.data.list : [];
         const dates = new Map();
         const months = (await window.fetchVodApiJson(`https://pcweb.api.mgtv.com/variety/showlist?collection_id=${cid}&month=&page=1`, headers, signal).catch(() => null))?.data;
         const monthIds = (months?.tab_m || []).map(item => item.m).filter(Boolean).slice(0, 12);
-        const pages = [months, ...await Promise.all(monthIds.map(month => window.fetchVodApiJson(
-            `https://pcweb.api.mgtv.com/variety/showlist?collection_id=${cid}&month=${month}&page=1`, headers, signal).then(r => r?.data).catch(() => null)))];
+        const monthPages = await pool(monthIds.map(month => () => window.fetchVodApiJson(
+            `https://pcweb.api.mgtv.com/variety/showlist?collection_id=${cid}&month=${month}&page=1`, headers, signal).then(r => r?.data).catch(() => null)), MGTV_CONCURRENCY, signal);
+        const pages = [months, ...monthPages];
         for (const page of pages) for (const item of page?.list || []) {
             if (/^\d{4}-\d{2}-\d{2}$/.test(item.t2 || '')) dates.set(String(item.video_id), item.t2.replace(/-/g, ''));
         }
@@ -161,7 +180,7 @@
             const [minutes, secs] = String(item.time || '').split(':').map(Number);
             return { features, order, vid: String(item.video_id), name: short, seconds: minutes * 60 + (secs || 0) || 0, intact: String(item.isIntact) === '1' };
         });
-        mgtvLists.set(key, episodes);
+        if (episodes.length) setBounded(mgtvLists, key, episodes, MGTV_LIST_CACHE_LIMIT);
         return episodes;
     }
 
@@ -350,15 +369,37 @@
         return pages.flat().filter(Boolean);
     }
 
-    async function loadMgtv({ cid, vid }, { signal, duration, from, onItems }) {
-        const minutes = Math.max(1, Math.ceil((duration || 7200) / 60));
-        const order = nearestFirst(Array.from({ length: minutes }, (_, i) => i * 60), from);
-        const pages = await pool(order.map(i => () => window.fetchVodApiJson(
-            `https://galaxy.bz.mgtv.com/rdbarrage?version=3.0.0&vid=${vid}&abroad=0&pid=0&os&uuid&deviceid&cid=${cid}&ticket&time=${i * 60000}&mac&platform=0`,
-            API_CONFIG.search.headers, signal).then(page => (page?.data?.items || []).map(item => ({
-            text: item.content, time: Number(item.time) / 1000, likes: Number(item.up) || 0
-        })))), CONCURRENCY, signal, onItems);
+    function mgtvMinuteWindow(from, duration, maxMinutes = MGTV_WINDOW_MINUTES) {
+        const center = Math.max(0, Math.floor((Number(from) || 0) / 60));
+        const hasDuration = Number.isFinite(duration) && duration > 0;
+        const total = hasDuration ? Math.max(1, Math.ceil(duration / 60)) : center + maxMinutes;
+        const start = hasDuration
+            ? Math.max(0, Math.min(center - MGTV_WINDOW_BEFORE_MINUTES, total - maxMinutes))
+            : Math.max(0, center - MGTV_WINDOW_BEFORE_MINUTES);
+        const end = Math.min(total, start + maxMinutes);
+        return Array.from({ length: Math.max(0, end - start) }, (_, i) => start + i);
+    }
+
+    async function fetchMgtvMinutes({ cid, vid }, minutes, { signal, from, onItems, fetched }) {
+        const pending = minutes.filter(minute => !fetched.has(minute));
+        if (!pending.length) return [];
+        const order = nearestFirst(pending.map(minute => minute * 60), from);
+        const orderedMinutes = order.map(i => pending[i]);
+        const pages = await pool(orderedMinutes.map(minute => () => {
+            fetched.add(minute);
+            return window.fetchVodApiJson(
+                `https://galaxy.bz.mgtv.com/rdbarrage?version=3.0.0&vid=${vid}&abroad=0&pid=0&os&uuid&deviceid&cid=${cid}&ticket&time=${minute * 60000}&mac&platform=0`,
+                API_CONFIG.search.headers, signal).then(page => (page?.data?.items || []).map(item => ({
+                text: item.content, time: Number(item.time) / 1000, likes: Number(item.up) || 0
+            })));
+        }), MGTV_CONCURRENCY, signal, onItems);
         return pages.flat().filter(Boolean);
+    }
+
+    async function loadMgtv({ cid, vid }, { signal, duration, from, onItems, fetched = new Set() }) {
+        // Never fall back to 7200s (120 proxied requests): fetch a bounded window around playback.
+        const minutes = mgtvMinuteWindow(from, duration, MGTV_WINDOW_MINUTES);
+        return fetchMgtvMinutes({ cid, vid }, minutes, { signal, from, onItems, fetched });
     }
 
     const LOADERS = { qq: loadQq, qiyi: loadQiyi, imgo: loadMgtv };
@@ -405,7 +446,11 @@
     const searches = new Map();
     async function searchRows(title, signal) {
         const key = normalize(title);
-        if (searches.has(key)) return searches.get(key);
+        if (searches.has(key)) {
+            const cached = searches.get(key);
+            setBounded(searches, key, cached, SEARCH_CACHE_LIMIT);
+            return cached;
+        }
         let rows = [];
         for (let attempt = 0; attempt < 3 && !rows.length; attempt++) {
             if (attempt) await new Promise(resolve => setTimeout(resolve, 1500 * attempt));
@@ -413,7 +458,7 @@
             const found = (await getJson(SEARCH_URL + encodeURIComponent(title), signal).catch(() => null))?.data?.longData?.rows;
             rows = Array.isArray(found) ? found : [];
         }
-        if (rows.length) searches.set(key, rows);
+        if (rows.length) setBounded(searches, key, rows, SEARCH_CACHE_LIMIT);
         return rows;
     }
 
@@ -443,9 +488,10 @@
                 partial.push(...items);
                 if (partial.length && !best) onPartial?.({ ...meta, raw: partial.slice() });
             };
-            const raw = await LOADERS[source.site](source, { signal, duration, from, onItems }).catch(() => []);
+            const fetched = source.site === 'imgo' ? new Set() : null;
+            const raw = await LOADERS[source.site](source, { signal, duration, from, onItems, fetched }).catch(() => []);
             if (signal?.aborted) return null;
-            if (raw.length > (best?.raw.length || 0)) best = { ...meta, raw, source };
+            if (raw.length > (best?.raw.length || 0)) best = { ...meta, raw, source, fetched };
             if (raw.length >= ENOUGH) break;
         }
         if (!best) return null;
@@ -456,7 +502,33 @@
             seconds = list.find(item => item.vid === String(best.source.vid))?.seconds || 0;
         }
         const result = { ...best, seconds };
+        if (best.site === 'imgo' && best.fetched) {
+            const mgtvSource = best.source;
+            const fetched = best.fetched;
+            let loadingMore = false;
+            result.loadAround = (position, totalDuration = seconds || duration, onUpdate = null) => {
+                if (loadingMore || signal?.aborted) return Promise.resolve(0);
+                const center = Math.max(0, Math.floor((Number(position) || 0) / 60));
+                // Only fetch lazily when the viewer enters or approaches an unfetched minute.
+                if (fetched.has(center) && fetched.has(center + 1)) return Promise.resolve(0);
+                const minutes = mgtvMinuteWindow(position, totalDuration, MGTV_LAZY_STEP_MINUTES)
+                    .filter(minute => !fetched.has(minute));
+                if (!minutes.length) return Promise.resolve(0);
+                loadingMore = true;
+                return fetchMgtvMinutes(mgtvSource, minutes, { signal, from: position, fetched })
+                    .then(items => {
+                        if (!signal?.aborted && items.length) {
+                            result.raw = result.raw.concat(items);
+                            onUpdate?.(result);
+                        }
+                        return items.length;
+                    })
+                    .catch(() => 0)
+                    .finally(() => { loadingMore = false; });
+            };
+        }
         delete result.source;
+        delete result.fetched;
         return result;
     }
 

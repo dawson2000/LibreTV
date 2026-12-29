@@ -175,6 +175,7 @@ window.createMobileFullscreenControls = function createMobileFullscreenControls(
     function onEnd(event) {
         if (gesture?.mode === 'seek' && gesture.seekTarget !== null) {
             video.currentTime = gesture.seekTarget;
+            clearTimeout(levelTimer);
             levelTimer = setTimeout(() => level.classList.remove('visible'), 600);
             update();
         }
@@ -196,7 +197,7 @@ window.createMobileFullscreenControls = function createMobileFullscreenControls(
     }
 
     function onFullscreenControl(event) {
-        if (!options.isTouchDevice() || document.fullscreenEnabled || !event.target.closest('.art-control-fullscreen')) return;
+        if (!options.isTouchDevice() || document.fullscreenEnabled || document.webkitFullscreenEnabled || !event.target.closest('.art-control-fullscreen')) return;
         event.preventDefault();
         event.stopImmediatePropagation();
         // iPhone：全屏按钮进入系统全屏（真正的全屏；开着弹幕时用网页全屏，见 player.js）；已在网页全屏时则是退出

@@ -6,6 +6,24 @@
     const RETRIES = 3;
     const AHEAD = 24; // segments downloaded ahead of the writer at most, to bound memory
     const MUX_SCRIPT = 'libs/mux-mp4.min.js';
+    const mapKeys = new WeakMap();
+
+    function isM3u8(url) {
+        const shared = window.PlayerUrlUtils?.isM3u8Url || window.PlayerEnhancements?.isM3u8Url;
+        if (typeof shared === 'function') return shared(url);
+        const raw = String(url || '').trim();
+        if (!raw) return false;
+        try {
+            const parsed = new URL(raw, 'http://localhost');
+            if (parsed.pathname.startsWith('/proxy/')) {
+                const target = decodeURIComponent(parsed.pathname.slice('/proxy/'.length));
+                return /\.m3u8$/i.test(new URL(target, 'http://localhost').pathname);
+            }
+            return /\.m3u8$/i.test(parsed.pathname);
+        } catch {
+            return /\.m3u8(?:[?#]|$)/i.test(raw);
+        }
+    }
 
     function resolveUrl(uri, base) {
         try { return new URL(uri, base).href; } catch { return uri; }
@@ -53,6 +71,7 @@
             } else if (line.startsWith('#EXT-X-MAP:')) {
                 const attributes = parseAttributes(line.slice(11));
                 map = { url: resolveUrl(attributes.URI, baseUrl), byterange: parseByteRange(attributes.BYTERANGE) };
+                mapKeys.set(map, key);
             } else if (line.startsWith('#EXTINF:')) {
                 duration = Number.parseFloat(line.slice(8)) || 0;
             } else if (line.startsWith('#EXT-X-BYTERANGE:')) {
@@ -118,8 +137,19 @@
     }
 
     const sleep = (ms, signal) => new Promise((resolve, reject) => {
-        const timer = setTimeout(resolve, ms);
-        signal?.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason || new DOMException('已取消', 'AbortError')); }, { once: true });
+        if (signal?.aborted) {
+            reject(signal.reason || new DOMException('已取消', 'AbortError'));
+            return;
+        }
+        const onAbort = () => {
+            clearTimeout(timer);
+            reject(signal.reason || new DOMException('已取消', 'AbortError'));
+        };
+        const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+        signal?.addEventListener('abort', onAbort, { once: true });
     });
 
     async function fetchBytes(url, signal, range = null) {
@@ -228,7 +258,7 @@
         }
 
         async function run() {
-            const isPlaylist = /\.m3u8(?:$|[?#])/i.test(url);
+            const isPlaylist = isM3u8(url);
             const extension = format === 'ts' ? '.ts' : '.mp4';
             const name = `${safeFileName(fileName)}${extension}`;
             // The save dialog must open while the click still counts as a user action.
@@ -260,7 +290,7 @@
 
             const segments = await loadMediaPlaylist(url, { signal, filterAds });
             if (segments.some(segment => segment.key && segment.key.method !== 'AES-128')) throw new Error('这个视频使用了不支持的加密方式');
-            const fmp4 = Boolean(segments[0].map);
+            const fmp4 = segments.some(segment => Boolean(segment.map));
             const remux = !fmp4 && format === 'mp4';
             if (remux) await loadScript(MUX_SCRIPT);
             const remuxer = remux ? createRemuxer() : null;
@@ -268,10 +298,30 @@
             const startTimes = [];
             segments.reduce((time, segment, index) => { startTimes[index] = time; return time + segment.duration; }, 0);
 
-            if (fmp4) {
-                const init = await fetchBytes(segments[0].map.url, signal, segments[0].map.byterange);
-                await writer.write(await decrypt(init, { ...segments[0], key: null }));
-            }
+            const maps = new Map();
+            const mapKeyOf = segment => (segment.map && mapKeys.has(segment.map) ? mapKeys.get(segment.map) : segment.key) || null;
+            const mapIdOf = segment => {
+                if (!segment.map) return '';
+                const range = segment.map.byterange ? `${segment.map.byterange.start}-${segment.map.byterange.end}` : '';
+                const mKey = mapKeyOf(segment);
+                return `${segment.map.url}|${range}|${mKey?.uri || ''}|${mKey?.iv || ''}`;
+            };
+            const fetchMap = segment => {
+                const id = mapIdOf(segment);
+                if (!id) return Promise.resolve(null);
+                if (!maps.has(id)) {
+                    const mKey = mapKeyOf(segment);
+                    const promise = fetchBytes(segment.map.url, signal, segment.map.byterange)
+                        .then(raw => decrypt(raw, { ...segment, key: mKey }))
+                        .then(data => {
+                            bytes += data.byteLength;
+                            return data;
+                        });
+                    maps.set(id, promise);
+                }
+                return maps.get(id);
+            };
+            let writtenMapId = '';
 
             const ready = new Map();
             let nextFetch = 0;
@@ -294,6 +344,14 @@
                             if (nextWrite === 0 && !remuxer.started) throw Object.assign(new Error('这个视频的编码无法转成 MP4'), { canSaveAsTs: true });
                             for (const chunk of chunks) await writer.write(chunk);
                         } else {
+                            if (segment.map) {
+                                const currentMapId = mapIdOf(segment);
+                                if (currentMapId && currentMapId !== writtenMapId) {
+                                    const initData = await fetchMap(segment);
+                                    await writer.write(initData);
+                                    writtenMapId = currentMapId;
+                                }
+                            }
                             await writer.write(data);
                         }
                         doneSeconds += segment.duration || 1;
@@ -309,7 +367,10 @@
                 while (nextFetch < segments.length) {
                     if (signal.aborted) throw signal.reason || new DOMException('已取消', 'AbortError');
                     if (nextFetch - nextWrite > AHEAD) {
-                        await new Promise(resolve => waiting.push(resolve));
+                        await new Promise(resolve => {
+                            if (signal.aborted) { resolve(); return; }
+                            waiting.push(resolve);
+                        });
                         continue;
                     }
                     const index = nextFetch++;
@@ -320,8 +381,14 @@
                     await writeReady();
                 }
             };
-            await Promise.all(Array.from({ length: CONCURRENCY }, fetcher));
-            await writing;
+            signal.addEventListener('abort', wakeFetchers, { once: true });
+            try {
+                await Promise.all(Array.from({ length: CONCURRENCY }, fetcher));
+                await writing;
+            } finally {
+                signal.removeEventListener('abort', wakeFetchers);
+                wakeFetchers();
+            }
             await writer.close();
             return { name, bytes, streamed: writer.streamed, segments: segments.length };
         }
