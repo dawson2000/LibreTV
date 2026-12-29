@@ -39,11 +39,38 @@
         };
     }
 
+    function isProxiedUrl(targetUrl) {
+        if (window.PlayerUrlUtils?.parseProxyUrl?.(targetUrl)) return true;
+        const raw = String(targetUrl || '').trim();
+        if (!raw) return false;
+        if (raw.startsWith('/proxy/')) return true;
+        try {
+            const baseOrigin = window.location?.origin || 'https://libretv.local';
+            const parsed = new URL(raw, baseOrigin);
+            return parsed.origin === baseOrigin && parsed.pathname.startsWith('/proxy/');
+        } catch {
+            return false;
+        }
+    }
+
+    function decodeProxyTarget(pathname) {
+        const encoded = String(pathname || '').slice('/proxy/'.length);
+        if (!encoded) return '';
+        try { return decodeURIComponent(encoded); } catch { return ''; }
+    }
+
     async function proxyRequestUrl(targetUrl, probe) {
-        const proxyPrefix = typeof PROXY_URL === 'string' ? PROXY_URL : '/proxy/';
-        const proxyPath = proxyPrefix + encodeURIComponent(targetUrl);
-        const proxyUrl = new URL(proxyPath, window.location?.origin || 'https://libretv.local');
+        const baseOrigin = window.location?.origin || 'https://libretv.local';
+        let proxyUrl;
+        if (isProxiedUrl(targetUrl)) {
+            proxyUrl = new URL(targetUrl, baseOrigin);
+        } else {
+            const proxyPrefix = typeof PROXY_URL === 'string' ? PROXY_URL : '/proxy/';
+            const proxyPath = proxyPrefix + encodeURIComponent(targetUrl);
+            proxyUrl = new URL(proxyPath, baseOrigin);
+        }
         if (probe) proxyUrl.searchParams.set('probe', '1');
+        else proxyUrl.searchParams.delete('probe');
         return proxyUrl.pathname + proxyUrl.search;
     }
 
@@ -70,6 +97,7 @@
         const response = await fetch(requestUrl, options);
         const headersAt = performance.now();
         if (!response.ok || !response.body) {
+            if (throughProxy && response.status === 401) window.handleAuthExpired?.();
             await response.body?.cancel().catch(() => {});
             throw new Error(`媒体请求失败 (${response.status})`);
         }
@@ -80,9 +108,9 @@
             throw new Error('播放地址返回了错误页面');
         }
 
-        // A media-looking URL can still answer with an HLS playlist.
-        const isPlaylist = playlist || /mpegurl/i.test(contentType);
-        const maxBytes = isPlaylist ? PLAYLIST_MAX_BYTES : (sample.maxBytes || SAMPLE_MAX_BYTES);
+        // A media-looking URL can still answer with an HLS playlist (or text/plain starting with #EXTM3U).
+        let isPlaylist = playlist || /mpegurl/i.test(contentType);
+        const sampleMaxBytes = sample.maxBytes || SAMPLE_MAX_BYTES;
         const budgetMs = sample.budgetMs || SAMPLE_BUDGET_MS;
         const reader = response.body.getReader();
         const chunks = [];
@@ -91,16 +119,21 @@
         let firstChunkBytes = 0;
         let lastChunkAt = headersAt;
         try {
-            while (bytes < maxBytes) {
+            while (bytes < (isPlaylist ? PLAYLIST_MAX_BYTES : sampleMaxBytes)) {
                 const { value, done } = await reader.read();
                 if (done) break;
                 if (!value?.length) continue;
                 const now = performance.now();
-                const chunk = value.subarray(0, maxBytes - bytes);
                 if (!firstChunkAt) {
+                    if (!isPlaylist) {
+                        const head = new TextDecoder().decode(value.subarray(0, 64)).replace(/^\uFEFF?\s*/, '');
+                        if (head.startsWith('#EXTM3U')) isPlaylist = true;
+                    }
                     firstChunkAt = now;
-                    firstChunkBytes = chunk.length;
+                    firstChunkBytes = Math.min(value.length, (isPlaylist ? PLAYLIST_MAX_BYTES : sampleMaxBytes) - bytes);
                 }
+                const maxBytes = isPlaylist ? PLAYLIST_MAX_BYTES : sampleMaxBytes;
+                const chunk = value.subarray(0, maxBytes - bytes);
                 if (isPlaylist) chunks.push(chunk);
                 bytes += chunk.length;
                 lastChunkAt = now;
@@ -127,6 +160,9 @@
     }
 
     async function fetchWithFallback(targetUrl, signal, playlist, sample) {
+        if (isProxiedUrl(targetUrl)) {
+            return readResponse(targetUrl, signal, { throughProxy: true, playlist, sample });
+        }
         try {
             // Playback requests media directly from the viewer's browser, so the
             // direct path is the one that matters; the proxy is only a fallback.
@@ -230,15 +266,22 @@
     }
 
     async function samplePlaylistChain(episodeUrl, signal, forcePlaylist = false) {
-        let url = new URL(episodeUrl);
+        const baseOrigin = window.location?.origin || 'https://libretv.local';
+        let url = new URL(episodeUrl, baseOrigin);
         if (!['http:', 'https:'].includes(url.protocol)) throw new Error('播放链接无效');
-        if (!forcePlaylist && !/\.m3u8$/i.test(url.pathname)) return { segmentUrl: url.toString(), bandwidth: 0, duration: 0, segmentBytes: 0 };
+        const proxied = isProxiedUrl(episodeUrl);
+        const unwrapped = proxied && url.pathname.startsWith('/proxy/') ? decodeProxyTarget(url.pathname) : '';
+        const candidatePath = unwrapped ? new URL(unwrapped, baseOrigin).pathname : url.pathname;
+        const initialRequestUrl = proxied ? (url.pathname + url.search) : url.toString();
+        if (!forcePlaylist && !/\.m3u8$/i.test(candidatePath)) return { segmentUrl: initialRequestUrl, bandwidth: 0, duration: 0, segmentBytes: 0 };
+        let currentRequestUrl = initialRequestUrl;
+        let currentBaseUrl = unwrapped ? new URL(unwrapped, baseOrigin) : url;
         let bandwidth = 0;
         for (let depth = 0; depth < 4; depth++) {
-            const sample = await fetchWithFallback(url.toString(), signal, true);
+            const sample = await fetchWithFallback(currentRequestUrl, signal, true);
             const text = playlistText(sample);
             if (!text.includes('#EXTM3U')) throw new Error('播放列表格式无效');
-            const parsed = parsePlaylist(text, url);
+            const parsed = parsePlaylist(text, currentBaseUrl);
             if (parsed.kind === 'media') {
                 return {
                     segmentUrl: parsed.url,
@@ -249,7 +292,8 @@
                 };
             }
             bandwidth = parsed.bandwidth || bandwidth;
-            url = new URL(parsed.url);
+            currentBaseUrl = new URL(parsed.url, baseOrigin);
+            currentRequestUrl = currentBaseUrl.toString();
         }
         throw new Error('播放列表嵌套过深');
     }

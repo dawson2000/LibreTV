@@ -168,7 +168,8 @@ test('Douban cards replace the generic no-poster picture and say when a title ha
 test('phone fullscreen has one progress bar: 更多 opens the settings instead of a second control bar', async () => {
   const layer = await read('js/mobile-fullscreen.js');
   assert.doesNotMatch(layer, /mobile-fullscreen-native-controls/);
-  assert.match(layer, /setTimeout\(\(\) => \{ art\.setting\.show = open; \}, 0\)/);
+  assert.match(layer, /setTimeout\(\(\) => \{ (?:moreTimer = null; )?art\.setting\.show = open; \}, 0\)/);
+  assert.match(layer, /clearTimeout\(moreTimer\)/);
   assert.match(layer, /\.art-setting, \.art-settings, \.player-top-actions/, 'gestures stay off the settings panel');
   const css = await read('css/player.css');
   assert.doesNotMatch(css, /native-controls/);

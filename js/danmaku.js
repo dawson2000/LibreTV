@@ -149,6 +149,14 @@
         return want.issue || want.part ? best[0] : null;
     }
 
+    function parseDurationSeconds(value) {
+        const parts = String(value || '').trim().split(':').map(Number);
+        if (!parts.length || parts.some(part => !Number.isFinite(part) || part < 0)) return 0;
+        if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+        if (parts.length === 2) return parts[0] * 60 + parts[1];
+        return parts.length === 1 ? parts[0] : 0;
+    }
+
     // 芒果：从任意一期的视频 ID 拿到整档节目的分期（标题里有第几期）和每月节目单（有播出日期）
     const mgtvLists = new Map();
     async function mgtvEpisodes(cid, vid, signal) {
@@ -177,8 +185,7 @@
             const features = episodeFeatures(`${short} ${long}`);
             const date = dates.get(String(item.video_id));
             if (date) features.date = date;
-            const [minutes, secs] = String(item.time || '').split(':').map(Number);
-            return { features, order, vid: String(item.video_id), name: short, seconds: minutes * 60 + (secs || 0) || 0, intact: String(item.isIntact) === '1' };
+            return { features, order, vid: String(item.video_id), name: short, seconds: parseDurationSeconds(item.time), intact: String(item.isIntact) === '1' };
         });
         if (episodes.length) setBounded(mgtvLists, key, episodes, MGTV_LIST_CACHE_LIMIT);
         return episodes;
@@ -380,26 +387,33 @@
         return Array.from({ length: Math.max(0, end - start) }, (_, i) => start + i);
     }
 
-    async function fetchMgtvMinutes({ cid, vid }, minutes, { signal, from, onItems, fetched }) {
-        const pending = minutes.filter(minute => !fetched.has(minute));
+    async function fetchMgtvMinutes({ cid, vid }, minutes, { signal, from, onItems, fetched, inFlight = new Set() }) {
+        const pending = minutes.filter(minute => !fetched.has(minute) && !inFlight.has(minute));
         if (!pending.length) return [];
         const order = nearestFirst(pending.map(minute => minute * 60), from);
         const orderedMinutes = order.map(i => pending[i]);
-        const pages = await pool(orderedMinutes.map(minute => () => {
-            fetched.add(minute);
-            return window.fetchVodApiJson(
-                `https://galaxy.bz.mgtv.com/rdbarrage?version=3.0.0&vid=${vid}&abroad=0&pid=0&os&uuid&deviceid&cid=${cid}&ticket&time=${minute * 60000}&mac&platform=0`,
-                API_CONFIG.search.headers, signal).then(page => (page?.data?.items || []).map(item => ({
-                text: item.content, time: Number(item.time) / 1000, likes: Number(item.up) || 0
-            })));
+        const pages = await pool(orderedMinutes.map(minute => async () => {
+            inFlight.add(minute);
+            try {
+                const page = await window.fetchVodApiJson(
+                    `https://galaxy.bz.mgtv.com/rdbarrage?version=3.0.0&vid=${vid}&abroad=0&pid=0&os&uuid&deviceid&cid=${cid}&ticket&time=${minute * 60000}&mac&platform=0`,
+                    API_CONFIG.search.headers, signal
+                );
+                fetched.add(minute);
+                return (page?.data?.items || []).map(item => ({
+                    text: item.content, time: Number(item.time) / 1000, likes: Number(item.up) || 0
+                }));
+            } finally {
+                inFlight.delete(minute);
+            }
         }), MGTV_CONCURRENCY, signal, onItems);
         return pages.flat().filter(Boolean);
     }
 
-    async function loadMgtv({ cid, vid }, { signal, duration, from, onItems, fetched = new Set() }) {
+    async function loadMgtv({ cid, vid }, { signal, duration, from, onItems, fetched = new Set(), inFlight = new Set() }) {
         // Never fall back to 7200s (120 proxied requests): fetch a bounded window around playback.
         const minutes = mgtvMinuteWindow(from, duration, MGTV_WINDOW_MINUTES);
-        return fetchMgtvMinutes({ cid, vid }, minutes, { signal, from, onItems, fetched });
+        return fetchMgtvMinutes({ cid, vid }, minutes, { signal, from, onItems, fetched, inFlight });
     }
 
     const LOADERS = { qq: loadQq, qiyi: loadQiyi, imgo: loadMgtv };
@@ -453,7 +467,17 @@
         }
         let rows = [];
         for (let attempt = 0; attempt < 3 && !rows.length; attempt++) {
-            if (attempt) await new Promise(resolve => setTimeout(resolve, 1500 * attempt));
+            if (attempt) {
+                await new Promise(resolve => {
+                    if (signal?.aborted) { resolve(); return; }
+                    const onAbort = () => { clearTimeout(timer); resolve(); };
+                    const timer = setTimeout(() => {
+                        signal?.removeEventListener?.('abort', onAbort);
+                        resolve();
+                    }, 1500 * attempt);
+                    signal?.addEventListener?.('abort', onAbort, { once: true });
+                });
+            }
             if (signal?.aborted) return [];
             const found = (await getJson(SEARCH_URL + encodeURIComponent(title), signal).catch(() => null))?.data?.longData?.rows;
             rows = Array.isArray(found) ? found : [];
@@ -483,15 +507,24 @@
         let best = null;
         for (const source of sources) {
             const meta = { site: source.site, siteName: SITE_NAMES[source.site], matched: row.titleTxt };
-            const partial = [];
+            const partialChunks = [];
+            let lastPartialAt = 0;
             const onItems = items => {
-                partial.push(...items);
-                if (partial.length && !best) onPartial?.({ ...meta, raw: partial.slice() });
+                if (!items?.length) return;
+                partialChunks.push(items);
+                if (!best && typeof onPartial === 'function') {
+                    const now = Date.now();
+                    if (!lastPartialAt || now - lastPartialAt >= 1500) {
+                        lastPartialAt = now;
+                        onPartial({ ...meta, raw: partialChunks.flat() });
+                    }
+                }
             };
             const fetched = source.site === 'imgo' ? new Set() : null;
-            const raw = await LOADERS[source.site](source, { signal, duration, from, onItems, fetched }).catch(() => []);
+            const inFlight = source.site === 'imgo' ? new Set() : null;
+            const raw = await LOADERS[source.site](source, { signal, duration, from, onItems, fetched, inFlight }).catch(() => []);
             if (signal?.aborted) return null;
-            if (raw.length > (best?.raw.length || 0)) best = { ...meta, raw, source, fetched };
+            if (raw.length > (best?.raw.length || 0)) best = { ...meta, raw, source, fetched, inFlight };
             if (raw.length >= ENOUGH) break;
         }
         if (!best) return null;
@@ -505,6 +538,7 @@
         if (best.site === 'imgo' && best.fetched) {
             const mgtvSource = best.source;
             const fetched = best.fetched;
+            const inFlight = best.inFlight || new Set();
             let loadingMore = false;
             result.loadAround = (position, totalDuration = seconds || duration, onUpdate = null) => {
                 if (loadingMore || signal?.aborted) return Promise.resolve(0);
@@ -512,10 +546,10 @@
                 // Only fetch lazily when the viewer enters or approaches an unfetched minute.
                 if (fetched.has(center) && fetched.has(center + 1)) return Promise.resolve(0);
                 const minutes = mgtvMinuteWindow(position, totalDuration, MGTV_LAZY_STEP_MINUTES)
-                    .filter(minute => !fetched.has(minute));
+                    .filter(minute => !fetched.has(minute) && !inFlight.has(minute));
                 if (!minutes.length) return Promise.resolve(0);
                 loadingMore = true;
-                return fetchMgtvMinutes(mgtvSource, minutes, { signal, from: position, fetched })
+                return fetchMgtvMinutes(mgtvSource, minutes, { signal, from: position, fetched, inFlight })
                     .then(items => {
                         if (!signal?.aborted && items.length) {
                             result.raw = result.raw.concat(items);
@@ -529,6 +563,7 @@
         }
         delete result.source;
         delete result.fetched;
+        delete result.inFlight;
         return result;
     }
 

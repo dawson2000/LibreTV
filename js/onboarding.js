@@ -55,12 +55,49 @@ function dismissFirstRunGuide() {
     }
 }
 
-document.addEventListener('DOMContentLoaded', () => {
+let firstRunGuideScheduled = false;
+
+function isOnboardingAuthBlocked() {
+    return Boolean(
+        (typeof window.isPasswordRequired === 'function' && window.isPasswordRequired())
+        || (typeof window.isPasswordProtected === 'function' && window.isPasswordProtected()
+            && !(typeof window.isPasswordVerified === 'function' && window.isPasswordVerified()))
+    );
+}
+
+function scheduleFirstRunGuide() {
+    if (firstRunGuideScheduled) return;
+    firstRunGuideScheduled = true;
     window.setTimeout(() => {
-        if (!document.getElementById('passwordModal')) {
+        if (!isOnboardingAuthBlocked()) {
             showFirstRunGuide(false);
         }
     }, 1200);
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    const startAfterAuth = async () => {
+        if (typeof window.waitForPasswordReady === 'function') {
+            await window.waitForPasswordReady();
+        }
+        if (isOnboardingAuthBlocked()) {
+            const onVerified = () => {
+                document.removeEventListener('passwordVerified', onVerified);
+                document.removeEventListener('authReady', onAuthReady);
+                scheduleFirstRunGuide();
+            };
+            const onAuthReady = event => {
+                if (event?.detail?.allowed) {
+                    onVerified();
+                }
+            };
+            document.addEventListener('passwordVerified', onVerified);
+            document.addEventListener('authReady', onAuthReady);
+            return;
+        }
+        scheduleFirstRunGuide();
+    };
+    void startAfterAuth();
 });
 
 window.FIRST_RUN_GUIDE_KEY = FIRST_RUN_GUIDE_KEY;

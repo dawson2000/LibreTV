@@ -28,6 +28,37 @@ const CONFIG_STORAGE_KEYS = [
     'sourceBenchmarkV1'
 ];
 
+// 严格校验历史记录播放链接：仅允许相对路径或同源 http(s) 的 player.html / watch.html
+function sanitizeHistoryUrl(rawUrl) {
+    if (typeof rawUrl !== 'string') return '';
+    const trimmed = rawUrl.trim();
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('\\') || /[\u0000-\u001f\u007f]/.test(trimmed) || /^[\\/]\\/.test(trimmed)) {
+        return '';
+    }
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^https?:\/\//i.test(trimmed)) {
+        return '';
+    }
+    const isAbsolute = /^https?:\/\//i.test(trimmed);
+    const hasWindowOrigin = typeof window !== 'undefined' && window.location && /^https?:\/\//i.test(window.location.origin);
+    if (isAbsolute && !hasWindowOrigin) {
+        return '';
+    }
+    const baseOrigin = hasWindowOrigin ? window.location.origin : 'http://localhost';
+    try {
+        const parsed = new URL(trimmed, baseOrigin);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+        if (parsed.origin !== baseOrigin || parsed.username || parsed.password) return '';
+        if (!/^\/(?:player|watch)\.html$/i.test(parsed.pathname)) return '';
+        if (isAbsolute) {
+            return `${parsed.origin}${parsed.pathname}${parsed.search}${parsed.hash}`;
+        }
+        const pathPart = trimmed.startsWith('/') ? parsed.pathname : parsed.pathname.slice(1);
+        return `${pathPart}${parsed.search}${parsed.hash}`;
+    } catch {
+        return '';
+    }
+}
+
 // 导入时按类型检查：格式不对的项跳过，不写进本地存储（否则页面读取时会出错）
 const isText = value => typeof value === 'string';
 const CONFIG_SHAPES = {
@@ -36,6 +67,7 @@ const CONFIG_SHAPES = {
         isText(api.url) && /^https?:\/\//i.test(api.url) && (api.name === undefined || isText(api.name)) &&
         (api.detail === undefined || api.detail === '' || (isText(api.detail) && /^https?:\/\//i.test(api.detail)))),
     viewingHistory: value => Array.isArray(value) && value.every(item => item && typeof item === 'object' &&
+        isText(item.url) && Boolean(sanitizeHistoryUrl(item.url)) &&
         (item.episodeIndex === undefined || Number.isInteger(item.episodeIndex))),
     videoSearchHistory: Array.isArray,
     watchLaterV1: Array.isArray,
@@ -129,6 +161,37 @@ async function validateAndMigrateConfig(config) {
     Object.entries(config.data).forEach(([key, value]) => {
         if (!allowedKeys.has(key)) return;
         const text = typeof value === 'string' ? value : JSON.stringify(value);
+        if (key === 'viewingHistory') {
+            try {
+                const parsed = JSON.parse(text);
+                if (!Array.isArray(parsed)) {
+                    migrationMessages.push('已跳过格式不正确的 viewingHistory');
+                    return;
+                }
+                const sanitized = [];
+                let dropped = 0;
+                parsed.forEach(item => {
+                    const safeUrl = item && typeof item === 'object' ? sanitizeHistoryUrl(item.url) : '';
+                    const validIndex = item && (item.episodeIndex === undefined || Number.isInteger(item.episodeIndex));
+                    if (safeUrl && validIndex) {
+                        sanitized.push({ ...item, url: safeUrl });
+                    } else {
+                        dropped += 1;
+                    }
+                });
+                if (parsed.length > 0 && sanitized.length === 0) {
+                    migrationMessages.push('已跳过格式不正确的 viewingHistory');
+                } else {
+                    if (dropped > 0) {
+                        migrationMessages.push(`已过滤 ${dropped} 条无效的 viewingHistory 链接`);
+                    }
+                    data[key] = JSON.stringify(sanitized);
+                }
+            } catch {
+                migrationMessages.push('已跳过格式不正确的 viewingHistory');
+            }
+            return;
+        }
         if (isValidConfigValue(key, text)) {
             if (key === 'userMovieTags' || key === 'userTvTags') {
                 data[key] = JSON.stringify(sanitizeTagList(JSON.parse(text)));
@@ -177,3 +240,4 @@ window.buildConfigExport = buildConfigExport;
 window.validateAndMigrateConfig = validateAndMigrateConfig;
 window.applyConfigData = applyConfigData;
 window.isValidConfigValue = isValidConfigValue;
+window.sanitizeHistoryUrl = sanitizeHistoryUrl;

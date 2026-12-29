@@ -1,4 +1,4 @@
-const APP_VERSION = '202612291335';
+const APP_VERSION = '202612291544';
 const APP_SHELL_CACHE = `libretv-shell-${APP_VERSION}`;
 const OFFLINE_URL = '/offline.html';
 
@@ -76,6 +76,11 @@ const APP_SHELL_ASSETS = [
   '/image/icon-512-maskable.png'
 ];
 
+// Optional precache assets whose absence must not block SW installation.
+const OPTIONAL_SHELL_ASSETS = new Set([
+  '/libs/mux-mp4.min.js'
+]);
+
 function isNetworkOnlyRequest(request) {
   const url = new URL(request.url);
   const pathname = url.pathname.toLowerCase();
@@ -102,9 +107,10 @@ function isDynamicEnvRequest(request) {
   return DYNAMIC_HTML_PATHS.has(pathname) || pathname.startsWith('/s=');
 }
 
-// Pages are cached under their path alone: player.html?url=…&title=… would otherwise leave one
-// copy per video watched (and keep a record of them). Offline, any player link opens the cached
-// page shell.
+// Static HTML pages are cached under their path alone without query strings so parameters are
+// not recorded in cache keys. Dynamic __ENV__ HTML routes (/, /index.html, /player.html,
+// /diagnostics.html, /s=*) are always network-first with offline.html fallback so injected
+// runtime flags are never served stale.
 function cacheKeyFor(request) {
   if (request.mode !== 'navigate') return request;
   const url = new URL(request.url);
@@ -134,7 +140,8 @@ async function networkFirst(request) {
   }
 }
 
-// Third-party libraries and images rarely change, so serve them from cache.
+// Third-party libraries and images are versioned by APP_SHELL_CACHE (APP_VERSION),
+// so serve them pure cache-first instead of re-fetching on every request.
 // App scripts and styles go network-first: a cached copy from an older release
 // must never be combined with freshly fetched HTML.
 function isLongLivedAsset(request) {
@@ -143,30 +150,33 @@ function isLongLivedAsset(request) {
     (url.pathname.startsWith('/libs/') || url.pathname.startsWith('/image/'));
 }
 
-async function cacheFirstWithRefresh(request, event) {
+async function cacheFirst(request) {
   const cache = await caches.open(APP_SHELL_CACHE);
   const cached = await cache.match(request);
-
-  const refresh = fetch(request)
-    .then(response => {
-      if (response && response.ok) {
-        return cache.put(request, response.clone()).then(() => response);
-      }
-      return response;
-    })
-    .catch(() => null);
-
   if (cached) {
-    event?.waitUntil?.(refresh);
     return cached;
   }
-  return (await refresh) || Response.error();
+
+  try {
+    const response = await fetch(request);
+    if (response && response.ok && response.type === 'basic') {
+      cache.put(request, response.clone()).catch(() => {});
+    }
+    return response;
+  } catch (error) {
+    return Response.error();
+  }
 }
 
 self.addEventListener('install', event => {
+  const coreAssets = APP_SHELL_ASSETS.filter(asset => !OPTIONAL_SHELL_ASSETS.has(asset));
+  const optionalAssets = APP_SHELL_ASSETS.filter(asset => OPTIONAL_SHELL_ASSETS.has(asset));
   event.waitUntil(
     caches.open(APP_SHELL_CACHE)
-      .then(cache => Promise.allSettled(APP_SHELL_ASSETS.map(asset => cache.add(asset))))
+      .then(async cache => {
+        await cache.addAll(coreAssets);
+        await Promise.allSettled(optionalAssets.map(asset => cache.add(asset)));
+      })
       .then(() => self.skipWaiting())
   );
 });
@@ -198,5 +208,5 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  event.respondWith(cacheFirstWithRefresh(event.request, event));
+  event.respondWith(cacheFirst(event.request));
 });

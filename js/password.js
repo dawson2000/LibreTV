@@ -2,6 +2,8 @@
 
 let sessionVerified = null;
 let authExpiredHandling = false;
+let authStatusCheckFailed = false;
+let lastAuthState = { ready: false, configured: false, authenticated: false, error: false, allowed: false };
 let resolvePasswordReady = null;
 let passwordReadyResolved = false;
 let activeInitPromise = null;
@@ -16,6 +18,30 @@ const passwordReadyPromise = new Promise(resolve => {
 
 function waitForPasswordReady() {
     return passwordReadyPromise;
+}
+
+function getAuthState() {
+    return { ...lastAuthState };
+}
+
+function isAuthReadyForApp() {
+    if (isPasswordRequired()) return false;
+    if (isPasswordProtected() && !isPasswordVerified()) return false;
+    return true;
+}
+
+function emitAuthReady() {
+    const allowed = isAuthReadyForApp();
+    lastAuthState = {
+        ready: true,
+        configured: isPasswordProtected(),
+        authenticated: isPasswordVerified(),
+        error: authStatusCheckFailed,
+        allowed
+    };
+    if (typeof CustomEvent === 'function' && typeof document !== 'undefined' && typeof document.dispatchEvent === 'function') {
+        document.dispatchEvent(new CustomEvent('authReady', { detail: { ...lastAuthState } }));
+    }
 }
 
 async function checkSession() {
@@ -131,7 +157,7 @@ function ensurePasswordProtection() {
 /**
  * 通过后端会话接口验证密码（不保存密码或哈希）
  */
-async function verifyPassword(password) {
+async function verifyPassword(password, { emitEvent = true } = {}) {
     try {
         const response = await fetch('/api/auth/login', {
             method: 'POST',
@@ -142,7 +168,9 @@ async function verifyPassword(password) {
             body: JSON.stringify({ password })
         });
         if (response.ok) {
+            authStatusCheckFailed = false;
             markSessionVerified();
+            if (emitEvent) emitAuthReady();
             return true;
         }
         clearSessionVerified();
@@ -179,10 +207,52 @@ function isPasswordVerified() {
     }
 }
 
+function clearSensitiveViewsForLogout() {
+    window.cancelActiveSearch?.();
+    document.getElementById('settingsPanel')?.classList.remove('show');
+    document.getElementById('historyPanel')?.classList.remove('show');
+
+    const modal = document.getElementById('modal');
+    if (modal) {
+        modal.classList.add('hidden');
+        const modalContent = document.getElementById('modalContent');
+        if (modalContent) modalContent.innerHTML = '';
+    }
+
+    const results = document.getElementById('results');
+    if (results) results.innerHTML = '';
+    document.getElementById('resultsArea')?.classList.add('hidden');
+
+    const filterBar = document.getElementById('searchFilterBar');
+    if (filterBar) {
+        filterBar.hidden = true;
+        filterBar.innerHTML = '';
+    }
+
+    const historyList = document.getElementById('historyList');
+    if (historyList) historyList.innerHTML = '';
+    const continueWatching = document.getElementById('continueWatching');
+    if (continueWatching) continueWatching.classList.add('hidden');
+    const continueList = document.getElementById('continueWatchingList');
+    if (continueList) continueList.innerHTML = '';
+    const watchLater = document.getElementById('watchLater');
+    if (watchLater) watchLater.classList.add('hidden');
+    const watchLaterList = document.getElementById('watchLaterList');
+    if (watchLaterList) watchLaterList.innerHTML = '';
+    const recentSearches = document.getElementById('recentSearches');
+    if (recentSearches) recentSearches.innerHTML = '';
+
+    const doubanArea = document.getElementById('doubanArea');
+    if (doubanArea) doubanArea.classList.add('hidden');
+    const doubanResults = document.getElementById('douban-results');
+    if (doubanResults) doubanResults.innerHTML = '';
+}
+
 /**
  * 退出登录并清除会话 Cookie
  */
-async function logoutPassword() {
+async function logoutPassword(options = {}) {
+    const showModal = options?.showModal !== false;
     try {
         await fetch('/api/auth/logout', {
             method: 'POST',
@@ -192,7 +262,11 @@ async function logoutPassword() {
         console.error('退出登录时出错:', error);
     } finally {
         clearSessionVerified();
-        showPasswordModal();
+        clearSensitiveViewsForLogout();
+        lastAuthState = { ...lastAuthState, authenticated: false, allowed: false };
+        if (showModal) {
+            showPasswordModal();
+        }
     }
 }
 
@@ -205,6 +279,8 @@ window.logoutPassword = logoutPassword;
 window.ensurePasswordProtection = ensurePasswordProtection;
 window.checkSession = checkSession;
 window.waitForPasswordReady = waitForPasswordReady;
+window.getAuthState = getAuthState;
+window.isAuthReadyForApp = isAuthReadyForApp;
 window.handleAuthExpired = handleAuthExpired;
 
 // SHA-256 实现（保留供配置导出等非鉴权功能使用）
@@ -237,8 +313,32 @@ function showPasswordModal() {
         const description = passwordModal.querySelector('p');
         const form = passwordModal.querySelector('form');
         const errorMsg = document.getElementById('passwordError');
+        const existingRetryBtn = document.getElementById('passwordRetryBtn');
+        if (existingRetryBtn) existingRetryBtn.remove?.();
 
-        if (isPasswordRequired()) {
+        if (isPasswordRequired() && authStatusCheckFailed) {
+            if (title) title.textContent = '连接验证服务失败';
+            if (description) description.textContent = '暂时无法连接到验证服务，请检查网络后重试';
+            if (form) form.style.display = 'none';
+            if (errorMsg) {
+                errorMsg.textContent = '无法获取验证状态，请重试或刷新页面';
+                errorMsg.classList.remove('hidden');
+                errorMsg.className = 'text-amber-400 mt-2 font-medium';
+                if (typeof document.createElement === 'function' && errorMsg.parentNode?.appendChild) {
+                    const retryBtn = document.createElement('button');
+                    retryBtn.id = 'passwordRetryBtn';
+                    retryBtn.type = 'button';
+                    retryBtn.className = 'lt-btn lt-btn-primary mt-4 w-full';
+                    retryBtn.textContent = '重试连接';
+                    retryBtn.addEventListener('click', () => {
+                        retryBtn.disabled = true;
+                        retryBtn.textContent = '正在重试...';
+                        initPasswordProtection();
+                    });
+                    errorMsg.parentNode.appendChild(retryBtn);
+                }
+            }
+        } else if (isPasswordRequired()) {
             if (title) title.textContent = '需要设置密码';
             if (description) description.textContent = '请先在部署平台设置 PASSWORD 或 PASSWORD_HASH 环境变量来保护您的实例';
             if (form) form.style.display = 'none';
@@ -283,6 +383,10 @@ function hidePasswordModal() {
 
         passwordModal.style.display = 'none';
 
+        if (isPasswordRequired() || (isPasswordProtected() && !isPasswordVerified())) {
+            return;
+        }
+
         // 如果启用豆瓣区域则显示豆瓣区域
         const doubanArea = document.getElementById('doubanArea');
         if (localStorage.getItem('doubanEnabled') === 'true' && doubanArea) {
@@ -317,9 +421,10 @@ function hidePasswordError() {
  */
 async function handlePasswordSubmit() {
     const passwordInput = document.getElementById('passwordInput');
-    const password = passwordInput ? passwordInput.value.trim() : '';
-    if (await verifyPassword(password)) {
+    const password = passwordInput ? passwordInput.value : '';
+    if (await verifyPassword(password, { emitEvent: false })) {
         hidePasswordModal();
+        emitAuthReady();
         document.dispatchEvent(new CustomEvent('passwordVerified'));
     } else {
         showPasswordError();
@@ -344,6 +449,7 @@ function initPasswordProtection() {
             const status = await checkSession();
 
             if (status && !status.error) {
+                authStatusCheckFailed = false;
                 window.__ENV__ = window.__ENV__ || {};
                 window.__ENV__.PASSWORD_PROTECTED = Boolean(status.configured);
 
@@ -364,9 +470,12 @@ function initPasswordProtection() {
                 showPasswordModal();
                 return;
             }
+            authStatusCheckFailed = true;
         } catch (error) {
+            authStatusCheckFailed = true;
             console.warn('检查会话状态失败，使用本地状态回退:', error);
         } finally {
+            emitAuthReady();
             resolvePasswordReady();
             activeInitPromise = null;
         }

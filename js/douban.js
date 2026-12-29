@@ -113,6 +113,7 @@ function ensureValidDoubanTag() {
     if (doubanCurrentTag === ADULT_RECOMMEND_TAG && !isAdultRecommendTagAvailable()) {
         doubanCurrentTag = '热门';
         doubanPageStart = 0;
+        doubanTagTotal = 0;
         return true;
     }
     return false;
@@ -445,6 +446,7 @@ function renderDoubanMovieTvSwitch() {
             doubanMovieTvCurrentSwitch = 'movie';
             doubanCurrentTag = '热门';
             doubanPageStart = 0;
+            doubanTagTotal = 0;
 
             // 重新加载豆瓣内容
             renderDoubanTags(movieTags);
@@ -472,6 +474,7 @@ function renderDoubanMovieTvSwitch() {
             doubanMovieTvCurrentSwitch = 'tv';
             doubanCurrentTag = '热门';
             doubanPageStart = 0;
+            doubanTagTotal = 0;
 
             // 重新加载豆瓣内容
             renderDoubanTags(tvTags);
@@ -494,8 +497,12 @@ function renderDoubanTags(tags) {
 
     ensureValidDoubanTag();
 
-    // 确定当前应该使用的标签列表
-    const currentTags = getVisibleDoubanTags();
+    // 确定当前应该使用的标签列表（若调用方传入 tags 则优先使用）
+    const baseTags = Array.isArray(tags) ? sanitizeDoubanTags(tags) : getCurrentDoubanBaseTags();
+    const currentTags = [...baseTags];
+    if (isAdultRecommendTagAvailable()) {
+        currentTags.push(ADULT_RECOMMEND_TAG);
+    }
     
     // 清空标签容器
     tagContainer.innerHTML = '';
@@ -545,6 +552,7 @@ function renderDoubanTags(tags) {
                 setDoubanFilterOpen(false);
                 doubanCurrentTag = tag;
                 doubanPageStart = 0;
+                doubanTagTotal = 0;
                 renderDoubanTags();
                 renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
             }
@@ -710,6 +718,9 @@ function renderAdultCards(items, container) {
         });
     }
 
+    doubanHiddenCount = 0;
+    doubanAutoLoads = 0;
+    updateDoubanHiddenNote();
     container.innerHTML = "";
     container.appendChild(fragment);
 }
@@ -719,12 +730,10 @@ async function fetchDoubanData(url) {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 10000); // 10秒超时
     
-    // 设置请求选项，包括信号和头部
+    // 设置请求选项（不设置浏览器禁止的 User-Agent / Referer 请求头）
     const fetchOptions = {
         signal: controller.signal,
         headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
-            'Referer': 'https://movie.douban.com/',
             'Accept': 'application/json, text/plain, */*',
         }
     };
@@ -1071,6 +1080,7 @@ function deleteTag(tag) {
         if (doubanCurrentTag === tag) {
             doubanCurrentTag = '热门';
             doubanPageStart = 0;
+            doubanTagTotal = 0;
             renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
         }
         
@@ -1096,6 +1106,7 @@ function resetTagsToDefault() {
     // 设置当前标签为热门
     doubanCurrentTag = '热门';
     doubanPageStart = 0;
+    doubanTagTotal = 0;
     
     // 保存到本地存储
     saveUserTags();

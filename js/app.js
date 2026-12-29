@@ -427,7 +427,7 @@ function updateCustomApi(index) {
     const isAdultInput = document.getElementById('customApiIsAdult');
     const name = nameInput.value.trim();
     let url = urlInput.value.trim();
-    const detail = detailInput ? detailInput.value.trim() : '';
+    let detail = detailInput ? detailInput.value.trim() : '';
     const isAdult = isAdultInput ? isAdultInput.checked : false;
     if (!name || !url) {
         showToast('请输入API名称和链接', 'warning');
@@ -437,12 +437,18 @@ function updateCustomApi(index) {
         showToast('API链接格式不正确，需以http://或https://开头', 'warning');
         return;
     }
+    if (detail && !/^https?:\/\/.+/.test(detail)) {
+        showToast('详情页链接格式不正确，需以http://或https://开头', 'warning');
+        return;
+    }
     if (url.endsWith('/')) url = url.slice(0, -1);
+    if (detail.endsWith('/')) detail = detail.slice(0, -1);
     // 保存 detail 字段
     customAPIs[index] = { name, url, detail, isAdult };
     localStorage.setItem('customAPIs', JSON.stringify(customAPIs));
     renderCustomAPIsList();
     checkAdultAPIsSelected();
+    window.refreshDoubanAdultTagState?.();
     restoreAddCustomApiButtons();
     nameInput.value = '';
     urlInput.value = '';
@@ -515,13 +521,14 @@ function updateSelectedApiCount() {
 // 全选或取消全选API
 function selectAllAPIs(selectAll = true, excludeAdult = false) {
     const checkboxes = document.querySelectorAll('#apiCheckboxes input[type="checkbox"]');
+    const skipAdult = selectAll && (excludeAdult || isYellowContentFilterEnabled());
 
     checkboxes.forEach(checkbox => {
-        if (excludeAdult && checkbox.classList.contains('api-adult')) {
-            checkbox.checked = false;
-        } else {
-            checkbox.checked = selectAll;
+        if (skipAdult && checkbox.classList.contains('api-adult')) {
+            if (excludeAdult) checkbox.checked = false;
+            return;
         }
+        checkbox.checked = selectAll;
     });
 
     updateSelectedAPIs();
@@ -560,7 +567,7 @@ function addCustomApi() {
     const isAdultInput = document.getElementById('customApiIsAdult');
     const name = nameInput.value.trim();
     let url = urlInput.value.trim();
-    const detail = detailInput ? detailInput.value.trim() : '';
+    let detail = detailInput ? detailInput.value.trim() : '';
     const isAdult = isAdultInput ? isAdultInput.checked : false;
     if (!name || !url) {
         showToast('请输入API名称和链接', 'warning');
@@ -570,8 +577,15 @@ function addCustomApi() {
         showToast('API链接格式不正确，需以http://或https://开头', 'warning');
         return;
     }
+    if (detail && !/^https?:\/\/.+/.test(detail)) {
+        showToast('详情页链接格式不正确，需以http://或https://开头', 'warning');
+        return;
+    }
     if (url.endsWith('/')) {
         url = url.slice(0, -1);
+    }
+    if (detail.endsWith('/')) {
+        detail = detail.slice(0, -1);
     }
     // 保存 detail 字段
     customAPIs.push({ name, url, detail, isAdult });
@@ -584,6 +598,7 @@ function addCustomApi() {
     renderCustomAPIsList();
     updateSelectedApiCount();
     checkAdultAPIsSelected();
+    window.refreshDoubanAdultTagState?.();
     nameInput.value = '';
     urlInput.value = '';
     if (detailInput) detailInput.value = '';
@@ -627,6 +642,7 @@ function removeCustomApi(index) {
 
     // 重新检查成人API选中状态
     checkAdultAPIsSelected();
+    window.refreshDoubanAdultTagState?.();
 
     showToast('已移除自定义API: ' + apiName, 'info');
 }
@@ -798,7 +814,11 @@ async function search() {
         window.history.pushState({search: query}, `搜索: ${query} - LibreTV`, `/s=${encodeURIComponent(query)}`);
         document.title = `搜索: ${query} - LibreTV`;
     } catch (error) { console.warn('更新浏览器历史失败:', error); }
-    const update = () => {
+    let renderRafId = null;
+    let pendingRender = false;
+    const flushUpdate = () => {
+        renderRafId = null;
+        pendingRender = false;
         if (request !== activeSearchRequest) return;
         allResults = filterYellowContentResults(allResults);
         // 先按片名、来源排好，保证分组和组内来源顺序稳定；展示顺序由 SearchFilter 的排序决定
@@ -807,6 +827,20 @@ async function search() {
         currentSearchGroups = LibreExperience.groupResults(allResults);
         renderSearchResults(query, currentSearchGroups, completed, searchableApiIds.length);
         releaseLoading();
+    };
+    const update = (immediate = false) => {
+        if (request !== activeSearchRequest) return;
+        if (immediate || typeof requestAnimationFrame !== 'function') {
+            if (renderRafId !== null && typeof cancelAnimationFrame === 'function') {
+                cancelAnimationFrame(renderRafId);
+                renderRafId = null;
+            }
+            flushUpdate();
+            return;
+        }
+        if (pendingRender) return;
+        pendingRender = true;
+        renderRafId = requestAnimationFrame(flushUpdate);
     };
     await Promise.all(searchableApiIds.map(async apiId => {
         try {
@@ -821,7 +855,10 @@ async function search() {
             update();
         }
     }));
-    if (request === activeSearchRequest) releaseLoading();
+    if (request === activeSearchRequest) {
+        update(true);
+        releaseLoading();
+    }
 }
 
 function cancelActiveSearch() {
@@ -1123,6 +1160,7 @@ function loadMovieSourceDetail(session, entry) {
         entry.detailPromise = fetch(`/api/detail?id=${encodeURIComponent(entry.vodId)}${params}&_t=${Date.now()}`, {
             signal: session.controller.signal
         }).then(async response => {
+            if (response.status === 401) window.handleAuthExpired?.();
             if (!response.ok) throw new Error(`详情请求失败 (${response.status})`);
             return response.json();
         });
@@ -1473,11 +1511,33 @@ function renderEpisodes(vodName, sourceCode, vodId) {
 function copyLinks() {
     const episodes = episodesReversed ? [...currentEpisodes].reverse() : currentEpisodes;
     const linkList = episodes.join('\r\n');
-    navigator.clipboard.writeText(linkList).then(() => {
-        showToast('播放链接已复制', 'success');
-    }).catch(err => {
-        showToast('复制失败，请检查浏览器权限', 'error');
-    });
+    const fallbackCopy = () => {
+        const textarea = document.createElement('textarea');
+        textarea.value = linkList;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.left = '-9999px';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        textarea.setSelectionRange?.(0, linkList.length);
+        let copied = false;
+        try {
+            copied = Boolean(document.execCommand('copy'));
+        } catch {
+            copied = false;
+        } finally {
+            textarea.parentNode?.removeChild(textarea);
+        }
+        showToast(copied ? '播放链接已复制' : '复制失败，请检查浏览器权限', copied ? 'success' : 'error');
+    };
+    if (navigator?.clipboard?.writeText) {
+        navigator.clipboard.writeText(linkList).then(() => {
+            showToast('播放链接已复制', 'success');
+        }).catch(fallbackCopy);
+    } else {
+        fallbackCopy();
+    }
 }
 
 // 切换排序状态的函数
@@ -1531,15 +1591,15 @@ async function importConfigFromUrl() {
 
     document.body.appendChild(modal);
 
+    const removeModal = () => {
+        if (modal.parentNode) modal.parentNode.removeChild(modal);
+    };
+
     // 关闭按钮事件
-    document.getElementById('closeUrlModal').addEventListener('click', () => {
-        document.body.removeChild(modal);
-    });
+    document.getElementById('closeUrlModal').addEventListener('click', removeModal);
 
     // 取消按钮事件
-    document.getElementById('cancelUrlImport').addEventListener('click', () => {
-        document.body.removeChild(modal);
-    });
+    document.getElementById('cancelUrlImport').addEventListener('click', removeModal);
 
     // 确认导入按钮事件
     document.getElementById('confirmUrlImport').addEventListener('click', async () => {
@@ -1586,14 +1646,14 @@ async function importConfigFromUrl() {
             showToast(`从URL导入配置出错 (${message})`, 'error');
         } finally {
             hideLoading();
-            document.body.removeChild(modal);
+            removeModal();
         }
     });
 
     // 点击模态框外部关闭
     modal.addEventListener('click', (e) => {
         if (e.target === modal) {
-            document.body.removeChild(modal);
+            removeModal();
         }
     });
 }

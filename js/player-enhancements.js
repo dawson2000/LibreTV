@@ -368,7 +368,8 @@
                 const rawUri = String(uri || '').trim();
                 if (!rawUri) return '';
                 if (proxiedBase && !rawUri.startsWith('/proxy/') && !/^https?:\/\//i.test(rawUri)) {
-                    return new URL(rawUri, proxiedBase.targetUrl).toString();
+                    const absoluteTarget = new URL(rawUri, proxiedBase.targetUrl).toString();
+                    return `/proxy/${encodeURIComponent(absoluteTarget)}`;
                 }
                 const resolvedBase = new URL(baseUrl, baseOrigin);
                 return new URL(rawUri, resolvedBase).toString();
@@ -394,6 +395,8 @@
         return { playlist: null, media };
     }
 
+    const MAX_PRELOAD_BYTES = 10 * 1024 * 1024;
+
     async function preloadEpisode(url, { signal, playlistsOnly = false, fetchImpl = fetch } = {}) {
         let playlistUrl = url;
         const warmed = [];
@@ -401,7 +404,10 @@
         for (let depth = 0; depth < 3 && playlistUrl; depth++) {
             const credentials = fetchCredentialsFor(playlistUrl);
             const response = await fetchImpl(playlistUrl, { signal, mode: credentials === 'same-origin' ? 'same-origin' : 'cors', credentials });
-            if (!response.ok) return warmed;
+            if (!response.ok) {
+                await response.body?.cancel?.().catch(() => {});
+                return warmed;
+            }
             warmed.push(playlistUrl);
             const targets = preloadTargets(await response.text(), playlistUrl);
             playlistUrl = targets.playlist;
@@ -410,9 +416,37 @@
                 for (const mediaUrl of targets.media) {
                     const mediaCreds = fetchCredentialsFor(mediaUrl);
                     const media = await fetchImpl(mediaUrl, { signal, mode: mediaCreds === 'same-origin' ? 'same-origin' : 'cors', credentials: mediaCreds });
-                    // Reading the body is what stores it in the HTTP cache.
-                    await media.arrayBuffer();
-                    warmed.push(mediaUrl);
+                    if (!media.ok) {
+                        await media.body?.cancel?.().catch(() => {});
+                        continue;
+                    }
+                    const contentLength = Number(media.headers?.get?.('content-length') || 0);
+                    if (contentLength > MAX_PRELOAD_BYTES) {
+                        await media.body?.cancel?.().catch(() => {});
+                        continue;
+                    }
+                    // Reading the body is what stores it in the HTTP cache; cap bytes to avoid huge buffers.
+                    if (media.body?.getReader) {
+                        const reader = media.body.getReader();
+                        let total = 0;
+                        try {
+                            for (;;) {
+                                const { done, value } = await reader.read();
+                                if (done) break;
+                                total += value?.byteLength || 0;
+                                if (total > MAX_PRELOAD_BYTES) {
+                                    await reader.cancel().catch(() => {});
+                                    break;
+                                }
+                            }
+                        } finally {
+                            reader.releaseLock?.();
+                        }
+                        if (total <= MAX_PRELOAD_BYTES) warmed.push(mediaUrl);
+                    } else {
+                        const buf = await media.arrayBuffer();
+                        if (buf.byteLength <= MAX_PRELOAD_BYTES) warmed.push(mediaUrl);
+                    }
                 }
             }
         }

@@ -84,7 +84,37 @@ function normalizeVersion(version) {
     return normalizedVersion;
 }
 
+function isStealthModeEnabled() {
+    return Boolean(typeof window !== 'undefined' && window.__ENV__?.STEALTH_MODE);
+}
+
+function isPasswordModalActive() {
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return false;
+    const modal = document.getElementById('passwordModal');
+    if (!modal) return false;
+    if (modal.style?.display === 'flex') return true;
+    if (modal.style?.display === 'none') return false;
+    return Boolean(modal.classList && typeof modal.classList.contains === 'function' && !modal.classList.contains('hidden'));
+}
+
+function shouldSkipRemoteVersionCheck() {
+    if (isStealthModeEnabled()) return true;
+    if (isPasswordModalActive()) return true;
+    if (typeof window !== 'undefined') {
+        if (typeof window.isPasswordRequired === 'function' && window.isPasswordRequired()) return true;
+        if (typeof window.isPasswordProtected === 'function' && window.isPasswordProtected()
+            && !(typeof window.isPasswordVerified === 'function' && window.isPasswordVerified())) {
+            return true;
+        }
+        if (typeof window.isAuthReadyForApp === 'function' && !window.isAuthReadyForApp()) return true;
+    }
+    return false;
+}
+
 async function fetchLatestVersion() {
+    if (shouldSkipRemoteVersionCheck()) {
+        return null;
+    }
     const cached = readCachedLatestVersion();
     if (cached !== null) {
         return cached;
@@ -123,10 +153,12 @@ async function checkForUpdates() {
         
         const cleanCurrentVersion = normalizeVersion(currentVersion);
         let cleanLatestVersion = null;
-        try {
-            cleanLatestVersion = await fetchLatestVersion();
-        } catch (error) {
-            console.warn('暂时无法检查最新版本');
+        if (!shouldSkipRemoteVersionCheck()) {
+            try {
+                cleanLatestVersion = await fetchLatestVersion();
+            } catch (error) {
+                console.warn('暂时无法检查最新版本');
+            }
         }
 
         // 返回版本信息
@@ -200,7 +232,13 @@ function createErrorVersionElement(errorMessage) {
 }
 
 // 添加版本信息到页脚
+let versionFooterRendered = false;
+
 function addVersionInfoToFooter() {
+    if (versionFooterRendered) return;
+    if (isStealthModeEnabled()) return;
+    if (shouldSkipRemoteVersionCheck()) return;
+    versionFooterRendered = true;
     checkForUpdates().then(result => {
         if (!result) {
             // 如果版本检测失败，显示错误信息
@@ -230,7 +268,7 @@ function addVersionInfoToFooter() {
                 const updateBtn = versionElement.querySelector('span');
                 if (updateBtn) {
                     updateBtn.addEventListener('click', () => {
-                        window.open('https://github.com/wxst/LibreTV/releases', '_blank');
+                        window.open('https://github.com/wxst/LibreTV/releases', '_blank', 'noopener,noreferrer');
                     });
                 }
             }, 100);
@@ -267,5 +305,31 @@ function displayVersionElement(element) {
     }
 }
 
-// 页面加载完成后添加版本信息
-document.addEventListener('DOMContentLoaded', addVersionInfoToFooter);
+// 页面加载完成后，等待鉴权完成再请求版本信息（避免未登录或隐身模式下外发 GitHub 请求）
+function initVersionCheck() {
+    if (isStealthModeEnabled()) return;
+    const start = async () => {
+        if (typeof window !== 'undefined' && typeof window.waitForPasswordReady === 'function') {
+            await window.waitForPasswordReady();
+        }
+        if (shouldSkipRemoteVersionCheck()) {
+            const onVerified = () => {
+                document.removeEventListener('passwordVerified', onVerified);
+                document.removeEventListener('authReady', onAuthReady);
+                addVersionInfoToFooter();
+            };
+            const onAuthReady = event => {
+                if (event?.detail?.allowed) {
+                    onVerified();
+                }
+            };
+            document.addEventListener('passwordVerified', onVerified);
+            document.addEventListener('authReady', onAuthReady);
+            return;
+        }
+        addVersionInfoToFooter();
+    };
+    void start();
+}
+
+document.addEventListener('DOMContentLoaded', initVersionCheck);

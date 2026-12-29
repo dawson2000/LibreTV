@@ -916,10 +916,12 @@ test('Wave 2 frontend fixes: watch.js immediate redirect & returnUrl sanitizatio
   assert.equal((await vSandbox.checkForUpdates()).latest, '202612282120');
   assert.equal(remoteFetches, 1, 'second check within 12h must reuse cached latest version');
 
-  // 5) service-worker.js precaches mux-mp4.min.js and passes waitUntil on refresh
+  // 5) service-worker.js uses pure cacheFirst for versioned libs/images and marks mux-mp4 optional
   const sw = await readProjectFile('service-worker.js');
   assert.match(sw, /'\/libs\/mux-mp4\.min\.js'/);
-  assert.match(sw, /event\?\.waitUntil\?\.\(refresh\)/);
+  assert.match(sw, /async function cacheFirst\(request\)/);
+  assert.doesNotMatch(sw, /cacheFirstWithRefresh/);
+  assert.match(sw, /cache\.addAll\(coreAssets\)/);
   assert.equal(existsSync(path.join(rootDir, 'libs/mux-mp4.min.js')), true);
 
   // 6) Version consistency across package.json, js/config.js, VERSION.txt, and service-worker.js

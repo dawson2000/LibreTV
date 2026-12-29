@@ -1311,15 +1311,17 @@ test('release metadata is bumped for this update', async () => {
 
   const changelog = await readProjectFile('CHANGELOG.md');
 
-  assert.equal(packageJson.version, '1.8.1');
-  assert.equal(lockJson.version, '1.8.1');
-  assert.equal(lockJson.packages[''].version, '1.8.1');
-  assert.match(config, /version:\s*'1\.8\.1'/);
-  assert.match(serviceWorker, /const APP_VERSION = '202612291335'/);
+  assert.equal(packageJson.version, '1.8.2');
+  assert.equal(lockJson.version, '1.8.2');
+  assert.equal(lockJson.packages[''].version, '1.8.2');
+  assert.match(config, /version:\s*'1\.8\.2'/);
+  assert.match(serviceWorker, /const APP_VERSION = '202612291544'/);
+  assert.equal(versionTxt, '202612291544');
   assert.match(serviceWorker, /'\/js\/player-recommendations\.js'/);
   assert.match(serviceWorker, /'\/js\/mobile-fullscreen\.js'/);
   assert.match(serviceWorker, /'\/css\/theme\.css'/);
   assert.match(serviceWorker, /'\/js\/source-speed\.js'/);
+  assert.match(changelog, /## 1\.8\.2 - 2026-12-29[\s\S]*?proxy-headers\.mjs/);
   assert.match(changelog, /## 1\.8\.1 - 2026-12-29[\s\S]*?CookieManager\.flush/);
   assert.match(changelog, /## 1\.8\.0 - 2026-12-29[\s\S]*?ssrf\.mjs/);
   assert.match(changelog, /## 1\.7\.1 - 2026-12-28[\s\S]*?probeSourceTiers/);
