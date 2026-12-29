@@ -146,6 +146,7 @@ let progressSaveInterval = null; // 定期保存进度的计时器
 let currentVideoUrl = ''; // 记录当前实际的视频URL
 let playbackRestoreApplied = false; // 防止同一视频重复恢复进度
 let autoplayMutedNoticeShown = false; // 防止自动播放静音提示刷屏
+let autoplayMutedNoticeCleanup = null; // 自动播放静音提示事件清理器
 let previewVideo = null; // 进度条预览使用的独立视频元素
 let previewHls = null; // 进度条预览使用的独立 HLS 实例
 let progressPreviewEl = null; // 进度条预览浮层
@@ -259,6 +260,8 @@ function clearPlaybackTimers() {
     }
 }
 
+let hlsNetworkRetryTimer = null; // HLS 启动阶段网络错误指数退避重试计时器
+
 function destroyCurrentHls() {
     if (hlsVideoListenersCleanup) {
         hlsVideoListenersCleanup();
@@ -272,6 +275,8 @@ function destroyCurrentHls() {
     }
     currentHls = null;
     statsTracker = null;
+    clearTimeout(hlsNetworkRetryTimer);
+    hlsNetworkRetryTimer = null;
     clearTimeout(playbackRecoveryTimer);
     playbackRecoveryTimer = null;
     playbackRecovery = null;
@@ -430,6 +435,10 @@ function restorePlaybackPosition() {
 // 画面上放一个「点按开启声音」按钮；点页面任何地方（或按任意键）都会恢复声音。
 function showAutoplayMutedNotice() {
     if (autoplayMutedNoticeShown) return;
+    if (autoplayMutedNoticeCleanup) {
+        autoplayMutedNoticeCleanup();
+        autoplayMutedNoticeCleanup = null;
+    }
     autoplayMutedNoticeShown = true;
 
     const host = art?.template?.$player;
@@ -447,10 +456,17 @@ function showAutoplayMutedNotice() {
 
     // 只用点按（click）和按键：滑动页面结束时的 touchend 不算用户操作，此时取消静音 iPhone 会直接把视频暂停
     const events = ['click', 'keydown'];
+    const videoEl = art?.video || null;
+    let cleaned = false;
     const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
         events.forEach(name => document.removeEventListener(name, restoreSound, true));
-        art?.video?.removeEventListener('volumechange', onVolumeChange);
+        videoEl?.removeEventListener('volumechange', onVolumeChange);
         button?.remove();
+        if (autoplayMutedNoticeCleanup === cleanup) {
+            autoplayMutedNoticeCleanup = null;
+        }
     };
     function restoreSound(event) {
         if (event.type === 'keydown' && event.key === 'Escape') return;
@@ -466,10 +482,11 @@ function showAutoplayMutedNotice() {
         cleanup();
     }
     function onVolumeChange() {
-        if (art?.video && !art.video.muted) cleanup();
+        if (videoEl && !videoEl.muted) cleanup();
     }
     events.forEach(name => document.addEventListener(name, restoreSound, true));
-    art?.video?.addEventListener('volumechange', onVolumeChange);
+    videoEl?.addEventListener('volumechange', onVolumeChange);
+    autoplayMutedNoticeCleanup = cleanup;
 }
 
 function tryStartPlayback() {
@@ -695,12 +712,17 @@ function setupWebFullscreenRotation() {
         art.emit('resize');
     };
     let timer = null;
+    let fullscreenTimer = null;
     const later = () => { clearTimeout(timer); timer = setTimeout(apply, 120); };
-    art.on('fullscreenWeb', () => setTimeout(apply, 0));
+    art.on('fullscreenWeb', () => { clearTimeout(fullscreenTimer); fullscreenTimer = setTimeout(apply, 0); });
     art.on('video:loadedmetadata', later);
     window.addEventListener('resize', later);
     window.addEventListener('orientationchange', later);
     art.on('destroy', () => {
+        clearTimeout(timer);
+        clearTimeout(fullscreenTimer);
+        timer = null;
+        fullscreenTimer = null;
         window.removeEventListener('resize', later);
         window.removeEventListener('orientationchange', later);
     });
@@ -2451,6 +2473,10 @@ function initPlayer(videoUrl) {
 
     destroyProgressPreview();
     playbackRestoreApplied = false;
+    if (autoplayMutedNoticeCleanup) {
+        autoplayMutedNoticeCleanup();
+        autoplayMutedNoticeCleanup = null;
+    }
     autoplayMutedNoticeShown = false;
     preferredRateApplied = false;
     resetEpisodePlaybackState();
@@ -2600,11 +2626,11 @@ function initPlayer(videoUrl) {
 
                 hls.on(Hls.Events.ERROR, function (event, data) {
                     if (data?.response?.code === 401) {
+                        const loadingEl = document.getElementById('player-loading');
+                        if (loadingEl) loadingEl.style.display = 'none';
                         window.handleAuthExpired?.();
                         return;
                     }
-                    // 增加错误计数
-                    errorCount++;
 
                     // 开播后的致命错误：hls.js 已停止加载，必须主动恢复，否则会一直转圈
                     if (data.fatal && playbackStarted) {
@@ -2628,15 +2654,26 @@ function initPlayer(videoUrl) {
 
                     // 如果是致命错误，且视频未播放
                     if (data.fatal && !playbackStarted) {
+                        errorCount++;
                         const classifiedError = classifyPlaybackError(data, { url });
+                        const statusCode = data?.response?.code;
                         // 尝试恢复错误
                         switch (data.type) {
                             case Hls.ErrorTypes.NETWORK_ERROR:
-                                if (errorCount > 3 && !errorDisplayed) {
-                                    errorDisplayed = true;
-                                    showError(classifiedError);
-                                } else {
-                                    hls.startLoad();
+                                if (statusCode === 403 || statusCode === 404 || (errorCount > 3 && !errorDisplayed)) {
+                                    if (!errorDisplayed) {
+                                        errorDisplayed = true;
+                                        showError(classifiedError);
+                                    }
+                                } else if (!errorDisplayed) {
+                                    const delay = Math.min(8000, 1000 * 2 ** Math.max(0, errorCount - 1));
+                                    clearTimeout(hlsNetworkRetryTimer);
+                                    hlsNetworkRetryTimer = setTimeout(() => {
+                                        hlsNetworkRetryTimer = null;
+                                        if (currentHls === hls && !playbackStarted && !errorDisplayed) {
+                                            hls.startLoad();
+                                        }
+                                    }, delay);
                                 }
                                 break;
                             case Hls.ErrorTypes.MEDIA_ERROR:
@@ -3210,12 +3247,15 @@ function playEpisode(index) {
     videoHasEnded = false; // 重置视频结束标志
     playbackRestoreApplied = false;
     preferredRateApplied = false;
+    if (autoplayMutedNoticeCleanup) {
+        autoplayMutedNoticeCleanup();
+        autoplayMutedNoticeCleanup = null;
+    }
+    autoplayMutedNoticeShown = false;
     nextEpisodeCard?.reset();
     resetEpisodePlaybackState();
     clearPlaybackTimers();
     destroyProgressPreview();
-
-    clearVideoProgress();
 
     // 更新URL参数（不刷新页面）
     const currentUrl = new URL(window.location.href);
@@ -3225,12 +3265,12 @@ function playEpisode(index) {
     currentUrl.searchParams.set('episodeName', currentEpisodeNames[index] || '');
     window.history.replaceState({}, '', currentUrl.toString());
 
-    if (isWebkit) {
+    if (isWebkit || !art) {
         initPlayer(url);
     } else {
         destroyCurrentHls();
         const nextType = isM3u8StreamUrl(url) ? 'm3u8' : 'auto';
-        if (art && art.type !== nextType) {
+        if (art.type !== nextType) {
             art.type = nextType;
         }
         art.switch = url;
@@ -4133,8 +4173,14 @@ async function switchToResource(sourceKey, vodId) {
         hideLoading();
         const targetIndex = await QuickPlay.resolveSwitchIndex(data, { source_code: sourceKey, vod_id: vodId });
         if (targetIndex < 0) return;
-        const sameEpisode = data.episodeNames?.[targetIndex] && QuickPlay.historyInfo().episodeName &&
-            data.episodeNames[targetIndex] === QuickPlay.historyInfo().episodeName;
+        const normalizeEpisodeName = label => {
+            if (window.QuickPlay?.logic?.episodeKey) return window.QuickPlay.logic.episodeKey(label);
+            return String(label || '').normalize('NFKC').toLowerCase().replace(/\s+/g, '').replace(/第0*(\d+)[集话期]/g, '$1').replace(/^0+(?=\d)/, '');
+        };
+        const targetEpisodeName = data.episodeNames?.[targetIndex] || '';
+        const currentEpisodeName = QuickPlay.historyInfo().episodeName || '';
+        const sameEpisode = Boolean(targetEpisodeName && currentEpisodeName &&
+            normalizeEpisodeName(targetEpisodeName) === normalizeEpisodeName(currentEpisodeName));
         localStorage.setItem('currentEpisodeNames', JSON.stringify(data.episodeNames || []));
         window.EpisodeContext?.write({source:sourceKey, id:vodId, episodes:data.episodes, episodeNames:data.episodeNames || []});
 

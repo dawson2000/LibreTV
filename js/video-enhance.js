@@ -289,11 +289,16 @@ void main() {
 
     // One enhancer per player. host: the player element (.art-video-player); video: its <video>.
     function create({ host, video, notify = () => {} }) {
-        const canvas = document.createElement('canvas');
-        canvas.className = 'video-enhance-canvas';
-        canvas.setAttribute('aria-hidden', 'true');
-        canvas.hidden = true;
+        function createCanvas() {
+            const element = document.createElement('canvas');
+            element.className = 'video-enhance-canvas';
+            element.setAttribute('aria-hidden', 'true');
+            element.hidden = true;
+            return element;
+        }
+        let canvas = createCanvas();
         video.after(canvas);
+        let contextLost = false;
 
         let gl = null;
         let easu = null;
@@ -304,11 +309,13 @@ void main() {
         let sourceTexture = null;
         let restoreTexture = null;
         let statsTexture = null;
+        let sourceSize = { width: 0, height: 0 };
         let restoreSize = '';
         let levels = null;
         let statsAt = 0;
         let middleTexture = null;
         let framebuffer = null;
+        let buffer = null;
         let mode = 'off';
         let frameRequest = 0;
         let usesFrameCallback = false;
@@ -320,8 +327,38 @@ void main() {
         let resizeObserver = null;
         let destroyed = false;
 
+        function hideCanvas() {
+            canvas.hidden = true;
+            host.classList.remove('video-enhance-on');
+        }
+
+        function resetResources() {
+            gl = null;
+            easu = null;
+            rcas = null;
+            restore = null;
+            uniforms = null;
+            sourceTexture = null;
+            middleTexture = null;
+            restoreTexture = null;
+            statsTexture = null;
+            framebuffer = null;
+            buffer = null;
+            sourceSize = { width: 0, height: 0 };
+            restoreSize = '';
+            size = { width: 0, height: 0 };
+            last = { source: '', output: '' };
+        }
+
         function setup() {
             if (gl) return true;
+            // A canvas whose WebGL context was lost can never yield a live context again; swap in a fresh one.
+            if (contextLost) {
+                const nextCanvas = createCanvas();
+                canvas.replaceWith(nextCanvas);
+                canvas = nextCanvas;
+                contextLost = false;
+            }
             const context = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: false, preserveDrawingBuffer: false, powerPreference: 'high-performance' });
             if (!context) return false;
             try {
@@ -346,7 +383,7 @@ void main() {
                         sharpness: gl.getUniformLocation(rcas, 'sharpness')
                     }
                 };
-                const buffer = gl.createBuffer();
+                buffer = gl.createBuffer();
                 gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
                 gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
                 gl.enableVertexAttribArray(0);
@@ -362,8 +399,8 @@ void main() {
                 canvas.addEventListener('webglcontextlost', event => {
                     event.preventDefault();
                     stop();
-                    gl = null;
-                    uniforms = null;
+                    contextLost = true;
+                    resetResources();
                     onContextLost();
                 }, { once: true });
                 return true;
@@ -376,16 +413,8 @@ void main() {
                 if (restoreTexture) context.deleteTexture(restoreTexture);
                 if (statsTexture) context.deleteTexture(statsTexture);
                 if (framebuffer) context.deleteFramebuffer(framebuffer);
-                gl = null;
-                easu = null;
-                rcas = null;
-                restore = null;
-                uniforms = null;
-                sourceTexture = null;
-                middleTexture = null;
-                restoreTexture = null;
-                statsTexture = null;
-                framebuffer = null;
+                if (buffer) context.deleteBuffer(buffer);
+                resetResources();
                 throw error;
             }
         }
@@ -411,8 +440,14 @@ void main() {
             const height = video.videoHeight;
             gl.bindTexture(gl.TEXTURE_2D, sourceTexture);
             try {
-                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, video);
+                if (sourceSize.width === width && sourceSize.height === height) {
+                    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, video);
+                } else {
+                    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, video);
+                    sourceSize = { width, height };
+                }
             } catch (error) {
+                sourceSize = { width: 0, height: 0 };
                 // A cross-origin source without CORS cannot be read.
                 setMode('off', { remember: false });
                 notify('这个视频的来源不允许画质增强，已恢复原画');
@@ -553,8 +588,13 @@ void main() {
             levels = null;
             if (wanted !== 'off') {
                 try {
-                    if (!setup()) { notify('这个浏览器不支持 WebGL2，无法开启画质增强'); return 'off'; }
+                    if (!setup()) {
+                        hideCanvas();
+                        notify('这个浏览器不支持 WebGL2，无法开启画质增强');
+                        return 'off';
+                    }
                 } catch (error) {
+                    hideCanvas();
                     console.warn('画质增强初始化失败:', error);
                     notify('画质增强初始化失败，已恢复原画');
                     return 'off';

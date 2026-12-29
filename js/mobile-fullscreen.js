@@ -35,6 +35,7 @@ window.createMobileFullscreenControls = function createMobileFullscreenControls(
     let suppressClickUntil = 0;
     let chromeTimer = null;
     let levelTimer = null;
+    let moreTimer = null;
     let seeking = false;
 
     function formatTime(seconds) {
@@ -187,6 +188,14 @@ window.createMobileFullscreenControls = function createMobileFullscreenControls(
         gesture = null;
     }
 
+    function onCancel() {
+        if (gesture?.mode === 'seek') {
+            clearTimeout(levelTimer);
+            level.classList.remove('visible');
+        }
+        gesture = null;
+    }
+
     function onSeek() {
         seeking = true;
         const duration = Number.isFinite(video.duration) ? video.duration : 0;
@@ -220,7 +229,8 @@ window.createMobileFullscreenControls = function createMobileFullscreenControls(
     chrome.querySelector('.mobile-fullscreen-more').addEventListener('click', () => {
         // ArtPlayer closes its settings on any click outside them, this one included: open after it.
         const open = !art.setting.show;
-        setTimeout(() => { art.setting.show = open; }, 0);
+        clearTimeout(moreTimer);
+        moreTimer = setTimeout(() => { moreTimer = null; art.setting.show = open; }, 0);
         showChrome();
     });
     seek.addEventListener('input', onSeek);
@@ -228,7 +238,7 @@ window.createMobileFullscreenControls = function createMobileFullscreenControls(
     player.addEventListener('touchstart', onStart, {passive: true, capture: true});
     player.addEventListener('touchmove', onMove, {passive: false, capture: true});
     player.addEventListener('touchend', onEnd, {passive: false, capture: true});
-    player.addEventListener('touchcancel', onEnd, {passive: false, capture: true});
+    player.addEventListener('touchcancel', onCancel, {passive: true, capture: true});
     video.addEventListener('timeupdate', update);
     video.addEventListener('durationchange', update);
     video.addEventListener('play', update);
@@ -243,13 +253,14 @@ window.createMobileFullscreenControls = function createMobileFullscreenControls(
         destroy() {
             clearTimeout(chromeTimer);
             clearTimeout(levelTimer);
+            clearTimeout(moreTimer);
             video.style.filter = '';
             player.classList.remove('mobile-fullscreen-interaction', 'mobile-fullscreen-chrome-visible');
             player.removeEventListener('touchstart', onStart, true);
             player.removeEventListener('click', onFullscreenControl, true);
             player.removeEventListener('touchmove', onMove, true);
             player.removeEventListener('touchend', onEnd, true);
-            player.removeEventListener('touchcancel', onEnd, true);
+            player.removeEventListener('touchcancel', onCancel, true);
             video.removeEventListener('timeupdate', update);
             video.removeEventListener('durationchange', update);
             video.removeEventListener('play', update);

@@ -65,12 +65,18 @@
                 mediaSequence = Number(line.slice(22)) || 0;
             } else if (line.startsWith('#EXT-X-KEY:')) {
                 const attributes = parseAttributes(line.slice(11));
-                key = attributes.METHOD && attributes.METHOD !== 'NONE'
-                    ? { method: attributes.METHOD, uri: resolveUrl(attributes.URI, baseUrl), iv: attributes.IV || '' }
-                    : null;
+                if (!attributes.METHOD || attributes.METHOD === 'NONE') {
+                    key = null;
+                } else {
+                    const rawUri = String(attributes.URI || '').trim();
+                    if (!rawUri) throw new Error('播放列表密钥缺少有效的 URI');
+                    key = { method: attributes.METHOD, uri: resolveUrl(rawUri, baseUrl), iv: attributes.IV || '' };
+                }
             } else if (line.startsWith('#EXT-X-MAP:')) {
                 const attributes = parseAttributes(line.slice(11));
-                map = { url: resolveUrl(attributes.URI, baseUrl), byterange: parseByteRange(attributes.BYTERANGE) };
+                const rawUri = String(attributes.URI || '').trim();
+                if (!rawUri) throw new Error('播放列表初始化分片缺少有效的 URI');
+                map = { url: resolveUrl(rawUri, baseUrl), byterange: parseByteRange(attributes.BYTERANGE) };
                 mapKeys.set(map, key);
             } else if (line.startsWith('#EXTINF:')) {
                 duration = Number.parseFloat(line.slice(8)) || 0;
@@ -157,10 +163,36 @@
         for (let attempt = 0; attempt <= RETRIES; attempt++) {
             try {
                 const response = await fetch(url, { signal, headers: range ? { Range: `bytes=${range.start}-${range.end}` } : undefined });
-                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                if (!response.ok) {
+                    await response.body?.cancel?.().catch(() => {});
+                    if (response.status === 401) window.handleAuthExpired?.();
+                    const error = new Error(`HTTP ${response.status}`);
+                    if (response.status === 401 || response.status === 403 || response.status === 404) {
+                        error.noRetry = true;
+                    }
+                    throw error;
+                }
+                if (range) {
+                    if (response.status !== 206) {
+                        await response.body?.cancel?.().catch(() => {});
+                        const error = new Error(`服务器不支持分片范围请求 (HTTP ${response.status})`);
+                        error.noRetry = true;
+                        throw error;
+                    }
+                    const contentRange = response.headers?.get?.('content-range') || response.headers?.get?.('Content-Range') || '';
+                    if (contentRange) {
+                        const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(contentRange.trim());
+                        if (!match || Number(match[1]) !== range.start || Number(match[2]) < range.start || Number(match[2]) > range.end) {
+                            await response.body?.cancel?.().catch(() => {});
+                            const error = new Error(`服务器返回了异常的范围响应 (${contentRange})`);
+                            error.noRetry = true;
+                            throw error;
+                        }
+                    }
+                }
                 return new Uint8Array(await response.arrayBuffer());
             } catch (error) {
-                if (signal?.aborted) throw error;
+                if (signal?.aborted || error?.noRetry) throw error;
                 lastError = error;
                 if (attempt < RETRIES) await sleep(800 * 2 ** attempt, signal);
             }
@@ -194,13 +226,19 @@
             return { streamed: true, write: chunk => stream.write(chunk), close: () => stream.close(), abort: () => stream.abort().catch(() => {}) };
         }
         const parts = [];
+        let outName = fileName;
+        let outMime = mime;
         return {
             streamed: false,
+            setFileInfo(nextName, nextMime) {
+                if (nextName) outName = nextName;
+                if (nextMime) outMime = nextMime;
+            },
             write: chunk => { parts.push(chunk); },
             close: () => {
                 const link = document.createElement('a');
-                link.href = URL.createObjectURL(new Blob(parts, { type: mime }));
-                link.download = fileName;
+                link.href = URL.createObjectURL(new Blob(parts, { type: outMime }));
+                link.download = outName;
                 document.body.appendChild(link);
                 link.click();
                 parts.length = 0;
@@ -260,7 +298,18 @@
         async function run() {
             const isPlaylist = isM3u8(url);
             const extension = format === 'ts' ? '.ts' : '.mp4';
-            const name = `${safeFileName(fileName)}${extension}`;
+            let name = `${safeFileName(fileName)}${extension}`;
+            if (!isPlaylist && typeof window.showSaveFilePicker !== 'function') {
+                // Direct anchor download avoids buffering a whole MP4 into RAM.
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = name;
+                link.rel = 'noopener';
+                document.body.appendChild(link);
+                link.click();
+                link.remove();
+                return { name, bytes: 0, streamed: false, direct: true };
+            }
             // The save dialog must open while the click still counts as a user action.
             writer = await openWriter(name, format === 'ts' ? 'video/mp2t' : 'video/mp4', extension);
             const started = Date.now();
@@ -274,7 +323,11 @@
             if (!isPlaylist) {
                 // A plain video file: stream it straight through.
                 const response = await fetch(url, { signal });
-                if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
+                if (!response.ok || !response.body) {
+                    if (response.status === 401) window.handleAuthExpired?.();
+                    await response.body?.cancel?.().catch(() => {});
+                    throw new Error(`HTTP ${response.status}`);
+                }
                 const total = Number(response.headers.get('content-length')) || 0;
                 const reader = response.body.getReader();
                 for (;;) {
@@ -291,6 +344,14 @@
             const segments = await loadMediaPlaylist(url, { signal, filterAds });
             if (segments.some(segment => segment.key && segment.key.method !== 'AES-128')) throw new Error('这个视频使用了不支持的加密方式');
             const fmp4 = segments.some(segment => Boolean(segment.map));
+            if (fmp4 && format === 'ts') {
+                const mp4Name = `${safeFileName(fileName)}.mp4`;
+                if (writer.streamed) {
+                    throw Object.assign(new Error('该视频为 fMP4 分片，请改存为 MP4'), { canSaveAsMp4: true });
+                }
+                name = mp4Name;
+                writer.setFileInfo?.(mp4Name, 'video/mp4');
+            }
             const remux = !fmp4 && format === 'mp4';
             if (remux) await loadScript(MUX_SCRIPT);
             const remuxer = remux ? createRemuxer() : null;
@@ -464,9 +525,15 @@
         });
         window.addEventListener('beforeunload', warnBeforeLeaving);
         job.promise.then(result => {
+            const sizeText = result.bytes ? `（${formatBytes(result.bytes)}）` : '';
+            const statusText = result.direct
+                ? '已交给浏览器直接下载，请在下载列表中查看'
+                : result.streamed
+                    ? '已保存到你选择的位置'
+                    : '已交给浏览器保存，请在下载列表中查看';
             setPanel({
                 title: '下载完成', fraction: 1,
-                text: `${result.name}（${formatBytes(result.bytes)}）${result.streamed ? '已保存到你选择的位置' : '已交给浏览器保存，请在下载列表中查看'}`,
+                text: `${result.name}${sizeText}${statusText}`,
                 actions: [['关闭', () => { panel.hidden = true; }, true]]
             });
         }).catch(error => {
@@ -477,6 +544,7 @@
             }
             const actions = [['重试', () => start({ url, fileName, filterAds, format }), true], ['关闭', () => { panel.hidden = true; }]];
             if (error?.canSaveAsTs) actions.unshift(['改存为 TS', () => start({ url, fileName, filterAds, format: 'ts' }), true]);
+            if (error?.canSaveAsMp4) actions.unshift(['改存为 MP4', () => start({ url, fileName, filterAds, format: 'mp4' }), true]);
             setPanel({ title: '下载失败', fraction: null, text: `${error?.message || error}`, actions });
         }).finally(() => {
             job = null;

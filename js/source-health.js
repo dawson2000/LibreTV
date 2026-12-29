@@ -47,8 +47,12 @@ function loadSourceHealthReport() {
 }
 
 function saveSourceHealthReport(report) {
-    localStorage.setItem(SOURCE_HEALTH_STORAGE_KEY, JSON.stringify(report));
-    localStorage.setItem(SOURCE_HEALTH_CHECKED_AT_KEY, report.checkedAt || new Date().toISOString());
+    try {
+        localStorage.setItem(SOURCE_HEALTH_STORAGE_KEY, JSON.stringify(report));
+        localStorage.setItem(SOURCE_HEALTH_CHECKED_AT_KEY, report.checkedAt || new Date().toISOString());
+    } catch (error) {
+        console.warn('保存源健康报告失败:', error);
+    }
 }
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
@@ -74,7 +78,13 @@ async function fetchApiJson(path) {
     if (!response) {
         throw new Error('详情请求被密码保护拦截');
     }
+    if (response.status === 401) {
+        window.handleAuthExpired?.();
+        await response.body?.cancel?.().catch(() => {});
+        throw new Error('登录已过期，请重新验证');
+    }
     if (!response.ok) {
+        await response.body?.cancel?.().catch(() => {});
         throw new Error(`详情请求失败: ${response.status}`);
     }
     return response.json();
@@ -85,16 +95,21 @@ async function probePlayableUrl(url) {
         return { ok: false, message: '未返回可播放链接' };
     }
 
+    let response = null;
     try {
         const proxyUrl = window.PROXY_URL || '/proxy/';
         const proxiedUrl = `${proxyUrl}${encodeURIComponent(url)}?probe=1`;
-        const response = await fetchWithTimeout(proxiedUrl, {
+        response = await fetchWithTimeout(proxiedUrl, {
             headers: {
                 Range: 'bytes=0-2048',
                 Accept: url.includes('.m3u8') ? 'application/vnd.apple.mpegurl,text/plain,*/*' : '*/*'
             }
         }, 12000);
 
+        if (response.status === 401) {
+            window.handleAuthExpired?.();
+            return { ok: false, message: '登录已过期，请重新验证' };
+        }
         if (!response.ok) {
             return { ok: false, message: `m3u8 检测失败: ${response.status}` };
         }
@@ -102,6 +117,8 @@ async function probePlayableUrl(url) {
     } catch (error) {
         const message = error?.name === 'AbortError' ? 'm3u8 检测超时' : `m3u8 检测失败: ${error?.message || '网络错误'}`;
         return { ok: false, message };
+    } finally {
+        await response?.body?.cancel?.().catch(() => {});
     }
 }
 

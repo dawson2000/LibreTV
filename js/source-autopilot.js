@@ -258,67 +258,92 @@
         );
     }
 
+    async function withSharedProbeLock(owner, task) {
+        while (window.__libretvSourceProbeLock?.promise) {
+            try { await window.__libretvSourceProbeLock.promise; } catch { /* ignore */ }
+        }
+        let release;
+        const promise = new Promise(resolve => { release = resolve; });
+        const token = { owner, promise, startedAt: Date.now() };
+        window.__libretvSourceProbeLock = token;
+        try {
+            return await task();
+        } finally {
+            if (window.__libretvSourceProbeLock === token) {
+                window.__libretvSourceProbeLock = null;
+            }
+            release();
+        }
+    }
+
     async function run({ force = false } = {}) {
-        const state = read(STATE_KEY, {});
-        if (!force && Date.now() - (state.lastRunAt || 0) < RUN_INTERVAL_MS) return null;
+        const initialState = read(STATE_KEY, {});
+        if (!force && Date.now() - (initialState.lastRunAt || 0) < RUN_INTERVAL_MS) return null;
         if (navigator.onLine === false) return null;
         if (isAuthBlocked()) return null;
 
-        const targets = probeTargets();
-        const day = dayOf(Date.now());
-        let history = read(HISTORY_KEY, {});
-        const results = [];
-        if (window.SourceUtils?.mapWithConcurrency) {
-            await window.SourceUtils.mapWithConcurrency(targets, 3, async id => {
-                const result = await probe(id);
-                if (result) results.push([id, result]);
-            });
-        } else {
-            let next = 0;
-            await Promise.all(Array.from({ length: Math.min(3, targets.length) }, async () => {
-                while (next < targets.length) {
-                    const id = targets[next++];
+        return withSharedProbeLock('autopilot', async () => {
+            const state = read(STATE_KEY, {});
+            if (!force && Date.now() - (state.lastRunAt || 0) < RUN_INTERVAL_MS) return null;
+            if (navigator.onLine === false) return null;
+            if (isAuthBlocked()) return null;
+
+            const targets = probeTargets();
+            const day = dayOf(Date.now());
+            let history = read(HISTORY_KEY, {});
+            const results = [];
+            if (window.SourceUtils?.mapWithConcurrency) {
+                await window.SourceUtils.mapWithConcurrency(targets, 3, async id => {
                     const result = await probe(id);
                     if (result) results.push([id, result]);
+                });
+            } else {
+                let next = 0;
+                await Promise.all(Array.from({ length: Math.min(3, targets.length) }, async () => {
+                    while (next < targets.length) {
+                        const id = targets[next++];
+                        const result = await probe(id);
+                        if (result) results.push([id, result]);
+                    }
+                }));
+            }
+            if (!results.length || isOutage(results)) return null;
+            for (const [id, result] of results) history = addEntry(history, id, { day, ...result });
+            // Drop history of sources that left the list.
+            for (const id of Object.keys(history)) if (!sites()[id] && !id.startsWith('custom_')) delete history[id];
+            write(HISTORY_KEY, history);
+
+            const fresh = read(STATE_KEY, {});
+            const outcome = decide({ history, selected: selectedIds(), siteMap: sites(), state: fresh });
+            fresh.lastRunAt = Date.now();
+            fresh.disabled = fresh.disabled || {};
+            if (outcome.disable.length || outcome.enable.length) {
+                const disabledSet = new Set(outcome.disable.map(item => item.id));
+                const next = selectedIds().filter(id => !disabledSet.has(id));
+                for (const id of outcome.enable) {
+                    if (!next.includes(id)) next.push(id);
                 }
-            }));
-        }
-        if (!results.length || isOutage(results)) return null;
-        for (const [id, result] of results) history = addEntry(history, id, { day, ...result });
-        // Drop history of sources that left the list.
-        for (const id of Object.keys(history)) if (!sites()[id] && !id.startsWith('custom_')) delete history[id];
-        write(HISTORY_KEY, history);
-
-        const outcome = decide({ history, selected: selectedIds(), siteMap: sites(), state });
-        const fresh = read(STATE_KEY, {});
-        fresh.lastRunAt = Date.now();
-        fresh.disabled = fresh.disabled || {};
-        if (outcome.disable.length || outcome.enable.length) {
-            const disabledSet = new Set(outcome.disable.map(item => item.id));
-            const next = selectedIds().filter(id => !disabledSet.has(id));
-            for (const id of outcome.enable) {
-                if (!next.includes(id)) next.push(id);
+                applySelected(next);
             }
-            applySelected(next);
-        }
-        for (const item of outcome.disable) {
-            fresh.disabled[item.id] = { at: Date.now(), reason: item.reason, replacement: item.replacement };
-        }
-        const newSuggestions = outcome.suggestions.filter(id => !(fresh.suggestions || []).includes(id));
-        fresh.suggestions = outcome.suggestions;
-        write(STATE_KEY, fresh);
-
-        if (typeof window.showToast === 'function') {
             for (const item of outcome.disable) {
-                window.showToast(`已自动停用「${sourceName(item.id)}」：${item.reason}${item.replacement ? `，改用同源的「${sourceName(item.replacement)}」` : ''}`, 'warning');
+                fresh.disabled[item.id] = { at: Date.now(), reason: item.reason, replacement: item.replacement };
             }
-            if (newSuggestions.length) {
-                window.showToast(`发现可用的资源站「${newSuggestions.map(sourceName).join('」「')}」，可在设置中启用`, 'info');
+            const newSuggestions = outcome.suggestions.filter(id => !(fresh.suggestions || []).includes(id));
+            fresh.suggestions = outcome.suggestions;
+            write(STATE_KEY, fresh);
+
+            if (typeof window.showToast === 'function') {
+                for (const item of outcome.disable) {
+                    window.showToast(`已自动停用「${sourceName(item.id)}」：${item.reason}${item.replacement ? `，改用同源的「${sourceName(item.replacement)}」` : ''}`, 'warning');
+                }
+                if (newSuggestions.length) {
+                    window.showToast(`发现可用的资源站「${newSuggestions.map(sourceName).join('」「')}」，可在设置中启用`, 'info');
+                }
             }
-        }
-        renderHealthDots();
-        renderNotice();
-        return { history, ...outcome };
+            renderHealthDots();
+            renderNotice();
+            return { history, ...outcome };
+        });
     }
 
     function start() {

@@ -105,13 +105,18 @@ function clearLoginFailures(clientIp, kv, kvKey, schedule) {
   }
 }
 
-function jsonResponse(payload, status = 200, extraHeaders = {}, { head = false } = {}) {
+function jsonResponse(payload, status = 200, extraHeaders = {}, { head = false, secure = false } = {}) {
   const headers = new Headers({
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
     ...extraHeaders
   });
+  if (secure) {
+    headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   return new Response(head ? null : JSON.stringify(payload), { status, headers });
 }
 
@@ -127,7 +132,7 @@ function getAction(params, pathname) {
 
 async function readBodyWithLimit(request, maxBytes) {
   const declaredLength = Number(request.headers.get('Content-Length') || '0');
-  if (declaredLength > maxBytes) {
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
     return { tooLarge: true };
   }
   if (!request.body || typeof request.body.getReader !== 'function') {
@@ -159,10 +164,9 @@ async function readBodyWithLimit(request, maxBytes) {
   }
 }
 
-function isSecureRequest(request, url) {
+function isHttpsRequest(request, url) {
   const forwardedProto = (request.headers.get('X-Forwarded-Proto') || '').split(',').at(-1).trim().toLowerCase();
-  if (forwardedProto) return forwardedProto === 'https';
-  return url.protocol === 'https:';
+  return url.protocol === 'https:' || forwardedProto === 'https';
 }
 
 export async function onRequest(context) {
@@ -178,12 +182,12 @@ export async function onRequest(context) {
       };
   const url = new URL(request.url);
   const action = getAction(params, url.pathname);
-  const secure = isSecureRequest(request, url);
-  const sessionSecret = typeof env.SESSION_SECRET === 'string' ? env.SESSION_SECRET : '';
+  const secure = isHttpsRequest(request, url);
+  const sessionSecret = typeof env.SESSION_SECRET === 'string' ? env.SESSION_SECRET.trim() : '';
 
   if (action === 'status') {
     if (request.method !== 'GET' && request.method !== 'HEAD') {
-      return jsonResponse({ ok: false, error: 'Method Not Allowed' }, 405, { Allow: 'GET, HEAD' });
+      return jsonResponse({ ok: false, error: 'Method Not Allowed' }, 405, { Allow: 'GET, HEAD' }, { secure });
     }
     const canonicalHash = await resolvePasswordHash({
       password: env.PASSWORD || '',
@@ -197,24 +201,24 @@ export async function onRequest(context) {
     return jsonResponse({
       configured: Boolean(canonicalHash),
       authenticated
-    }, 200, {}, { head: request.method === 'HEAD' });
+    }, 200, {}, { head: request.method === 'HEAD', secure });
   }
 
   if (action === 'login') {
     if (request.method !== 'POST') {
-      return jsonResponse({ ok: false, error: 'Method Not Allowed' }, 405, { Allow: 'POST' });
+      return jsonResponse({ ok: false, error: 'Method Not Allowed' }, 405, { Allow: 'POST' }, { secure });
     }
     const canonicalHash = await resolvePasswordHash({
       password: env.PASSWORD || '',
       passwordHash: env.PASSWORD_HASH || ''
     });
     if (!canonicalHash) {
-      return jsonResponse({ ok: false, error: '未配置访问密码' }, 503);
+      return jsonResponse({ ok: false, error: '未配置访问密码' }, 503, {}, { secure });
     }
 
     const mediaType = (request.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
     if (mediaType !== 'application/json') {
-      return jsonResponse({ ok: false, error: 'Content-Type 必须为 application/json' }, 415);
+      return jsonResponse({ ok: false, error: 'Content-Type 必须为 application/json' }, 415, {}, { secure });
     }
 
     const clientIp = getClientIp(request);
@@ -225,21 +229,25 @@ export async function onRequest(context) {
     if (limitState.blocked) {
       return jsonResponse({ ok: false, error: '尝试次数过多，请稍后再试' }, 429, {
         'Retry-After': String(limitState.retryAfter)
-      });
+      }, { secure });
     }
 
     let body;
     try {
       const read = await readBodyWithLimit(request, MAX_LOGIN_BODY_BYTES);
       if (read.tooLarge) {
-        return jsonResponse({ ok: false, error: '请求体过大' }, 413);
+        return jsonResponse({ ok: false, error: '请求体过大' }, 413, {}, { secure });
       }
-      body = read.text ? JSON.parse(read.text) : {};
+      const trimmedText = read.text.trim();
+      if (!trimmedText) {
+        return jsonResponse({ ok: false, error: '无效的 JSON 请求' }, 400, {}, { secure });
+      }
+      body = JSON.parse(trimmedText);
       if (typeof body !== 'object' || body === null || Array.isArray(body)) {
-        return jsonResponse({ ok: false, error: '无效的 JSON 请求' }, 400);
+        return jsonResponse({ ok: false, error: '无效的 JSON 请求' }, 400, {}, { secure });
       }
     } catch {
-      return jsonResponse({ ok: false, error: '无效的 JSON 请求' }, 400);
+      return jsonResponse({ ok: false, error: '无效的 JSON 请求' }, 400, {}, { secure });
     }
 
     // 校验密码前再次检查滑窗限制，缩小并发竞态窗口。
@@ -247,7 +255,7 @@ export async function onRequest(context) {
     if (recheck.blocked) {
       return jsonResponse({ ok: false, error: '尝试次数过多，请稍后再试' }, 429, {
         'Retry-After': String(recheck.retryAfter)
-      });
+      }, { secure });
     }
 
     const password = typeof body?.password === 'string' ? body.password : '';
@@ -255,7 +263,7 @@ export async function onRequest(context) {
     const valid = await verifyPasswordInput({ password, hash }, canonicalHash);
     if (!valid) {
       recordLoginFailure(clientIp, kv, kvKey, recheck.timestamps, Date.now(), schedule);
-      return jsonResponse({ ok: false, error: '密码错误' }, 401);
+      return jsonResponse({ ok: false, error: '密码错误' }, 401, {}, { secure });
     }
 
     clearLoginFailures(clientIp, kv, kvKey, schedule);
@@ -263,17 +271,17 @@ export async function onRequest(context) {
     const maxAgeSeconds = Math.floor(SESSION_TTL_MS / 1000);
     return jsonResponse({ ok: true }, 200, {
       'Set-Cookie': buildSetCookieHeader(token, { secure, maxAgeSeconds })
-    });
+    }, { secure });
   }
 
   if (action === 'logout') {
     if (request.method !== 'POST') {
-      return jsonResponse({ ok: false, error: 'Method Not Allowed' }, 405, { Allow: 'POST' });
+      return jsonResponse({ ok: false, error: 'Method Not Allowed' }, 405, { Allow: 'POST' }, { secure });
     }
     return jsonResponse({ ok: true }, 200, {
       'Set-Cookie': buildClearCookieHeader({ secure })
-    });
+    }, { secure });
   }
 
-  return jsonResponse({ ok: false, error: 'Not Found' }, 404);
+  return jsonResponse({ ok: false, error: 'Not Found' }, 404, {}, { secure });
 }

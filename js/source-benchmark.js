@@ -82,11 +82,12 @@
     }
 
     // 每周复测：已选的源失效，或比没选的同类源慢 SLOW_RATIO 倍以上，才换成更快的那个；其余选择不动。
-    function weeklySwaps({ results, siteMap, selected }) {
+    function weeklySwaps({ results, siteMap, selected, kept = {} }) {
         const swaps = [];
         const next = [...selected];
         const taken = new Set(next.map(id => siteMap[id]?.family).filter(Boolean));
         for (const id of selected) {
+            if (kept?.[id]) continue;
             const site = siteMap[id];
             const own = results[id];
             if (!site || !own) continue;
@@ -206,22 +207,61 @@
         );
     }
 
+    function isOutageResults(results, siteMap) {
+        const entries = Object.values(results || {});
+        if (!entries.length) return true;
+        const unreachable = entries.filter(result => !result?.ok && result?.reason === '无法访问').length;
+        if (entries.length >= 3 && unreachable / entries.length >= 0.6) return true;
+        const hasNormalUsable = Object.keys(results || {}).some(id => {
+            const site = siteMap[id];
+            const result = results[id];
+            return site && !site.adult && (result?.ok || result?.searchOk);
+        });
+        return !hasNormalUsable;
+    }
+
+    async function withSharedProbeLock(owner, task) {
+        while (window.__libretvSourceProbeLock?.promise) {
+            try { await window.__libretvSourceProbeLock.promise; } catch { /* ignore */ }
+        }
+        let release;
+        const promise = new Promise(resolve => { release = resolve; });
+        const token = { owner, promise, startedAt: Date.now() };
+        window.__libretvSourceProbeLock = token;
+        try {
+            return await task();
+        } finally {
+            if (window.__libretvSourceProbeLock === token) {
+                window.__libretvSourceProbeLock = null;
+            }
+            release();
+        }
+    }
+
     let running = null;
 
     // mode: manual（设置里的按钮）/ first-run（第一次使用，后台）/ weekly（每周复测，只换明显变慢的）
     async function optimize({ mode = 'manual', onProgress } = {}) {
         if (running) return running;
         if (isAuthBlocked()) return { selected: currentSelected(), added: [], removed: [], changed: false, results: {}, light: savingData() };
-        running = (async () => {
+        running = withSharedProbeLock('benchmark', async () => {
+            if (isAuthBlocked()) return { selected: currentSelected(), added: [], removed: [], changed: false, results: {}, light: savingData() };
             const before = currentSelected();
             const { results, light } = await benchmark({ onProgress });
+            const siteMap = sites();
+            if (isOutageResults(results, siteMap)) {
+                const outageOutcome = { selected: [...before], added: [], removed: [], changed: false, swaps: [], outage: true };
+                renderNotice(outageOutcome, mode);
+                return { ...outageOutcome, results, light };
+            }
             const store = { at: Date.now(), light, results, mode };
             let outcome;
             if (mode === 'weekly') {
-                const { selected, swaps } = weeklySwaps({ results, siteMap: sites(), selected: before });
+                const kept = read('sourceAutopilotV1', {})?.kept || {};
+                const { selected, swaps } = weeklySwaps({ results, siteMap, selected: before, kept });
                 outcome = { selected, added: swaps.map(s => s.to), removed: swaps.map(s => s.from), changed: swaps.length > 0, swaps };
             } else {
-                outcome = choose({ results, siteMap: sites(), selected: before });
+                outcome = choose({ results, siteMap, selected: before });
             }
             store.undo = outcome.changed
                 ? { selected: before, at: Date.now(), added: outcome.added, removed: outcome.removed }
@@ -231,7 +271,7 @@
             if (outcome.changed) applySelection(outcome.selected);
             renderNotice(outcome, mode);
             return { ...outcome, results, light };
-        })();
+        });
         try { return await running; } finally { running = null; }
     }
 
@@ -263,6 +303,7 @@
 
     function summaryText(outcome, mode) {
         if (!outcome) return '';
+        if (outcome.outage) return mode === 'weekly' ? '' : '当前网络异常，未覆盖原有测速记录。';
         if (!outcome.changed) return mode === 'weekly' ? '' : '测速完成，当前选择已经是最快的组合。';
         const added = outcome.added.map(nameOf).join('、');
         const removed = outcome.removed.map(nameOf).join('、');
@@ -337,6 +378,6 @@
 
     window.SourceBenchmark = {
         optimize, undo, speedOf, qualityOf, formatSpeed,
-        logic: { firstEpisodeUrl, speedScore, choose, weeklySwaps }
+        logic: { firstEpisodeUrl, speedScore, choose, weeklySwaps, isOutageResults }
     };
 })();

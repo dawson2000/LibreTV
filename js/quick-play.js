@@ -51,7 +51,20 @@
     let startupTimer = null;
     let requestToken = 0;
     let activeVideo = null;
+    let attachedCleanup = null;
     let modalChoiceResolve = null;
+
+    function safeSetItem(key, value) {
+        try { localStorage.setItem(key, value); } catch { /* storage full or blocked */ }
+    }
+
+    function safeGetItem(key) {
+        try { return localStorage.getItem(key); } catch { return null; }
+    }
+
+    function safeReplaceUrl(url) {
+        try { history.replaceState({}, '', url); } catch { /* ignore history errors */ }
+    }
 
     function open(request) {
         if (window.isPasswordProtected?.() && !window.isPasswordVerified?.()) { window.showPasswordModal?.(); return; }
@@ -59,7 +72,7 @@
         url.searchParams.set('quick', '1');
         for (const key of ['title', 'year', 'kind', 'id', 'source']) if (request[key]) url.searchParams.set(key, request[key]);
         url.searchParams.set('returnUrl', location.href);
-        localStorage.setItem('lastPageUrl', location.href);
+        safeSetItem('lastPageUrl', location.href);
         location.assign(url);
     }
     function setStatus(text) {
@@ -99,7 +112,7 @@
     async function discover(session) {
         const signal = session.abortController?.signal;
         const selected = read('selectedAPIs', DEFAULT_SELECTED_APIS);
-        const protectedContent = localStorage.getItem('yellowFilterEnabled') === 'true';
+        const protectedContent = safeGetItem('yellowFilterEnabled') === 'true';
         const ranked = window.SourceAutopilot ? window.SourceAutopilot.rank(selected) : selected;
         const sources = [...new Set([session.history?.sourceName, session.request.source, ...ranked].filter(Boolean))]
             .filter(source => !protectedContent || !(API_SITES[source]?.adult || (source.startsWith('custom_') && getCustomApiInfo(source.slice(7))?.isAdult)));
@@ -122,6 +135,7 @@
     }
     function renderChoices(session, versions = false) {
         const list = document.getElementById('quickPlayChoices');
+        if (!list) return;
         list.replaceChildren();
         list.hidden = false;
         const items = versions ? groups(session.items).map(group => group[0]) : session.items;
@@ -141,9 +155,11 @@
         if (session.forced) { const item = session.forced; session.forced = null; return Promise.resolve(item); }
         return new Promise(resolve => { session.choiceResolve = item => { session.choiceResolve = null; session.forced = null; resolve(item); }; });
     }
-    async function detailFor(item) {
+    async function detailFor(item, outerSignal) {
         const params = getDetailApiParamsForSource(item.source_code);
         const controller = new AbortController();
+        const onOuterAbort = () => controller.abort();
+        outerSignal?.addEventListener?.('abort', onOuterAbort, { once: true });
         const timer = setTimeout(() => controller.abort(), 8000);
         try {
             const response = await fetch(`/api/detail?id=${encodeURIComponent(item.vod_id)}${params}`, { signal: controller.signal });
@@ -157,11 +173,12 @@
             return detail;
         } finally {
             clearTimeout(timer);
+            outerSignal?.removeEventListener?.('abort', onOuterAbort);
         }
     }
     async function select(item, session, resume = session.history) {
         const token = requestToken;
-        const detail = await detailFor(item);
+        const detail = await detailFor(item, session.abortController?.signal);
         if (token !== requestToken) throw new Error('已改为手动选择');
         let index = resume?.singleMovie && detail.episodes.length === 1 ? 0 : episodeIndex(detail, item, resume);
         if (index < 0 && session.preparing) {
@@ -169,6 +186,7 @@
             session.choosingEpisode = true;
             setStatus('无法确认上次观看的集数，请选择要播放的一集');
             const list = document.getElementById('quickPlayChoices');
+            if (!list) throw new Error('无法显示选集列表');
             list.replaceChildren();
             list.hidden = false;
             index = await new Promise(resolve => {
@@ -193,18 +211,19 @@
         for (const [key, value] of Object.entries({ title: session.request.title, source: item.source_code, id: item.vod_id, url: detail.episodes[index], index, year: info.year || session.request.year || '', kind: info.kind || session.request.kind || '' })) url.searchParams.set(key, value);
         if (resume?.playbackPosition > 0) url.searchParams.set('position', Math.floor(resume.playbackPosition));
         else url.searchParams.delete('position');
-        history.replaceState({}, '', url);
-        localStorage.setItem('currentEpisodes', JSON.stringify(detail.episodes));
-        localStorage.setItem('currentEpisodeIndex', index);
-        localStorage.setItem('currentEpisodeNames', JSON.stringify(detail.episodeNames || []));
-        window.EpisodeContext?.write({source:item.source_code, id:item.vod_id, episodes:detail.episodes, episodeNames:detail.episodeNames || []});
+        safeReplaceUrl(url);
+        safeSetItem('currentEpisodes', JSON.stringify(detail.episodes));
+        safeSetItem('currentEpisodeIndex', String(index));
+        safeSetItem('currentEpisodeNames', JSON.stringify(detail.episodeNames || []));
+        try { window.EpisodeContext?.write({source:item.source_code, id:item.vod_id, episodes:detail.episodes, episodeNames:detail.episodeNames || []}); } catch {}
         url.searchParams.set('episodeName', detail.episodeNames?.[index] || '');
-        history.replaceState({}, '', url);
+        safeReplaceUrl(url);
         session.current = { item, detail, index };
         session.request.year = url.searchParams.get('year');
         session.request.kind = url.searchParams.get('kind');
         session.items = session.items.filter(candidate => matches(candidate, session.request));
-        document.getElementById('quickPlayChoices').hidden = true;
+        const choicesList = document.getElementById('quickPlayChoices');
+        if (choicesList) choicesList.hidden = true;
         setStatus(resume?.playbackPosition > 0 ? `正在连接，准备从上次进度继续 · ${name(item.source_code)}` : `正在连接 · ${name(item.source_code)}`);
         return session.current;
     }
@@ -216,7 +235,8 @@
         const session = { request, items: [], history: findHistory(read('viewingHistory', []), request), preparing: true, manual: false, played: false, retries: 0, tried: new Set(), abortController: new AbortController() };
         state = session;
         setStatus('正在寻找播放资源…');
-        document.getElementById('videoTitle').textContent = request.title;
+        const videoTitleEl = document.getElementById('videoTitle');
+        if (videoTitleEl) videoTitleEl.textContent = request.title;
         const first = new Promise(resolve => { session.firstResolve = resolve; });
         session.discovery = discover(session);
         let item;
@@ -253,8 +273,13 @@
             try {
                 if (session.manual) {
                     const info = identity(item);
-                    session.request = { ...session.request, ...info };
-                    session.history = findHistory(read('viewingHistory', []), { ...info, source: item.source_code, id: item.vod_id });
+                    session.request = {
+                        ...session.request,
+                        ...(info.title ? { title: info.title } : {}),
+                        ...(info.year ? { year: info.year } : {}),
+                        ...(info.kind ? { kind: info.kind } : {})
+                    };
+                    session.history = findHistory(read('viewingHistory', []), { ...session.request, source: item.source_code, id: item.vod_id });
                 }
                 const selection = await select(item, session);
                 session.preparing = false;
@@ -318,6 +343,8 @@
                     const selection = await select(item, state, saved);
                     if (token !== requestToken || state.manual) break;
                     state.retrying = false;
+                    attachedCleanup?.();
+                    attachedCleanup = null;
                     activeVideo = null;
                     window.QuickPlay.useSelection(selection);
                     succeeded = true;
@@ -331,7 +358,12 @@
     }
     function attach(video) {
         clearTimeout(startupTimer);
+        if (attachedCleanup) {
+            attachedCleanup();
+            attachedCleanup = null;
+        }
         activeVideo = video;
+        if (!video) return;
         const source = new URLSearchParams(location.search).get('source');
         const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
         let frameRecorded = false;
@@ -342,7 +374,7 @@
             const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt;
             window.LibreExperience?.recordQuality(source, {started:true, firstFrameMs:elapsed});
         };
-        video.addEventListener('playing', () => {
+        const onPlaying = () => {
             if (activeVideo !== video) return;
             hasPlayed = true;
             if (state) {
@@ -353,12 +385,22 @@
             setStatus('播放中');
             if (typeof video.requestVideoFrameCallback === 'function') video.requestVideoFrameCallback(recordFirstFrame);
             else recordFirstFrame();
-        }, { once: true });
-        video.addEventListener('waiting', () => {
+        };
+        const onWaiting = () => {
             if (activeVideo === video && hasPlayed && !video.paused && !video.seeking) window.LibreExperience?.recordStall(source);
-        });
-        video.addEventListener('error', () => { if (activeVideo === video) onError(); });
-        video.addEventListener('pause', () => { if (activeVideo === video && video.readyState >= 2 && !state?.retrying) stop(); });
+        };
+        const onErrorListener = () => { if (activeVideo === video) onError(); };
+        const onPause = () => { if (activeVideo === video && video.readyState >= 2 && !state?.retrying) stop(); };
+        video.addEventListener('playing', onPlaying, { once: true });
+        video.addEventListener('waiting', onWaiting);
+        video.addEventListener('error', onErrorListener);
+        video.addEventListener('pause', onPause);
+        attachedCleanup = () => {
+            video.removeEventListener?.('playing', onPlaying);
+            video.removeEventListener?.('waiting', onWaiting);
+            video.removeEventListener?.('error', onErrorListener);
+            video.removeEventListener?.('pause', onPause);
+        };
         if (!state || state.manual) return;
         startupTimer = setTimeout(() => {
             // Loaded/paused media usually means autoplay was blocked: do not change source.
@@ -394,7 +436,7 @@
     function restart() {
         stop();
         const url = new URL(location.href); url.searchParams.delete('position');
-        history.replaceState({}, '', url);
+        safeReplaceUrl(url);
         window.clearVideoProgress?.();
         if (typeof art !== 'undefined' && art?.video) { art.video.currentTime = 0; art.video.play().catch(() => {}); }
     }
@@ -426,5 +468,5 @@
         const index = Number(params.get('index') || 0);
         return { movieYear: params.get('year') || '', movieKind: params.get('kind') || '', episodeName: params.get('episodeName') || state?.current?.detail?.episodeNames?.[index] || '' };
     }
-    window.QuickPlay = { open, prepare, manual, stop, onError, attach, details, restart, historyInfo, cancelChoice, resolveSwitchIndex, currentDetail: () => state?.current?.detail || null, logic: { matches, groups, episodeIndex, findHistory, identity } };
+    window.QuickPlay = { open, prepare, manual, stop, onError, attach, details, restart, historyInfo, cancelChoice, resolveSwitchIndex, currentDetail: () => state?.current?.detail || null, logic: { matches, groups, episodeIndex, episodeKey, findHistory, identity } };
 })();

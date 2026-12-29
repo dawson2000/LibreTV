@@ -56,8 +56,27 @@
         return items;
     }
 
+    function unwrapProxy(value) {
+        const raw = String(value || '').trim();
+        const match = /^\/proxy\/([^?#]+)/.exec(raw);
+        if (match) {
+            try { return decodeURIComponent(match[1]); } catch { return raw; }
+        }
+        try {
+            const origin = (typeof location !== 'undefined' && location?.origin && location.origin !== 'null') ? location.origin : 'http://localhost';
+            const parsed = new URL(raw, origin);
+            if (parsed.pathname.startsWith('/proxy/') && (typeof location === 'undefined' || !location?.origin || location.origin === 'null' || parsed.origin === location.origin)) {
+                const encoded = parsed.pathname.slice('/proxy/'.length);
+                if (encoded) return decodeURIComponent(encoded);
+            }
+        } catch {}
+        return raw;
+    }
+
     function locate(uri, baseUrl) {
-        const url = new URL(uri, baseUrl || undefined);
+        const rawUri = unwrapProxy(uri);
+        const rawBase = baseUrl ? unwrapProxy(baseUrl) : undefined;
+        const url = new URL(rawUri, rawBase || undefined);
         const slash = url.pathname.lastIndexOf('/');
         const name = url.pathname.slice(slash + 1);
         return {

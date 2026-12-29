@@ -22,6 +22,8 @@ function isPrivateIPv4Octets(a, b, c, _d, allowProxychainsDns = false) {
   if (a === 172 && b >= 16 && b <= 31) return true;
   // 192.0.0.0/24 (IETF Protocol Assignments) & 192.0.2.0/24 (TEST-NET-1)
   if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  // 192.88.99.0/24 (6to4 Relay Anycast, deprecated)
+  if (a === 192 && b === 88 && c === 99) return true;
   // 192.168.0.0/16 (Private)
   if (a === 192 && b === 168) return true;
   // 198.18.0.0/15 (Benchmarking)
@@ -99,6 +101,8 @@ export function isPrivateAddress(address, { allowProxychainsDns = false } = {}) 
     if (g0 === 0x0064 && g1 === 0xff9b && ((g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) || g2 === 0x0001)) return true;
     // 100::/64（Discard-Only）
     if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true;
+    // 2001:0000::/32（Teredo tunneling）
+    if (g0 === 0x2001 && g1 === 0x0000) return true;
     // 2001:db8::/32（Documentation）
     if (g0 === 0x2001 && g1 === 0x0db8) return true;
     // 2002::/16（6to4 内嵌私有/保留 IPv4，始终不豁免 224/8）
@@ -118,9 +122,36 @@ export function isPrivateAddress(address, { allowProxychainsDns = false } = {}) 
   return false;
 }
 
+export function matchesBlockedIpPrefix(address, blockedIpPrefixes = []) {
+  if (!Array.isArray(blockedIpPrefixes) || blockedIpPrefixes.length === 0) {
+    return false;
+  }
+  let ip = String(address || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const zoneIndex = ip.indexOf('%');
+  if (zoneIndex !== -1) ip = ip.slice(0, zoneIndex);
+  ip = ip.replace(/\.+$/, '');
+  if (!ip) return false;
+
+  for (const rawPrefix of blockedIpPrefixes) {
+    const prefix = String(rawPrefix || '').trim().toLowerCase();
+    if (prefix && ip.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function stripUrlCredentialsAndHash(urlInput) {
+  const parsed = urlInput instanceof URL ? new URL(urlInput.href) : new URL(String(urlInput));
+  parsed.username = '';
+  parsed.password = '';
+  parsed.hash = '';
+  return parsed;
+}
+
 export function isValidPublicUrl(
   urlString,
-  { blockedHosts = [], blockedIpPrefixes = [], allowProxychainsDns = false } = {}
+  { blockedHosts = [], blockedIpPrefixes = [] } = {}
 ) {
   if (typeof urlString !== 'string' && !(urlString instanceof URL)) {
     return false;
@@ -162,16 +193,12 @@ export function isValidPublicUrl(
     }
   }
 
-  if (Array.isArray(blockedIpPrefixes) && blockedIpPrefixes.length > 0) {
-    for (const rawPrefix of blockedIpPrefixes) {
-      const prefix = String(rawPrefix || '').trim().toLowerCase();
-      if (prefix && hostname.startsWith(prefix)) {
-        return false;
-      }
-    }
+  if (matchesBlockedIpPrefix(hostname, blockedIpPrefixes)) {
+    return false;
   }
 
-  if (isPrivateAddress(hostname, { allowProxychainsDns: Boolean(allowProxychainsDns) })) {
+  // URL 字面量（含 IP 字面量）严禁豁免 224.0.0.0/4 组播地址；allowProxychainsDns 仅限 DNS 解析阶段使用
+  if (isPrivateAddress(hostname)) {
     return false;
   }
 

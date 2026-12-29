@@ -405,6 +405,7 @@ async function handleSpecialSourceDetail(id, sourceCode) {
         if (requestUrl.origin === window.location.origin && INTERCEPTED_API_PATHS.has(requestUrl.pathname)) {
             if (window.isPasswordProtected && window.isPasswordVerified) {
                 if (window.isPasswordProtected() && !window.isPasswordVerified()) {
+                    window.handleAuthExpired?.();
                     return new Response(JSON.stringify({
                         code: 401,
                         msg: '未授权：请先完成访问验证',
@@ -417,6 +418,7 @@ async function handleSpecialSourceDetail(id, sourceCode) {
                 }
             }
             if (window.isPasswordRequired && window.isPasswordRequired()) {
+                window.handleAuthExpired?.();
                 return new Response(JSON.stringify({
                     code: 401,
                     msg: '未授权：请先配置访问密码',

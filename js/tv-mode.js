@@ -169,8 +169,11 @@
     }
 
     function isTyping(el) {
-        return el && (el.isContentEditable || /^(input|textarea|select)$/i.test(el.tagName)) &&
-            !/^(checkbox|radio|button|submit|range)$/i.test(el.type || '');
+        if (!el) return false;
+        if (el.isContentEditable) return true;
+        if (/^select$/i.test(el.tagName || '')) return false;
+        return /^(input|textarea)$/i.test(el.tagName || '') &&
+            !/^(checkbox|radio|button|submit|range|color|file|image|reset)$/i.test(el.type || '');
     }
 
     function onKeyDown(event) {
@@ -186,11 +189,15 @@
         if (direction) {
             // 竖条（弹幕设置）自己用上下键调大小，左右键照常换焦点
             if ((direction === 'up' || direction === 'down') && target?.closest?.('[data-tv-keys="vertical"]')) return;
-            // 输入框里左右键用来移动光标，到头了才离开
+            // 输入框里左右键用来移动光标，到头了才离开（selectionStart 为 null 时不困住焦点）
             if (isTyping(target) && (direction === 'left' || direction === 'right')) {
-                const atStart = target.selectionStart === 0 && target.selectionEnd === 0;
-                const atEnd = target.selectionStart === (target.value || '').length;
-                if ((direction === 'left' && !atStart) || (direction === 'right' && !atEnd)) return;
+                if (typeof target.selectionStart === 'number' && typeof target.selectionEnd === 'number') {
+                    const atStart = target.selectionStart === 0 && target.selectionEnd === 0;
+                    const atEnd = target.selectionStart === (target.value || '').length;
+                    if ((direction === 'left' && !atStart) || (direction === 'right' && !atEnd)) return;
+                } else if (target.isContentEditable) {
+                    return;
+                }
             }
             if (move(direction)) {
                 event.preventDefault();
@@ -224,10 +231,22 @@
         if (typeof episodeDrawer !== 'undefined' && episodeDrawer?.isOpen) { episodeDrawer.close(); return true; }
         const cast = document.querySelector('.cast-panel-backdrop:not([hidden])');
         if (cast) { cast.hidden = true; return true; }
+        for (const id of ['importUrlModal', 'showImportBoxModal', 'tagManageModal', 'messageBoxModal']) {
+            const overlay = document.getElementById(id);
+            if (overlay && visible(overlay)) { overlay.remove(); return true; }
+        }
+        const firstRunGuide = document.querySelector('.first-run-guide');
+        if (firstRunGuide && visible(firstRunGuide)) {
+            if (typeof dismissFirstRunGuide === 'function') dismissFirstRunGuide();
+            else firstRunGuide.remove();
+            return true;
+        }
         const modal = document.getElementById('modal');
         if (modal && !modal.classList.contains('hidden') && typeof closeModal === 'function') { closeModal(); return true; }
+        const disclaimer = document.getElementById('disclaimerModal');
+        if (disclaimer && visible(disclaimer)) { disclaimer.style.display = 'none'; return true; }
         const settings = document.querySelector('#settingsPanel.show');
-        if (settings && typeof toggleSettings === 'function') { toggleSettings(new Event('click')); return true; }
+        if (settings) { settings.classList.remove('show'); return true; }
         const history = document.querySelector('#historyPanel.show');
         if (history) { history.classList.remove('show'); return true; }
         if (p?.fullscreenWeb) { p.fullscreenWeb = false; return true; }
@@ -239,18 +258,20 @@
     if (active) {
         window.addEventListener('keydown', onKeyDown, true);
         // 播放页：开始播放后直接铺满屏幕
-        const waitForPlayer = setInterval(() => {
-            const p = player();
-            if (!p) return;
-            clearInterval(waitForPlayer);
-            const fill = () => { if (!p.fullscreenWeb && !p.fullscreen) p.fullscreenWeb = true; };
-            p.on('video:playing', fill);
-            if (!p.video.paused) fill();
-            const host = document.getElementById('player');
-            host?.setAttribute('tabindex', '0');
-            host?.focus({ preventScroll: true });
-        }, 500);
-        setTimeout(() => clearInterval(waitForPlayer), 30000);
+        if (document.getElementById?.('player')) {
+            const waitForPlayer = setInterval(() => {
+                const p = player();
+                if (!p) return;
+                clearInterval(waitForPlayer);
+                const fill = () => { if (!p.fullscreenWeb && !p.fullscreen) p.fullscreenWeb = true; };
+                p.on('video:playing', fill);
+                if (!p.video.paused) fill();
+                const host = document.getElementById('player');
+                host?.setAttribute('tabindex', '0');
+                host?.focus({ preventScroll: true });
+            }, 500);
+            setTimeout(() => clearInterval(waitForPlayer), 30000);
+        }
     }
 
     window.TVMode = { active, detectTv, logic: { nearest } };
