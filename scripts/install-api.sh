@@ -73,14 +73,18 @@ systemctl enable -q libretv-api
 systemctl restart libretv-api
 
 echo '== 自检'
+check_host="$host"
+if [ "$check_host" = "0.0.0.0" ] || [ "$check_host" = "::" ]; then
+  check_host="127.0.0.1"
+fi
 # 启动时要先探测资源站，最多等 20 秒
 for _ in $(seq 20); do
-  curl -s -o /dev/null -m 2 "http://$host:$port/api/v1" && break
+  curl -s -o /dev/null -m 2 "http://$check_host:$port/api/v1" && break
   sleep 1
 done
 systemctl is-active --quiet libretv-api || { journalctl -u libretv-api -n 20 --no-pager; exit 1; }
 check() {
-  printf 'header = "Authorization: Bearer %s"\n' "$api_key" | curl -sS -K - -m 25 -G "http://$host:$port/api/v1/play" --data-urlencode "title=$1" || true
+  printf 'header = "Authorization: Bearer %s"\n' "$api_key" | curl -sS -K - -m 25 -G "http://$check_host:$port/api/v1/play" --data-urlencode "title=$1" || true
 }
 for title in 流浪地球2 肖申克的救赎 疯狂动物城2; do
   result="$(check "$title")"

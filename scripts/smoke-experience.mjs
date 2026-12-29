@@ -1,20 +1,19 @@
 import assert from 'node:assert/strict';
-import {createHash} from 'node:crypto';
 const {chromium}=await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH || '/usr/bin/chromium',headless:true,args:['--no-sandbox']});
 const base=process.env.LIBRETV_BASE_URL || 'http://127.0.0.1:8080';
-const hash=createHash('sha256').update(process.env.LIBRETV_TEST_PASSWORD || 'browser-test-only').digest('hex');
+const password=process.env.LIBRETV_TEST_PASSWORD || 'browser-test-only';
 const context=await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true,serviceWorkers:'block'});
-await context.addInitScript(hash=>{
- localStorage.setItem('passwordVerified',JSON.stringify({verified:true,timestamp:Date.now(),passwordHash:hash}));
- localStorage.setItem('proxyAuthHash',hash);
+const loginRes=await context.request.post(new URL('/api/auth/login',base).toString(),{data:{password}});
+assert.equal(loginRes.ok(),true,`login failed with HTTP ${loginRes.status()}`);
+await context.addInitScript(()=>{
  localStorage.setItem('hasSeenDisclaimer','true');localStorage.setItem('firstRunGuideSeen','true');
  localStorage.setItem('doubanEnabled','false');
  localStorage.setItem('selectedAPIs',JSON.stringify(['ysgc','jszy']));
  localStorage.setItem('hasInitializedDefaults','true');
  localStorage.setItem('defaultApiMigrationVersion','20260511-sources-v2');
  localStorage.setItem('viewingHistory',JSON.stringify([{title:'续看测试',movieYear:'2026',movieKind:'tv',sourceName:'ysgc',vod_id:'resume',url:'player.html?title=续看测试&source=ysgc&id=resume',episodeName:'第2集',episodeIndex:1,playbackPosition:60,duration:300,timestamp:Date.now()}]));
-},hash);
+});
 let delayed=false;
 await context.route('**/proxy/**',async route=>{
  const u=new URL(route.request().url());

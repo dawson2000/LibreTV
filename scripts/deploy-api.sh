@@ -8,11 +8,15 @@ target="${1:-}"
 if [ -z "$target" ]; then sed -n '2,4s/^# \{0,1\}//p' "$0"; exit 1; fi
 cd "$(dirname "$0")/.."
 
-stage="$(ssh "$target" 'mktemp -d')"
-case "$stage" in /tmp/*) ;; *) echo "服务器返回了意外的临时目录：$stage" >&2; exit 1 ;; esac
-trap 'ssh "$target" "rm -rf -- $stage"' EXIT
+stage="$(ssh "$target" 'mktemp -d /tmp/libretv-api.XXXXXX')"
+if [[ ! "$stage" =~ ^/tmp/libretv-api\.[A-Za-z0-9_-]+$ ]]; then
+  echo "服务器返回了意外的临时目录：$stage" >&2
+  exit 1
+fi
+printf -v stage_q '%q' "$stage"
+trap 'ssh "$target" "rm -rf -- $stage_q"' EXIT
 
 git archive HEAD package.json server-api js/customer_site.js js/hls-ad-filter.js js/search-filter.js js/douban-filter.js scripts/install-api.sh |
-  ssh "$target" "tar xf - -C $stage"
+  ssh "$target" "tar xf - -C $stage_q"
 printf '%s\n' "${HOST:-}" "${PORT:-}" |
-  ssh "$target" "if [ \$(id -u) = 0 ]; then bash $stage/scripts/install-api.sh; else sudo -n bash $stage/scripts/install-api.sh; fi"
+  ssh "$target" "if [ \$(id -u) = 0 ]; then bash $stage_q/scripts/install-api.sh; else sudo -n bash $stage_q/scripts/install-api.sh; fi"
