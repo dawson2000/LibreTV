@@ -71,22 +71,33 @@
     function name(source) {
         return API_SITES[source]?.name || (source?.startsWith('custom_') ? getCustomApiInfo(source.slice(7))?.name : source) || '资源';
     }
-    async function searchSource(source, request) {
+    async function searchSource(source, request, outerSignal) {
+        if (outerSignal?.aborted) return [];
         const context = getApiSearchContext(source);
         if (!context) return [];
         const target = context.apiBaseUrl + API_CONFIG.search.path + encodeURIComponent(request.title);
-        const url = await window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(target));
+        const url = PROXY_URL + encodeURIComponent(target);
         const controller = new AbortController();
+        const onOuterAbort = () => controller.abort();
+        outerSignal?.addEventListener?.('abort', onOuterAbort, { once: true });
         const timer = setTimeout(() => controller.abort(), 6500);
         try {
             const response = await fetch(url, { signal: controller.signal });
+            if (response.status === 401) {
+                window.handleAuthExpired?.();
+                return [];
+            }
             if (!response.ok) return [];
             const data = await response.json();
             return (Array.isArray(data.list) ? data.list : []).filter(item => matches(item, request))
                 .map(item => ({ ...item, source_code: source }));
-        } catch { return []; } finally { clearTimeout(timer); }
+        } catch { return []; } finally {
+            clearTimeout(timer);
+            outerSignal?.removeEventListener?.('abort', onOuterAbort);
+        }
     }
     async function discover(session) {
+        const signal = session.abortController?.signal;
         const selected = read('selectedAPIs', DEFAULT_SELECTED_APIS);
         const protectedContent = localStorage.getItem('yellowFilterEnabled') === 'true';
         const ranked = window.SourceAutopilot ? window.SourceAutopilot.rank(selected) : selected;
@@ -94,8 +105,9 @@
             .filter(source => !protectedContent || !(API_SITES[source]?.adult || (source.startsWith('custom_') && getCustomApiInfo(source.slice(7))?.isAdult)));
         let next = 0;
         await Promise.all(Array.from({ length: Math.min(4, sources.length) }, async () => {
-            while (next < sources.length) {
-                const found = await searchSource(sources[next++], session.request);
+            while (next < sources.length && !signal?.aborted) {
+                const found = await searchSource(sources[next++], session.request, signal);
+                if (signal?.aborted) break;
                 for (const item of found) if (!session.items.some(entry => entry.source_code === item.source_code && String(entry.vod_id) === String(item.vod_id))) session.items.push(item);
                 if (session.manual && session.preparing && !session.choosingEpisode) renderChoices(session);
                 if (session.request.year && session.request.kind) {
@@ -131,11 +143,21 @@
     }
     async function detailFor(item) {
         const params = getDetailApiParamsForSource(item.source_code);
-        const response = await fetch(`/api/detail?id=${encodeURIComponent(item.vod_id)}${params}`);
-        if (!response.ok) throw new Error('详情获取失败');
-        const detail = await response.json();
-        if (!detail.episodes?.some(playable)) throw new Error('未找到播放地址');
-        return detail;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        try {
+            const response = await fetch(`/api/detail?id=${encodeURIComponent(item.vod_id)}${params}`, { signal: controller.signal });
+            if (response.status === 401) {
+                window.handleAuthExpired?.();
+                throw new Error('登录已过期，请重新验证');
+            }
+            if (!response.ok) throw new Error('详情获取失败');
+            const detail = await response.json();
+            if (!detail.episodes?.some(playable)) throw new Error('未找到播放地址');
+            return detail;
+        } finally {
+            clearTimeout(timer);
+        }
     }
     async function select(item, session, resume = session.history) {
         const token = requestToken;
@@ -191,7 +213,7 @@
         if (params.get('quick') !== '1') return true;
         if (state?.preparing) return false;
         const request = Object.fromEntries(['title', 'year', 'kind', 'id', 'source'].map(key => [key, params.get(key) || '']));
-        const session = { request, items: [], history: findHistory(read('viewingHistory', []), request), preparing: true, manual: false, played: false, retries: 0, tried: new Set() };
+        const session = { request, items: [], history: findHistory(read('viewingHistory', []), request), preparing: true, manual: false, played: false, retries: 0, tried: new Set(), abortController: new AbortController() };
         state = session;
         setStatus('正在寻找播放资源…');
         document.getElementById('videoTitle').textContent = request.title;
@@ -250,7 +272,10 @@
     function stop() {
         clearTimeout(startupTimer);
         requestToken++;
-        if (state) state.manual = true;
+        if (state) {
+            state.manual = true;
+            state.abortController?.abort();
+        }
     }
     function manual() {
         stop();
@@ -320,7 +345,10 @@
         video.addEventListener('playing', () => {
             if (activeVideo !== video) return;
             hasPlayed = true;
-            if (state) state.played = true;
+            if (state) {
+                state.played = true;
+                state.abortController?.abort();
+            }
             clearTimeout(startupTimer);
             setStatus('播放中');
             if (typeof video.requestVideoFrameCallback === 'function') video.requestVideoFrameCallback(recordFirstFrame);

@@ -6,6 +6,62 @@
     const NEXT_CARD_MAX_SECONDS = 10;
     const NEXT_CARD_MIN_DURATION = 30;
 
+    function getBaseOrigin() {
+        return (typeof location !== 'undefined' && location?.origin && location.origin !== 'null')
+            ? location.origin
+            : 'http://localhost';
+    }
+
+    function parseProxyUrl(url) {
+        const raw = String(url || '').trim();
+        if (!raw) return null;
+        const base = getBaseOrigin();
+        let parsed;
+        try {
+            parsed = new URL(raw, base);
+        } catch {
+            return null;
+        }
+        if (!parsed.pathname.startsWith('/proxy/')) return null;
+        if (/^https?:\/\//i.test(raw) && parsed.origin !== base) return null;
+        const encoded = parsed.pathname.slice('/proxy/'.length);
+        if (!encoded) return null;
+        let targetUrl = '';
+        try {
+            targetUrl = decodeURIComponent(encoded);
+        } catch {
+            return null;
+        }
+        return {
+            proxyUrl: parsed.href,
+            targetUrl,
+            search: parsed.search,
+            hash: parsed.hash
+        };
+    }
+
+    function isM3u8Url(url) {
+        const raw = String(url || '').trim();
+        if (!raw) return false;
+        const proxied = parseProxyUrl(raw);
+        const candidate = proxied ? proxied.targetUrl : raw;
+        try {
+            return /\.m3u8$/i.test(new URL(candidate, getBaseOrigin()).pathname);
+        } catch {
+            return /\.m3u8(?:[?#]|$)/i.test(candidate);
+        }
+    }
+
+    function fetchCredentialsFor(targetUrl) {
+        try {
+            const origin = (typeof location !== 'undefined' && location?.origin && location.origin !== 'null')
+                ? location.origin
+                : '';
+            if (origin && new URL(targetUrl, origin).origin === origin) return 'same-origin';
+        } catch {}
+        return 'omit';
+    }
+
     function escapeHtml(value) {
         return String(value ?? '')
             .replace(/&/g, '&amp;')
@@ -322,9 +378,10 @@
     async function preloadEpisode(url, { signal, playlistsOnly = false, fetchImpl = fetch } = {}) {
         let playlistUrl = url;
         const warmed = [];
-        if (!/\.m3u8(?:$|\?)/i.test(new URL(url).pathname + new URL(url).search)) return warmed;
+        if (!isM3u8Url(url)) return warmed;
         for (let depth = 0; depth < 3 && playlistUrl; depth++) {
-            const response = await fetchImpl(playlistUrl, { signal, mode: 'cors', credentials: 'omit' });
+            const credentials = fetchCredentialsFor(playlistUrl);
+            const response = await fetchImpl(playlistUrl, { signal, mode: credentials === 'same-origin' ? 'same-origin' : 'cors', credentials });
             if (!response.ok) return warmed;
             warmed.push(playlistUrl);
             const targets = preloadTargets(await response.text(), playlistUrl);
@@ -332,7 +389,8 @@
             if (!playlistUrl) {
                 if (playlistsOnly) return warmed;
                 for (const mediaUrl of targets.media) {
-                    const media = await fetchImpl(mediaUrl, { signal, mode: 'cors', credentials: 'omit' });
+                    const mediaCreds = fetchCredentialsFor(mediaUrl);
+                    const media = await fetchImpl(mediaUrl, { signal, mode: mediaCreds === 'same-origin' ? 'same-origin' : 'cors', credentials: mediaCreds });
                     // Reading the body is what stores it in the HTTP cache.
                     await media.arrayBuffer();
                     warmed.push(mediaUrl);
@@ -516,8 +574,15 @@
         };
     }
 
+    window.PlayerUrlUtils = {
+        isM3u8Url,
+        parseProxyUrl
+    };
+
     window.PlayerEnhancements = {
         PLAYBACK_RATES,
+        isM3u8Url,
+        parseProxyUrl,
         episodeLabel,
         shouldMuteAfterPlayRejection,
         clampSeek,
