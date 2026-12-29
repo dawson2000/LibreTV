@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { handleApi } from './api.mjs';
 import { probeSourceTiers, useSources } from './catalog.mjs';
+import { buildApiCorsHeaders } from './http-utils.mjs';
 import { fetchText } from './node-fetch.mjs';
 import { SITES } from './shared.mjs';
 
@@ -13,26 +14,13 @@ const adFilter = readFileSync(new URL('../js/hls-ad-filter.js', import.meta.url)
 const MAX_CONCURRENT_REQUESTS = 64;
 const FORBIDDEN_FETCH_METHODS = new Set(['CONNECT', 'TRACE', 'TRACK']);
 
-function buildCorsHeaders(rawCorsOrigin) {
-  const origin = String(rawCorsOrigin ?? '').trim() || '*';
-  const headers = {
-    'access-control-allow-origin': origin,
-    'access-control-allow-methods': 'GET, OPTIONS',
-    'access-control-allow-headers': 'Content-Type, Authorization, X-API-Key'
-  };
-  if (origin !== '*') {
-    headers.vary = 'Origin';
-  }
-  return headers;
-}
-
 export function createServer({
   apiKey,
   fetcher = fetchText,
   maxConcurrent = MAX_CONCURRENT_REQUESTS,
   corsOrigin = process.env.CORS_ORIGIN ?? ''
 }) {
-  const corsHeaders = buildCorsHeaders(corsOrigin);
+  const corsHeaders = buildApiCorsHeaders(corsOrigin);
   let active = 0;
   const server = http.createServer(async (req, res) => {
     if (typeof req.url !== 'string' || !req.url.startsWith('/') || req.url.startsWith('//')) {
@@ -154,11 +142,13 @@ export function createServer({
   return server;
 }
 
-export async function refreshSources(fetcher = fetchText, signal) {
+export async function refreshSources(fetcher = fetchText, signal, onTiers) {
   const tiers = await probeSourceTiers(fetcher, signal);
+  if (signal?.aborted) return [];
   const found = [...tiers.first, ...tiers.then];
   // 一个都连不上多半是服务器自己断网，保留原来的名单
   if (tiers.first.length) useSources(tiers.first, tiers.then);
+  if (typeof onTiers === 'function') onTiers(tiers, found);
   return found;
 }
 
@@ -189,10 +179,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const probeController = new AbortController();
     activeProbe = probeController;
     try {
-      const tiers = await probeSourceTiers(fetchText, probeController.signal);
+      let tiers = { first: [], then: [] };
+      const found = await refreshSources(fetchText, probeController.signal, result => {
+        tiers = result;
+      });
       if (closing || probeController.signal.aborted) return;
-      const found = [...tiers.first, ...tiers.then];
-      if (tiers.first.length) useSources(tiers.first, tiers.then);
       const text = found.length
         ? `能用的资源站（主 ${tiers.first.length} / 备用 ${tiers.then.length}）：${found.map(code => SITES[code].name).join('、')}`
         : '所有资源站都连不上，检查服务器网络';

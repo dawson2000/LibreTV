@@ -2,6 +2,7 @@
 // 由各平台传入 fetchText(url, { timeout, accept, referer, signal }) => { body, url }。
 import { DoubanFilter, SearchFilter, SITES } from './shared.mjs';
 import * as catalog from './catalog.mjs';
+import { combineSignal } from './http-utils.mjs';
 import { loadPlaylist } from './stream.mjs';
 import { guide, openapi } from './docs.mjs';
 
@@ -17,29 +18,6 @@ class ApiError extends Error {
     super(message);
     Object.assign(this, { status, code, hint, extra });
   }
-}
-
-function combineSignal(outerSignal, innerController) {
-  if (!outerSignal) return { signal: innerController.signal, cleanup: () => {} };
-  if (typeof AbortSignal.any === 'function') {
-    return { signal: AbortSignal.any([outerSignal, innerController.signal]), cleanup: () => {} };
-  }
-  const combined = new AbortController();
-  const onOuter = () => combined.abort(outerSignal.reason);
-  const onInner = () => combined.abort(innerController.signal.reason);
-  if (outerSignal.aborted) onOuter();
-  else if (innerController.signal.aborted) onInner();
-  else {
-    outerSignal.addEventListener('abort', onOuter, { once: true });
-    innerController.signal.addEventListener('abort', onInner, { once: true });
-  }
-  return {
-    signal: combined.signal,
-    cleanup: () => {
-      outerSignal.removeEventListener('abort', onOuter);
-      innerController.signal.removeEventListener('abort', onInner);
-    }
-  };
 }
 
 const id = { description: '片目编号，来自 search 或 play 的返回值，形如 ffzy:12345，不要自己编' };
@@ -343,7 +321,7 @@ async function firstPlayable(lines, params, fetchText, outerSignal) {
   for (let start = 0; start < Math.min(lines.length, 8); start += 4) {
     if (outerSignal?.aborted) throw outerSignal.reason || new DOMException('Aborted', 'AbortError');
     const controller = new AbortController();
-    const { signal, cleanup } = combineSignal(outerSignal, controller);
+    const { signal, cleanup } = combineSignal(outerSignal, controller.signal);
     const tries = lines.slice(start, start + 4).map(async line => {
       const { url } = line.episodes[line.at];
       if (!/\.m3u8(\?|$)/i.test(url)) throw new Error('不是播放列表');
@@ -379,9 +357,13 @@ function buildNextExclude(excluded, itemId, maxLen = MAX_EXCLUDE_LENGTH) {
   return kept.reverse().join(',');
 }
 
+function validApiYear(rawYear) {
+  const yearNum = /^\d{4}$/.test(String(rawYear || '')) ? Number(rawYear) : 0;
+  return yearNum >= 1900 && yearNum <= 2100 ? yearNum : null;
+}
+
 function buildSwitchLinePath(itemId, info, at, extra, nextExclude) {
-  const yearNum = /^\d{4}$/.test(String(info.year || '')) ? Number(info.year) : 0;
-  const validYear = yearNum >= 1900 && yearNum <= 2100 ? yearNum : null;
+  const validYear = validApiYear(info.year);
   const validKind = KINDS.includes(info.kind) ? info.kind : null;
   const fallbackTitle = info.title && info.title.length <= 60 ? info.title : null;
   return queryPath('/play', {
@@ -458,11 +440,24 @@ async function browse(params, { fetchText, signal }) {
     data = DoubanFilter.mapRecommend(JSON.parse(res.body));
   } catch (error) { throw upstream(error); }
   return {
-    kind: params.kind, page: params.page, has_more: start + data.received < data.total,
-    results: data.subjects.map(item => ({
-      title: item.title, year: item.year || item.meta.match(/^\d{4}/)?.[0] || null, region: item.meta.split(' · ')[1] || null, rating: Number(item.rate) || null,
-      play_path: queryPath('/play', { title: item.title, year: item.year || item.meta.match(/^\d{4}/)?.[0] })
-    }))
+    kind: params.kind,
+    page: params.page,
+    has_more: data.received > 0 && start + data.received < data.total,
+    results: data.subjects.map(item => {
+      const metaParts = String(item.meta || '').split(' · ').map(part => part.trim()).filter(Boolean);
+      const metaHasYear = /^\d{4}$/.test(metaParts[0] || '');
+      const parsedYear = item.year || (metaHasYear ? metaParts[0] : null);
+      const parsedRegion = (metaHasYear ? metaParts[1] : metaParts[0]) || null;
+      const playTitle = String(item.title || '').trim();
+      const clampedTitle = playTitle && playTitle.length <= 60 ? playTitle : null;
+      return {
+        title: item.title,
+        year: parsedYear,
+        region: parsedRegion,
+        rating: Number(item.rate) || null,
+        play_path: clampedTitle ? queryPath('/play', { title: clampedTitle, year: validApiYear(parsedYear) }) : null
+      };
+    })
   };
 }
 

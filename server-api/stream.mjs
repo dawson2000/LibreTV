@@ -42,18 +42,23 @@ function variantsOf(body, baseUrl) {
     if (!url) return;
     variants.push({
       url,
-      height: Number(/RESOLUTION=\d+x(\d+)/i.exec(line)?.[1]) || null,
+      height: Number(/[:,]RESOLUTION=\d+x(\d+)/i.exec(line)?.[1]) || null,
       bandwidth: Number(/[:,]BANDWIDTH=(\d+)/i.exec(line)?.[1]) || 0
     });
   });
   return variants;
 }
 
-// 不超过 maxHeight 的里面最清晰的；全都超过就取最低的
+// 优先从带 RESOLUTION 的变体里选：不超过 maxHeight 的里面最清晰的；全都超过就取最低的；均无分辨率时按带宽降序
 export function pickVariant(variants, maxHeight) {
-  const best = [...variants].sort((a, b) => (b.height || 0) - (a.height || 0) || b.bandwidth - a.bandwidth);
-  if (!maxHeight) return best[0];
-  return best.find(variant => !variant.height || variant.height <= maxHeight) || best.at(-1);
+  if (!Array.isArray(variants) || !variants.length) return undefined;
+  const byQuality = (a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0);
+  const withResolution = variants.filter(variant => Number(variant?.height) > 0).sort(byQuality);
+  if (withResolution.length) {
+    if (!maxHeight) return withResolution[0];
+    return withResolution.find(variant => variant.height <= maxHeight) || withResolution.at(-1);
+  }
+  return [...variants].sort(byQuality)[0];
 }
 
 export function absolutize(body, baseUrl) {
