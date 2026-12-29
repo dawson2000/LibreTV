@@ -20,6 +20,7 @@ function toggleSettings(e) {
     // 阻止事件冒泡，防止触发document的点击事件
     e && e.stopPropagation();
     const panel = document.getElementById('settingsPanel');
+    if (!panel) return;
     panel.classList.toggle('show');
 }
 
@@ -161,8 +162,8 @@ function getSearchHistory() {
 function saveSearchHistory(query) {
     if (!query || !query.trim()) return;
 
-    // 清理输入，防止XSS
-    query = query.trim().substring(0, 50).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    // 渲染时使用 textContent，不再提前做 HTML 实体转义以免双重转义
+    query = query.trim().substring(0, 50);
 
     let history = getSearchHistory();
 
@@ -494,15 +495,10 @@ function loadViewingHistory() {
 
     // 渲染历史记录
     historyList.innerHTML = history.map(item => {
-        // 防止XSS
-        const safeTitle = item.title
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;');
+        // 防止XSS（兼容缺失标题或来源的历史记录）
+        const safeTitle = escapeHtmlAttr(item.title ?? '');
 
-        const safeSource = item.sourceName ?
-            item.sourceName.replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') :
-            '未知来源';
+        const safeSource = escapeHtmlAttr(item.sourceName || '未知来源');
 
         const episodeNumber = Number(item.episodeIndex);
         const episodeText = Number.isInteger(episodeNumber) && episodeNumber >= 0 ?
@@ -767,7 +763,7 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
                 playUrl.searchParams.set('index', episodeIndex);
             }
             playUrl.searchParams.set('position', Math.floor(playbackPosition || 0).toString());
-            playUrl.searchParams.set('returnUrl', encodeURIComponent(currentPath));
+            playUrl.searchParams.set('returnUrl', currentPath);
             if (sourceNameForUrl) playUrl.searchParams.set('source', sourceNameForUrl);
             if (sourceCodeForUrl) playUrl.searchParams.set('source_code', sourceCodeForUrl);
             if (idForUrl) playUrl.searchParams.set('id', idForUrl);
@@ -940,7 +936,7 @@ function clearLocalStorage() {
 
             <div class="mb-0">
                 <div class="text-sm font-medium text-gray-300">确定要清除页面缓存吗？</div>
-                <div class="text-sm font-medium text-gray-300 mb-4">此功能会删除你的观看记录、自定义 API 接口和 Cookie，<scan class="text-red-500 font-bold">此操作不可恢复！</scan></div>
+                <div class="text-sm font-medium text-gray-300 mb-4">此功能会删除你的观看记录、自定义 API 接口和 Cookie，<span class="text-red-500 font-bold">此操作不可恢复！</span></div>
                 <div class="flex justify-end space-x-2">
                     <button id="confirmBoxModal" class="ml-2 bg-gray-600 hover:bg-gray-700 text-white px-4 py-1 rounded">确定</button>
                     <button id="cancelBoxModal" class="ml-2 bg-pink-600 hover:bg-pink-700 text-white px-4 py-1 rounded">取消</button>
@@ -957,17 +953,30 @@ function clearLocalStorage() {
     });
 
     // 添加事件监听器 - 确定按钮
-    document.getElementById('confirmBoxModal').addEventListener('click', function () {
+    document.getElementById('confirmBoxModal').addEventListener('click', async function () {
+        // 先调用服务端登出接口清除 HttpOnly 会话 Cookie
+        try {
+            if (typeof window.logoutPassword === 'function') {
+                await window.logoutPassword();
+            } else if (typeof logoutPassword === 'function') {
+                await logoutPassword();
+            }
+        } catch (error) {
+            console.warn('清除服务端会话失败:', error);
+        }
+
         // 清除所有localStorage数据
         localStorage.clear();
 
-        // 清除所有cookie
+        // 清除所有非 HttpOnly cookie
         const cookies = document.cookie.split(";");
         for (let i = 0; i < cookies.length; i++) {
             const cookie = cookies[i];
             const eqPos = cookie.indexOf("=");
             const name = eqPos > -1 ? cookie.substr(0, eqPos).trim() : cookie.trim();
-            document.cookie = name + "=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/";
+            if (name) {
+                document.cookie = name + "=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/";
+            }
         }
 
         modal.innerHTML = `
@@ -981,13 +990,18 @@ function clearLocalStorage() {
                 </div>
             </div>`;
 
+        document.getElementById('closeBoxModal')?.addEventListener('click', function () {
+            clearInterval(countdownInterval);
+            modal.remove();
+        });
+
         let countdown = 3;
         const countdownElement = document.getElementById('countdown');
 
         const countdownInterval = setInterval(() => {
             countdown--;
             if (countdown >= 0) {
-                countdownElement.textContent = countdown;
+                if (countdownElement) countdownElement.textContent = countdown;
             } else {
                 clearInterval(countdownInterval);
                 window.location.reload();

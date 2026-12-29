@@ -20,6 +20,7 @@
     }
 
     function readCache() {
+        if (window.SourceUtils?.readJson) return window.SourceUtils.readJson(CACHE_KEY, {}) || {};
         try { return JSON.parse(localStorage.getItem(CACHE_KEY) || '{}') || {}; } catch { return {}; }
     }
 
@@ -36,7 +37,8 @@
             cache[key] = cover ? { ok, at: Date.now(), cover } : { ok, at: Date.now() };
             const keys = Object.keys(cache);
             for (const old of keys.slice(0, Math.max(0, keys.length - CACHE_LIMIT))) delete cache[old];
-            localStorage.setItem(CACHE_KEY, JSON.stringify(cache));
+            if (window.SourceUtils?.writeJson) window.SourceUtils.writeJson(CACHE_KEY, cache);
+            else localStorage.setItem(CACHE_KEY, JSON.stringify(cache));
         } catch { /* storage full or blocked */ }
     }
 
@@ -67,11 +69,16 @@
     }
 
     function selectedSources() {
-        let chosen;
-        try { chosen = JSON.parse(localStorage.getItem('selectedAPIs') || 'null'); } catch { chosen = null; }
-        const ids = Array.isArray(chosen) && chosen.length ? chosen : (window.DEFAULT_SELECTED_APIS || []);
+        const ids = window.SourceUtils?.getSelectedSourceIds
+            ? window.SourceUtils.getSelectedSourceIds(window.DEFAULT_SELECTED_APIS || [])
+            : (() => {
+                let chosen;
+                try { chosen = JSON.parse(localStorage.getItem('selectedAPIs') || 'null'); } catch { chosen = null; }
+                return Array.isArray(chosen) && chosen.length ? chosen : (window.DEFAULT_SELECTED_APIS || []);
+            })();
+        const normalizedIds = ids.length ? ids : (window.DEFAULT_SELECTED_APIS || []);
         const filtered = localStorage.getItem('yellowFilterEnabled') === 'true';
-        return ids.filter(id => {
+        return normalizedIds.filter(id => {
             const context = window.getApiSearchContext?.(id);
             const adult = window.API_SITES?.[id]?.adult || (id.startsWith('custom_') && window.getCustomApiInfo?.(id.slice(7))?.isAdult);
             return context && !(filtered && adult);

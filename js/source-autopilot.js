@@ -25,9 +25,11 @@
     const OUTAGE_SHARE = 0.6;
 
     const read = (key, fallback) => {
+        if (window.SourceUtils?.readJson) return window.SourceUtils.readJson(key, fallback);
         try { return JSON.parse(localStorage.getItem(key) || 'null') ?? fallback; } catch { return fallback; }
     };
     const write = (key, value) => {
+        if (window.SourceUtils?.writeJson) return window.SourceUtils.writeJson(key, value);
         try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage full or blocked */ }
     };
     const dayOf = time => {
@@ -44,6 +46,7 @@
         return Boolean(sites()[id]?.adult || (id.startsWith('custom_') && window.getCustomApiInfo?.(id.slice(7))?.isAdult));
     }
     function selectedIds() {
+        if (window.SourceUtils?.getSelectedSourceIds) return window.SourceUtils.getSelectedSourceIds(window.DEFAULT_SELECTED_APIS || []);
         const saved = read('selectedAPIs', null);
         return Array.isArray(saved) ? saved : [...(window.DEFAULT_SELECTED_APIS || [])];
     }
@@ -173,13 +176,11 @@
     }
 
     function applySelected(ids) {
-        const normalized = [...new Set(Array.from(ids || []))];
-        if (typeof window.setSelectedApiIds === 'function') {
-            window.setSelectedApiIds(normalized);
+        if (window.SourceUtils?.setSelectedSourceIds) {
+            window.SourceUtils.setSelectedSourceIds(ids);
             return;
         }
-        write('selectedAPIs', normalized);
-        try { if (typeof selectedAPIs !== 'undefined' && Array.isArray(selectedAPIs)) selectedAPIs = [...normalized]; } catch { /* app.js not loaded */ }
+        write('selectedAPIs', [...new Set(Array.from(ids || []))]);
     }
 
     function setSelected(id, on) {
@@ -250,26 +251,39 @@
         target.hidden = !target.childElementCount;
     }
 
+    function isAuthBlocked() {
+        return Boolean(
+            window.isPasswordRequired?.()
+            || (window.isPasswordProtected?.() && !window.isPasswordVerified?.())
+        );
+    }
+
     async function run({ force = false } = {}) {
         const state = read(STATE_KEY, {});
         if (!force && Date.now() - (state.lastRunAt || 0) < RUN_INTERVAL_MS) return null;
         if (navigator.onLine === false) return null;
-        state.lastRunAt = Date.now();
-        write(STATE_KEY, state);
+        if (isAuthBlocked()) return null;
 
         const targets = probeTargets();
         const day = dayOf(Date.now());
         let history = read(HISTORY_KEY, {});
         const results = [];
-        let next = 0;
-        await Promise.all(Array.from({ length: Math.min(3, targets.length) }, async () => {
-            while (next < targets.length) {
-                const id = targets[next++];
+        if (window.SourceUtils?.mapWithConcurrency) {
+            await window.SourceUtils.mapWithConcurrency(targets, 3, async id => {
                 const result = await probe(id);
                 if (result) results.push([id, result]);
-            }
-        }));
-        if (isOutage(results)) return null;
+            });
+        } else {
+            let next = 0;
+            await Promise.all(Array.from({ length: Math.min(3, targets.length) }, async () => {
+                while (next < targets.length) {
+                    const id = targets[next++];
+                    const result = await probe(id);
+                    if (result) results.push([id, result]);
+                }
+            }));
+        }
+        if (!results.length || isOutage(results)) return null;
         for (const [id, result] of results) history = addEntry(history, id, { day, ...result });
         // Drop history of sources that left the list.
         for (const id of Object.keys(history)) if (!sites()[id] && !id.startsWith('custom_')) delete history[id];
@@ -277,6 +291,7 @@
 
         const outcome = decide({ history, selected: selectedIds(), siteMap: sites(), state });
         const fresh = read(STATE_KEY, {});
+        fresh.lastRunAt = Date.now();
         fresh.disabled = fresh.disabled || {};
         if (outcome.disable.length || outcome.enable.length) {
             const disabledSet = new Set(outcome.disable.map(item => item.id));
@@ -312,7 +327,7 @@
         // Index page only, after the page has settled and the viewer is signed in.
         if (!document.getElementById('apiCheckboxes')) return;
         setTimeout(() => {
-            if (window.isPasswordProtected?.() && !window.isPasswordVerified?.()) return;
+            if (isAuthBlocked()) return;
             void run().catch(error => console.warn('资源站自动体检失败:', error));
         }, 15000);
     }

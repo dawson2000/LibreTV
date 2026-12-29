@@ -42,10 +42,7 @@
     async function proxyRequestUrl(targetUrl, probe) {
         const proxyPrefix = typeof PROXY_URL === 'string' ? PROXY_URL : '/proxy/';
         const proxyPath = proxyPrefix + encodeURIComponent(targetUrl);
-        const authorizedPath = window.ProxyAuth?.addAuthToProxyUrl
-            ? await window.ProxyAuth.addAuthToProxyUrl(proxyPath)
-            : proxyPath;
-        const proxyUrl = new URL(authorizedPath, window.location?.origin || 'https://libretv.local');
+        const proxyUrl = new URL(proxyPath, window.location?.origin || 'https://libretv.local');
         if (probe) proxyUrl.searchParams.set('probe', '1');
         return proxyUrl.pathname + proxyUrl.search;
     }
