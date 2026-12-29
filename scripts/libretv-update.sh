@@ -28,7 +28,8 @@ fi
 
 lock_dir="$(dirname "$LOCK_FILE")"
 if [ ! -d "$lock_dir" ]; then
-  LOCK_FILE="/tmp/libretv-update.lock"
+  log "ERROR: lock directory $lock_dir does not exist" >&2
+  exit 1
 fi
 
 exec 9>"$LOCK_FILE"
@@ -82,7 +83,14 @@ rollback() {
   git_cmd reset --hard "$prev_head"
   restore_ownership
   if [ "$restart_service" = "1" ]; then
-    systemctl restart "$SERVICE_NAME" || true
+    if ! systemctl restart "$SERVICE_NAME"; then
+      log "CRITICAL: rollback restart of $SERVICE_NAME failed" >&2
+      exit 1
+    fi
+    if ! health_check; then
+      log "CRITICAL: rollback health check failed after restarting $SERVICE_NAME" >&2
+      exit 1
+    fi
   fi
 }
 
