@@ -86,9 +86,11 @@ function recordLoginFailure(clientIp, kv, kvKey, existingTimestamps, now, schedu
   if (!loginFailures.has(clientIp) && loginFailures.size >= MAX_LIMITER_BUCKETS) {
     pruneFailureBuckets(now);
   }
-  const fresh = pruneFailureWindow(existingTimestamps, now);
-  fresh.push(now);
-  const capped = fresh.slice(-LOGIN_LIMIT_MAX_FAILS);
+  const liveFresh = pruneFailureWindow(loginFailures.get(clientIp), now);
+  const existingFresh = pruneFailureWindow(existingTimestamps, now);
+  const base = liveFresh.length >= existingFresh.length ? liveFresh : existingFresh;
+  base.push(now);
+  const capped = base.slice(-LOGIN_LIMIT_MAX_FAILS);
   loginFailures.set(clientIp, capped);
   if (kv) {
     const ttl = Math.ceil(LOGIN_LIMIT_WINDOW_MS / 1000);

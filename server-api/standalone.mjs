@@ -11,6 +11,7 @@ import { SITES } from './shared.mjs';
 
 const adFilter = readFileSync(new URL('../js/hls-ad-filter.js', import.meta.url), 'utf8');
 const MAX_CONCURRENT_REQUESTS = 64;
+const FORBIDDEN_FETCH_METHODS = new Set(['CONNECT', 'TRACE', 'TRACK']);
 
 export function createServer({ apiKey, fetcher = fetchText, maxConcurrent = MAX_CONCURRENT_REQUESTS }) {
   let active = 0;
@@ -38,11 +39,25 @@ export function createServer({ apiKey, fetcher = fetchText, maxConcurrent = MAX_
       const { pathname } = reqUrl;
       let response;
       if (pathname === '/api/v1' || pathname.startsWith('/api/v1/')) {
-        response = await handleApi(new Request(reqUrl, {
-          method: req.method,
-          headers: { authorization: req.headers.authorization || '', 'x-api-key': String(req.headers['x-api-key'] || '') },
-          signal: controller.signal
-        }), { apiKey, fetchText: fetcher, signal: controller.signal });
+        if (FORBIDDEN_FETCH_METHODS.has(String(req.method || '').toUpperCase())) {
+          response = Response.json(
+            { error: { code: 'method_not_allowed', message: 'API 只读，只接受 GET' } },
+            {
+              status: 405,
+              headers: {
+                allow: 'GET',
+                'cache-control': 'no-store',
+                'x-content-type-options': 'nosniff'
+              }
+            }
+          );
+        } else {
+          response = await handleApi(new Request(reqUrl, {
+            method: req.method,
+            headers: { authorization: req.headers.authorization || '', 'x-api-key': String(req.headers['x-api-key'] || '') },
+            signal: controller.signal
+          }), { apiKey, fetchText: fetcher, signal: controller.signal });
+        }
       } else if (pathname === '/js/hls-ad-filter.js' && (req.method === 'GET' || req.method === 'HEAD')) {
         response = new Response(req.method === 'HEAD' ? null : adFilter, {
           headers: {
@@ -69,6 +84,19 @@ export function createServer({ apiKey, fetcher = fetchText, maxConcurrent = MAX_
       res.removeListener('close', onClose);
       active--;
     }
+  });
+  const methodNotAllowedBody = JSON.stringify({ error: { code: 'method_not_allowed', message: 'API 只读，只接受 GET' } });
+  server.on('connect', (_req, socket) => {
+    socket.end(
+      'HTTP/1.1 405 Method Not Allowed\r\n' +
+      'Allow: GET\r\n' +
+      'Cache-Control: no-store\r\n' +
+      'X-Content-Type-Options: nosniff\r\n' +
+      'Content-Type: application/json; charset=utf-8\r\n' +
+      `Content-Length: ${Buffer.byteLength(methodNotAllowedBody)}\r\n` +
+      'Connection: close\r\n\r\n' +
+      methodNotAllowedBody
+    );
   });
   server.requestTimeout = 30_000;
   server.headersTimeout = 10_000;
