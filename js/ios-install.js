@@ -38,8 +38,18 @@
         card.hidden = false;
     }
 
+    function isAuthReady() {
+        if (typeof window.isAuthReadyForApp === 'function') {
+            return window.isAuthReadyForApp();
+        }
+        return !(
+            window.isPasswordRequired?.()
+            || (window.isPasswordProtected?.() && !window.isPasswordVerified?.())
+        );
+    }
+
     function showBanner() {
-        if (readDismissed() || document.querySelector('.ios-install-hint')) return;
+        if (!isAuthReady() || readDismissed() || document.querySelector('.ios-install-hint')) return;
         const banner = document.createElement('div');
         banner.className = 'ios-install-hint';
         banner.setAttribute('role', 'note');
@@ -61,7 +71,32 @@
     function start() {
         if (!isAppleTouchDevice() || isStandalone()) return;
         fillSettingsCard();
-        if (document.getElementById('searchInput')) setTimeout(showBanner, SHOW_DELAY_MS);
+        if (!document.getElementById('searchInput')) return;
+
+        let scheduled = false;
+        const scheduleBanner = () => {
+            if (scheduled) return;
+            scheduled = true;
+            document.removeEventListener('passwordVerified', onVerified);
+            document.removeEventListener('authReady', onAuthReady);
+            setTimeout(showBanner, SHOW_DELAY_MS);
+        };
+        const onVerified = () => scheduleBanner();
+        const onAuthReady = event => {
+            if (event?.detail?.allowed) scheduleBanner();
+        };
+        const waitAndSchedule = async () => {
+            if (typeof window.waitForPasswordReady === 'function') {
+                await window.waitForPasswordReady();
+            }
+            if (isAuthReady()) {
+                scheduleBanner();
+                return;
+            }
+            document.addEventListener('passwordVerified', onVerified);
+            document.addEventListener('authReady', onAuthReady);
+        };
+        void waitAndSchedule();
     }
 
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);

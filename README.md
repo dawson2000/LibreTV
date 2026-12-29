@@ -28,7 +28,7 @@
 
 | 特色 | 说明 |
 |---|---|
-| 🔍 **多源聚合搜索** | 内置 24 个资源站同时搜，同名影片合并成一张卡片，标出每个来源的版本（HD · 正片 · TC） |
+| 🔍 **多源聚合搜索** | 内置 38 个资源站（24 常规 + 14 成人）同时搜，同名影片合并成一张卡片，标出每个来源的版本（HD · 正片 · TC） |
 | 🎯 **自动选最好的源** | 点开即播：优先清晰版本，再按资源站稳定程度挑；断流自动恢复、自动换源 |
 | 🚫 **去广告** | 自动识别并跳过插在正片里的广告片段 |
 | 🎨 **画质增强** | 基于 AMD FSR 1.0 的实时放大锐化，另有专治 TC 版的「低画质修复」；不挑显卡，手机也能用 |
@@ -392,7 +392,7 @@ npm run smoke:browser  # 可选：浏览器冒烟检查（需要 Playwright）
 
 - 页面样式里的 Tailwind 类预先编译在 `css/tailwind.css`（随仓库提交，部署无需构建）。类名要完整写出，不要拼接成 `bg-${color}`，否则扫描不到；`npm test` 会检查该文件是否过期。
 - 每次用户可见变更都要同步更新 `package.json`、`package-lock.json`、`js/config.js` 里的 `SITE_CONFIG.version`、`VERSION.txt` 和 `CHANGELOG.md`。
-- 安卓 App 在 `android/`（纯 Java，无第三方依赖），编译方法见 [android/README.md](android/README.md)；改动后重新编译并替换 `download/LibreTV.apk`。
+- 安卓 App 在 `android/`（纯 Java，无第三方依赖），编译方法见 [android/README.md](android/README.md)；改动后重新编译并替换 `download/LibreTV.apk`（手机版）与 `download/LibreTV-TV.apk`（电视版）。
 - CI 在 push 和 pull request 上运行测试、JS 语法检查和空白检查；`main` 只作为通过 CI 后的生产部署分支，变更通过 PR 合并。
 
 更多：[CHANGELOG.md](CHANGELOG.md) · [ROADMAP.md](ROADMAP.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [MIGRATION.md](MIGRATION.md)

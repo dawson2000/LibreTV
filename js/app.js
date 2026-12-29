@@ -656,7 +656,7 @@ function setupEventListeners() {
         }
     });
 
-    // 点击外部关闭设置面板和历史记录面板
+    // 点击外部关闭设置面板（历史面板外部点击由 ui.js 统一处理）
     document.addEventListener('click', function (e) {
         // 关闭设置面板
         const settingsPanel = document.querySelector('#settingsPanel.show');
@@ -666,16 +666,6 @@ function setupEventListeners() {
             !settingsPanel.contains(e.target) &&
             !settingsButton.contains(e.target)) {
             settingsPanel.classList.remove('show');
-        }
-
-        // 关闭历史记录面板
-        const historyPanel = document.querySelector('#historyPanel.show');
-        const historyButton = document.querySelector('#historyPanel .close-btn');
-
-        if (historyPanel && historyButton &&
-            !historyPanel.contains(e.target) &&
-            !historyButton.contains(e.target)) {
-            historyPanel.classList.remove('show');
         }
     });
 

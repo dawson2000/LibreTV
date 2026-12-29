@@ -29,13 +29,16 @@
         catch { return []; }
     }
     function laterKey(item) { return [normalize(item.title), item.year || '', item.kind || ''].join('|'); }
+    function writeJson(key, value) {
+        try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage unavailable or quota exceeded */ }
+    }
     function addWatchLater(item) {
         if (!item?.title) return;
         const list = watchLater().filter(entry => laterKey(entry) !== laterKey(item));
         list.unshift({title:String(item.title), year:year(item.year), kind:item.kind || '', source:item.source || '', id:item.id || ''});
-        localStorage.setItem(watchLaterKey, JSON.stringify(list.slice(0, 50)));
+        writeJson(watchLaterKey, list.slice(0, 50));
     }
-    function removeWatchLater(item) { localStorage.setItem(watchLaterKey, JSON.stringify(watchLater().filter(entry => laterKey(entry) !== laterKey(item)))); }
+    function removeWatchLater(item) { writeJson(watchLaterKey, watchLater().filter(entry => laterKey(entry) !== laterKey(item))); }
     const qualityKey = 'sourcePlaybackQualityV1';
     function qualityData() { try { return JSON.parse(localStorage.getItem(qualityKey) || '{}'); } catch { return {}; } }
     function recordQuality(source, { started = false, firstFrameMs = 0, stalls = 0 } = {}) {
@@ -44,7 +47,7 @@
         const observations = Array.isArray(data[source]) ? data[source] : [];
         observations.push({ at: Date.now(), started: Boolean(started), firstFrameMs: Math.max(0, Number(firstFrameMs) || 0), stalls: Math.max(0, Number(stalls) || 0) });
         data[source] = observations.slice(-12);
-        localStorage.setItem(qualityKey, JSON.stringify(data));
+        writeJson(qualityKey, data);
     }
     function recordStall(source) {
         const data = qualityData();
@@ -53,7 +56,7 @@
         const last = list[list.length - 1];
         if (!last.started || Date.now() - last.at > 3600000) return;
         last.stalls = (last.stalls || 0) + 1;
-        localStorage.setItem(qualityKey, JSON.stringify(data));
+        writeJson(qualityKey, data);
     }
     function qualityScore(source, now = Date.now()) {
         const observations = (qualityData()[source] || []).filter(item => now - item.at < 14 * 86400000);

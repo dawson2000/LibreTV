@@ -19,6 +19,10 @@
     // Second-level public suffixes common for these hosts; anything else keeps its last two labels.
     const MULTI_PART_SUFFIXES = new Set(['com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn', 'com.hk', 'com.tw', 'co.uk', 'co.jp', 'com.au']);
     const memory = new Set();
+    let storeMemory = null;
+    let flushTimer = null;
+    let idleHandle = null;
+    let dirty = false;
 
     function registrableDomain(hostname) {
         const host = String(hostname || '').toLowerCase().replace(/\.$/, '');
@@ -33,21 +37,65 @@
     }
 
     function read() {
-        try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}') || {}; } catch { return {}; }
+        if (!storeMemory) {
+            try { storeMemory = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}') || {}; } catch { storeMemory = {}; }
+        }
+        return storeMemory;
+    }
+
+    function flush() {
+        if (flushTimer !== null && typeof clearTimeout === 'function') {
+            clearTimeout(flushTimer);
+            flushTimer = null;
+        }
+        if (idleHandle !== null && typeof cancelIdleCallback === 'function') {
+            cancelIdleCallback(idleHandle);
+            idleHandle = null;
+        }
+        if (!dirty || !storeMemory) return;
+        dirty = false;
+        try {
+            const now = Date.now();
+            const entries = Object.entries(storeMemory).filter(([, at]) => now - at < MAX_AGE_MS)
+                .sort((a, b) => b[1] - a[1]).slice(0, LIMIT);
+            storeMemory = Object.fromEntries(entries);
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(storeMemory));
+        } catch { /* storage full or blocked */ }
+    }
+
+    function scheduleFlush() {
+        dirty = true;
+        if (flushTimer !== null || idleHandle !== null) return;
+        if (typeof requestIdleCallback === 'function') {
+            idleHandle = requestIdleCallback(() => {
+                idleHandle = null;
+                flush();
+            }, { timeout: 1000 });
+        } else if (typeof setTimeout === 'function') {
+            flushTimer = setTimeout(() => {
+                flushTimer = null;
+                flush();
+            }, 300);
+        }
+    }
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('pagehide', flush);
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden') flush();
+        });
     }
 
     function remember(kind, domains) {
         const fresh = domains.filter(domain => domain && !memory.has(`${kind}:${domain}`));
         if (!fresh.length) return;
         fresh.forEach(domain => memory.add(`${kind}:${domain}`));
-        try {
-            const store = read();
-            const now = Date.now();
-            for (const domain of fresh) store[`${kind}:${domain}`] = now;
-            const entries = Object.entries(store).filter(([, at]) => now - at < MAX_AGE_MS)
-                .sort((a, b) => b[1] - a[1]).slice(0, LIMIT);
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
-        } catch { /* storage full or blocked */ }
+        const store = read();
+        const now = Date.now();
+        for (const domain of fresh) store[`${kind}:${domain}`] = now;
+        scheduleFlush();
     }
 
     // Search/detail items: the first URL of every play line, and the poster.
@@ -167,5 +215,5 @@
     }
 
     window.showClashRules = showClashRules;
-    window.SourceHosts = { registrableDomain, learnItems, learnUrl, buildClashRules, SEED, DIRECT_API_DOMAINS, PROXIED_CDN_DOMAINS };
+    window.SourceHosts = { registrableDomain, learnItems, learnUrl, buildClashRules, flush, SEED, DIRECT_API_DOMAINS, PROXIED_CDN_DOMAINS };
 })();

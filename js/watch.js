@@ -51,11 +51,6 @@
 
     const finalPlayerUrl = playerUrlObj.toString();
 
-    const manualRedirect = document.getElementById('manual-redirect');
-    if (manualRedirect) {
-        manualRedirect.href = finalPlayerUrl;
-    }
-
     const metaRefresh = document.querySelector('meta[http-equiv="refresh"]');
     if (metaRefresh) {
         metaRefresh.content = `0; url=${finalPlayerUrl}`;

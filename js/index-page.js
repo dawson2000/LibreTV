@@ -1,27 +1,65 @@
 // 页面加载后显示弹窗脚本
 document.addEventListener('DOMContentLoaded', function() {
-    // 弹窗显示脚本
-    // 检查用户是否已经看过声明
-    const hasSeenDisclaimer = localStorage.getItem('hasSeenDisclaimer');
-    
-    if (!hasSeenDisclaimer) {
-        // 显示弹窗
+    const isAuthReady = () => {
+        if (typeof window.isAuthReadyForApp === 'function') {
+            return window.isAuthReadyForApp();
+        }
+        return !(
+            window.isPasswordRequired?.()
+            || (window.isPasswordProtected?.() && !window.isPasswordVerified?.())
+        );
+    };
+
+    const runAfterAuthReady = (callback) => {
+        let called = false;
+        const invoke = () => {
+            if (called) return;
+            called = true;
+            document.removeEventListener('passwordVerified', onVerified);
+            document.removeEventListener('authReady', onAuthReady);
+            callback();
+        };
+        const onVerified = () => invoke();
+        const onAuthReady = event => {
+            if (event?.detail?.allowed) invoke();
+        };
+        const check = async () => {
+            if (typeof window.waitForPasswordReady === 'function') {
+                await window.waitForPasswordReady();
+            }
+            if (isAuthReady()) {
+                invoke();
+                return;
+            }
+            document.addEventListener('passwordVerified', onVerified);
+            document.addEventListener('authReady', onAuthReady);
+        };
+        void check();
+    };
+
+    // 鉴权完成前不弹出使用声明，避免覆盖登录弹窗
+    const showDisclaimerIfNeeded = () => {
+        let hasSeenDisclaimer = false;
+        try { hasSeenDisclaimer = Boolean(localStorage.getItem('hasSeenDisclaimer')); } catch {}
+        if (hasSeenDisclaimer) return;
+
         const disclaimerModal = document.getElementById('disclaimerModal');
         const acceptBtn = document.getElementById('acceptDisclaimerBtn');
         if (disclaimerModal) {
             disclaimerModal.style.display = 'flex';
         }
-        
-        // 添加接受按钮事件
-        acceptBtn?.addEventListener('click', function() {
-            // 保存用户已看过声明的状态
-            localStorage.setItem('hasSeenDisclaimer', 'true');
-            // 隐藏弹窗
-            if (disclaimerModal) {
-                disclaimerModal.style.display = 'none';
-            }
-        });
-    }
+
+        if (acceptBtn && !acceptBtn.dataset.disclaimerBound) {
+            acceptBtn.dataset.disclaimerBound = 'true';
+            acceptBtn.addEventListener('click', function() {
+                try { localStorage.setItem('hasSeenDisclaimer', 'true'); } catch {}
+                if (disclaimerModal) {
+                    disclaimerModal.style.display = 'none';
+                }
+            });
+        }
+    };
+    runAfterAuthReady(showDisclaimerIfNeeded);
 
     // URL搜索参数处理脚本
     // 首先检查是否是播放URL格式 (/watch 开头的路径)
@@ -46,22 +84,8 @@ document.addEventListener('DOMContentLoaded', function() {
             updateHistory();
         };
 
-        const runAfterAuth = async () => {
-            if (typeof window.waitForPasswordReady === 'function') {
-                await window.waitForPasswordReady();
-            }
-            if (
-                window.isPasswordRequired?.()
-                || (window.isPasswordProtected?.() && !window.isPasswordVerified?.())
-            ) {
-                document.addEventListener('passwordVerified', execute, { once: true });
-                return;
-            }
-            execute();
-        };
-
         setTimeout(() => {
-            void runAfterAuth();
+            runAfterAuthReady(execute);
         }, 300);
     };
     

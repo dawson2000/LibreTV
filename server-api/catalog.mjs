@@ -315,11 +315,10 @@ async function queryAll(codes, title, fetchText, outerSignal) {
 
 // 返回合并后的片目。所有源都连不上时抛错，和「没有这部片」区分开
 export async function searchTitles(title, fetchText, signal) {
+  const query = normalizeTitle(title);
+  if (!query) return [];
   const snapshot = { first: [...sources.first], then: [...sources.then] };
-  const relevant = items => {
-    const query = normalizeTitle(title);
-    return items.filter(item => [item.vod_name, item.vod_sub].some(name => normalizeTitle(name).includes(query)));
-  };
+  const relevant = items => items.filter(item => [item.vod_name, item.vod_sub].some(name => normalizeTitle(name).includes(query)));
   let { items, failed } = await queryAll(snapshot.first, title, fetchText, signal);
   let found = relevant(items);
   if (!found.length && !signal?.aborted) {

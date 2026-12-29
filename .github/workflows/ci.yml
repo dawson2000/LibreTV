@@ -38,6 +38,9 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
       - name: Check version consistency
         run: |
           node -e '
@@ -106,5 +109,5 @@ jobs:
         with:
           packages: platform-tools
 
-      - name: Run Android unit tests
-        run: ./android/gradlew -p android testPhoneDebugUnitTest
+      - name: Run Android unit tests, lint, and debug build
+        run: ./android/gradlew -p android testPhoneDebugUnitTest lintPhoneDebug assemblePhoneDebug

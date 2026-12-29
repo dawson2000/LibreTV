@@ -6,6 +6,22 @@ import {
     sha256Hex,
     verifySessionToken
 } from '../../server-api/auth.mjs';
+import {
+    combineSignal,
+    isHttpsWebRequest,
+    readResponseTextWithLimit
+} from '../../server-api/http-utils.mjs';
+import {
+    DROPPED_PROXY_HEADERS,
+    HSTS_HEADER,
+    PERMISSIONS_POLICY,
+    PROXY_CONTENT_SECURITY_POLICY,
+    getMediaType,
+    getTargetReferer,
+    isActiveContentMediaType,
+    isNoStoreContentType,
+    normalizePrivateCacheControl
+} from '../../server-api/proxy-headers.mjs';
 import { isValidPublicUrl, stripUrlCredentialsAndHash } from '../../server-api/ssrf.mjs';
 
 // --- 配置 (从 Cloudflare 环境变量读取) ---
@@ -32,64 +48,14 @@ const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_KV_BYTES = 2 * 1024 * 1024;
 const MIN_CACHE_TTL = 60;
 const DEFAULT_CACHE_TTL = 86400;
-const HSTS_HEADER = 'max-age=31536000; includeSubDomains';
-const PERMISSIONS_POLICY = 'camera=(), microphone=(), geolocation=()';
-const PROXY_CSP = "sandbox; default-src 'none'";
 const ENCODER = new TextEncoder();
-
-// 代理返回的内容出现在本站域名下：上游网页或脚本不能在这里运行，也不能写 Cookie、注册 Service Worker。
-const ACTIVE_CONTENT = /html|xml|javascript|ecmascript/i;
-const NO_STORE_CONTENT = /json|xml|text\/event-stream/i;
-const DROPPED_HEADERS = [
-    'set-cookie',
-    'service-worker-allowed',
-    'clear-site-data',
-    'refresh',
-    'link',
-    'content-security-policy',
-    'content-security-policy-report-only',
-    'x-frame-options',
-    'access-control-allow-origin',
-    'access-control-allow-credentials',
-    'strict-transport-security',
-    'www-authenticate',
-    'nel',
-    'report-to',
-    'reporting-endpoints',
-    'referrer-policy',
-    'permissions-policy',
-    'cross-origin-opener-policy',
-    'cross-origin-embedder-policy',
-    'cross-origin-resource-policy',
-    'upgrade',
-    'te',
-    'trailer',
-    'trailers',
-    'proxy-authenticate',
-    'proxy-authorization',
-    'connection',
-    'keep-alive',
-    'transfer-encoding',
-    'pragma',
-    'expires'
-];
-
-function isHttpsRequest(request) {
-    if (!request) return false;
-    let isHttpsUrl = false;
-    try {
-        isHttpsUrl = new URL(request.url).protocol === 'https:';
-    } catch {}
-    const forwardedProto = (request.headers?.get('X-Forwarded-Proto') || '').split(',').at(-1).trim().toLowerCase();
-    return isHttpsUrl || forwardedProto === 'https';
-}
 
 function applyProxySecurityHeaders(headers, request) {
     headers.set('X-Content-Type-Options', 'nosniff');
     headers.set('Referrer-Policy', 'no-referrer');
     headers.set('Permissions-Policy', PERMISSIONS_POLICY);
-    headers.set('Content-Security-Policy', PROXY_CSP);
-    if (isHttpsRequest(request)) {
+    headers.set('Content-Security-Policy', PROXY_CONTENT_SECURITY_POLICY);
+    if (isHttpsWebRequest(request)) {
         headers.set('Strict-Transport-Security', HSTS_HEADER);
     }
 }
@@ -117,100 +83,17 @@ function isM3u8Url(targetUrl) {
     }
 }
 
-function getMediaType(contentType) {
-    return String(contentType || '').split(';')[0].trim().toLowerCase();
+function isM3u8ContentType(contentType) {
+    const mediaType = getMediaType(contentType);
+    return (
+        mediaType === 'application/vnd.apple.mpegurl' ||
+        mediaType === 'application/x-mpegurl' ||
+        mediaType === 'audio/mpegurl'
+    );
 }
 
-function isNoStoreContentType(contentType) {
-    return NO_STORE_CONTENT.test(getMediaType(contentType));
-}
-
-function normalizePrivateCacheControl(value, fallback) {
-    const raw = String(value || '').trim();
-    if (!raw) return fallback;
-    if (/\bno-store\b/i.test(raw)) return 'no-store';
-    const cleaned = raw
-        .replace(/\bpublic\b/gi, 'private')
-        .replace(/\bs-maxage\s*=\s*\d+/gi, '')
-        .split(',')
-        .map(part => part.trim())
-        .filter(Boolean);
-    if (!cleaned.some(part => /^private$/i.test(part))) {
-        cleaned.unshift('private');
-    }
-    return cleaned.join(', ') || fallback;
-}
-
-function createHeaderFetchSignal(timeoutMs, outerSignal) {
-    const controller = new AbortController();
-    const timer = timeoutMs
-        ? setTimeout(() => {
-            controller.abort(new DOMException('TimeoutError', 'TimeoutError'));
-        }, timeoutMs)
-        : null;
-    const onOuterAbort = () => {
-        controller.abort(outerSignal.reason);
-    };
-    if (outerSignal) {
-        if (outerSignal.aborted) {
-            onOuterAbort();
-        } else {
-            outerSignal.addEventListener('abort', onOuterAbort, { once: true });
-        }
-    }
-    const clearHeaderTimeout = () => {
-        if (timer !== null) {
-            clearTimeout(timer);
-        }
-    };
-    const cleanup = () => {
-        clearHeaderTimeout();
-        if (outerSignal) {
-            outerSignal.removeEventListener('abort', onOuterAbort);
-        }
-    };
-    return { signal: controller.signal, clearHeaderTimeout, cleanup };
-}
-
-async function readTextWithLimit(response, maxBytes) {
-    const declaredLength = Number(response.headers.get('content-length'));
-    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
-        await response.body?.cancel?.('response too large').catch(() => {});
-        const err = new Error('上游响应超过大小限制');
-        err.status = 413;
-        throw err;
-    }
-    if (!response.body || typeof response.body.getReader !== 'function') {
-        const text = await response.text();
-        if (ENCODER.encode(text).byteLength > maxBytes) {
-            const err = new Error('上游响应超过大小限制');
-            err.status = 413;
-            throw err;
-        }
-        return text;
-    }
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-    let total = 0;
-    let text = '';
-    try {
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            total += value.byteLength;
-            if (total > maxBytes) {
-                await reader.cancel('response too large').catch(() => {});
-                const err = new Error('上游响应超过大小限制');
-                err.status = 413;
-                throw err;
-            }
-            text += decoder.decode(value, { stream: true });
-        }
-        text += decoder.decode();
-        return text;
-    } finally {
-        reader.releaseLock();
-    }
+function isM3u8Payload(content) {
+    return typeof content === 'string' && /^\s*#EXTM3U(?:\s|$)/.test(content.replace(/^\uFEFF/, ''));
 }
 
 function limitStreamBytes(body, maxBytes) {
@@ -280,14 +163,11 @@ export async function onRequestOptions(context) {
         'Referrer-Policy': 'no-referrer',
         'Permissions-Policy': PERMISSIONS_POLICY
     });
-    if (isHttpsRequest(context?.request)) {
+    if (isHttpsWebRequest(context?.request)) {
         headers.set('Strict-Transport-Security', HSTS_HEADER);
     }
     return new Response(null, { status: 204, headers });
 }
-
-// Compatibility alias for existing unit test import (test/security-auth.test.mjs).
-export const onOptions = onRequestOptions;
 
 /**
  * 主要的 Pages Function 处理函数
@@ -369,15 +249,10 @@ export async function onRequest(context) {
         const encodedUrl = pathname.replace(/^\/proxy\//, '');
         if (!encodedUrl) return null;
         try {
-            let decodedUrl = decodeURIComponent(encodedUrl);
-            if (!decodedUrl.match(/^https?:\/\//i)) {
-                if (encodedUrl.match(/^https?:\/\//i)) {
-                    decodedUrl = encodedUrl;
-                    logDebug(`Warning: Path was not encoded but looks like URL: ${decodedUrl}`);
-                } else {
-                    logDebug(`无效的目标URL格式 (解码后): ${decodedUrl}`);
-                    return null;
-                }
+            const decodedUrl = decodeURIComponent(encodedUrl);
+            if (!/^https?:\/\//i.test(decodedUrl)) {
+                logDebug(`无效的目标URL格式 (解码后): ${decodedUrl}`);
+                return null;
             }
             return stripUrlCredentialsAndHash(decodedUrl).href;
         } catch (e) {
@@ -387,15 +262,21 @@ export async function onRequest(context) {
     }
 
     function hardenProxyHeaders(headers, status = 200) {
-        DROPPED_HEADERS.forEach(name => headers.delete(name));
-        const mediaType = getMediaType(headers.get('content-type') || '');
-        if (ACTIVE_CONTENT.test(mediaType) && mediaType !== 'image/svg+xml') {
+        const incomingCacheControl = headers.get('cache-control');
+        const incomingContentLength = headers.get('content-length');
+        for (const name of DROPPED_PROXY_HEADERS) {
+            headers.delete(name);
+        }
+        if (incomingContentLength !== null) {
+            headers.set('content-length', incomingContentLength);
+        }
+        if (isActiveContentMediaType(headers.get('content-type') || '')) {
             headers.set('content-type', 'text/plain; charset=utf-8');
         }
         if (status >= 400 || isNoStoreContentType(headers.get('content-type') || '')) {
             headers.set('Cache-Control', 'no-store');
-        } else if (headers.has('cache-control')) {
-            headers.set('Cache-Control', normalizePrivateCacheControl(headers.get('cache-control'), 'no-store'));
+        } else if (incomingCacheControl !== null) {
+            headers.set('Cache-Control', normalizePrivateCacheControl(incomingCacheControl, 'no-store'));
         }
         applyProxySecurityHeaders(headers, request);
         return headers;
@@ -423,43 +304,16 @@ export async function onRequest(context) {
         return USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
     }
 
-    function getTargetReferer(targetUrl) {
-        const target = new URL(targetUrl);
-        if (target.hostname.endsWith('doubanio.com')) {
-            return 'https://movie.douban.com/';
-        }
-        return target.origin + '/';
-    }
-
-    function getBaseUrl(urlStr) {
+    function resolvePlaylistUrl(relativeUrl, playlistUrl) {
         try {
-            const parsedUrl = new URL(urlStr);
-            if (!parsedUrl.pathname || parsedUrl.pathname === '/') {
-                return `${parsedUrl.origin}/`;
+            const parsed = new URL(relativeUrl, playlistUrl);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+                return null;
             }
-            const pathParts = parsedUrl.pathname.split('/');
-            pathParts.pop();
-            return `${parsedUrl.origin}${pathParts.join('/')}/`;
+            return parsed.href;
         } catch (e) {
-            logDebug(`获取 BaseUrl 时出错: ${urlStr} - ${e.message}`);
-            const lastSlashIndex = urlStr.lastIndexOf('/');
-            return lastSlashIndex > urlStr.indexOf('://') + 2 ? urlStr.substring(0, lastSlashIndex + 1) : urlStr + '/';
-        }
-    }
-
-    function resolveUrl(baseUrl, relativeUrl) {
-        if (relativeUrl.match(/^https?:\/\//i)) {
-            return relativeUrl;
-        }
-        try {
-            return new URL(relativeUrl, baseUrl).toString();
-        } catch (e) {
-            logDebug(`解析 URL 失败: baseUrl=${baseUrl}, relativeUrl=${relativeUrl}, error=${e.message}`);
-            if (relativeUrl.startsWith('/')) {
-                const urlObj = new URL(baseUrl);
-                return `${urlObj.origin}${relativeUrl}`;
-            }
-            return `${baseUrl.replace(/\/[^/]*$/, '/')}${relativeUrl}`;
+            logDebug(`解析 URL 失败: playlistUrl=${playlistUrl}, relativeUrl=${relativeUrl}, error=${e.message}`);
+            return null;
         }
     }
 
@@ -482,7 +336,7 @@ export async function onRequest(context) {
                 err.status = 403;
                 throw err;
             }
-            const { signal, clearHeaderTimeout, cleanup } = createHeaderFetchSignal(FETCH_TIMEOUT_MS, request.signal);
+            const { signal, clearHeaderTimeout, cleanup } = combineSignal(FETCH_TIMEOUT_MS, request.signal);
             let response;
             try {
                 response = await fetch(currentUrl, {
@@ -562,7 +416,7 @@ export async function onRequest(context) {
                 return { content: null, contentType, responseHeaders: response.headers, isBinary: true, streamDirectly: true, status: response.status, finalUrl };
             }
 
-            const isBinary = isMediaFile(finalUrl, contentType) && !isM3u8Content('', contentType) && !isM3u8Url(finalUrl);
+            const isBinary = isMediaFile(finalUrl, contentType) && !isM3u8ContentType(contentType) && !isM3u8Url(finalUrl);
             // 二进制媒体和 Range 请求直接流式透传 response.body，避免 128 MB Worker OOM。
             const streamDirectly = isBinary || Boolean(rangeHeader);
             let content;
@@ -570,7 +424,10 @@ export async function onRequest(context) {
                 content = response.body;
             } else {
                 try {
-                    content = await readTextWithLimit(response, MAX_TEXT_BYTES);
+                    content = await readResponseTextWithLimit(response, MAX_TEXT_BYTES, {
+                        message: '上游响应超过大小限制',
+                        status: 413
+                    });
                 } finally {
                     cleanup();
                 }
@@ -586,13 +443,6 @@ export async function onRequest(context) {
             err.status = 502;
             throw err;
         }
-    }
-
-    function isM3u8Content(content, contentType) {
-        if (contentType && (contentType.includes('application/vnd.apple.mpegurl') || contentType.includes('application/x-mpegurl') || contentType.includes('audio/mpegurl'))) {
-            return true;
-        }
-        return content && typeof content === 'string' && content.trim().startsWith('#EXTM3U');
     }
 
     function isMediaFile(targetUrl, contentType) {
@@ -619,26 +469,29 @@ export async function onRequest(context) {
         return false;
     }
 
-    function rewriteUriAttribute(line, baseUrl, label) {
-        return line.replace(/URI="([^"]+)"/gi, (match, uri) => {
-            if (/^data:/i.test(uri.trim())) return match;
-            const absoluteUri = resolveUrl(baseUrl, uri);
+    function rewriteUriAttribute(line, playlistUrl, label) {
+        let disallowed = false;
+        const rewritten = line.replace(/URI="([^"]+)"/gi, (match, uri) => {
+            const compact = uri.replace(/[\u0000-\u0020]+/g, '');
+            if (/^data:/i.test(compact)) return match;
+            const absoluteUri = resolvePlaylistUrl(uri, playlistUrl);
+            if (!absoluteUri) {
+                disallowed = true;
+                return '';
+            }
             logDebug(`处理 ${label} URI: 原始='${uri}', 绝对='${absoluteUri}'`);
             return `URI="${rewriteUrlToProxy(absoluteUri)}"`;
         });
-    }
-
-    function processKeyLine(line, baseUrl) {
-        return rewriteUriAttribute(line, baseUrl, 'KEY');
-    }
-
-    function processMapLine(line, baseUrl) {
-        return rewriteUriAttribute(line, baseUrl, 'MAP');
+        return disallowed ? null : rewritten;
     }
 
     function processMediaPlaylist(playlistUrl, content) {
-        const baseUrl = getBaseUrl(playlistUrl);
-        const lines = content.split(/\r?\n/);
+        if (!isM3u8Payload(content)) {
+            const err = new Error('上游响应不是有效的 M3U8 播放列表');
+            err.status = 502;
+            throw err;
+        }
+        const lines = content.replace(/^\uFEFF/, '').split(/\r?\n/);
         const output = [];
 
         for (let i = 0; i < lines.length; i++) {
@@ -651,11 +504,13 @@ export async function onRequest(context) {
 
             const upper = line.toUpperCase();
             if (upper.startsWith('#EXT-X-KEY')) {
-                output.push(processKeyLine(line, baseUrl));
+                const rewritten = rewriteUriAttribute(line, playlistUrl, 'KEY');
+                if (rewritten !== null) output.push(rewritten);
                 continue;
             }
             if (upper.startsWith('#EXT-X-MAP')) {
-                output.push(processMapLine(line, baseUrl));
+                const rewritten = rewriteUriAttribute(line, playlistUrl, 'MAP');
+                if (rewritten !== null) output.push(rewritten);
                 continue;
             }
             if (upper.startsWith('#EXTINF')) {
@@ -663,10 +518,17 @@ export async function onRequest(context) {
                 continue;
             }
             if (line.startsWith('#')) {
-                output.push(rewriteUriAttribute(line, baseUrl, 'TAG'));
+                const rewritten = rewriteUriAttribute(line, playlistUrl, 'TAG');
+                if (rewritten !== null) output.push(rewritten);
                 continue;
             }
-            const absoluteUrl = resolveUrl(baseUrl, line);
+            const absoluteUrl = resolvePlaylistUrl(line, playlistUrl);
+            if (!absoluteUrl) {
+                while (output.length && /^#(?:EXTINF|EXT-X-BYTERANGE|EXT-X-STREAM-INF)\b/i.test(output[output.length - 1])) {
+                    output.pop();
+                }
+                continue;
+            }
             logDebug(`重写媒体片段: 原始='${line}', 绝对='${absoluteUrl}'`);
             output.push(rewriteUrlToProxy(absoluteUrl));
         }
@@ -674,6 +536,11 @@ export async function onRequest(context) {
     }
 
     async function processM3u8Content(targetUrl, content, recursionDepth = 0, env) {
+        if (!isM3u8Payload(content)) {
+            const err = new Error('上游响应不是有效的 M3U8 播放列表');
+            err.status = 502;
+            throw err;
+        }
         if (/#EXT-X-STREAM-INF/i.test(content) || /#EXT-X-MEDIA:/i.test(content)) {
             logDebug(`检测到主播放列表: ${targetUrl}`);
             return await processMasterPlaylist(targetUrl, content, recursionDepth, env);
@@ -693,14 +560,13 @@ export async function onRequest(context) {
             return processMediaPlaylist(playlistUrl, content);
         }
 
-        const baseUrl = getBaseUrl(playlistUrl);
-        const lines = content.split(/\r?\n/);
+        const lines = content.replace(/^\uFEFF/, '').split(/\r?\n/);
         let highestBandwidth = -1;
         let bestVariantUrl = '';
 
         for (let i = 0; i < lines.length; i++) {
             if (/^#EXT-X-STREAM-INF/i.test(lines[i].trim())) {
-                const bandwidthMatch = lines[i].match(/BANDWIDTH=(\d+)/i);
+                const bandwidthMatch = lines[i].match(/[:,]BANDWIDTH=(\d+)/i);
                 const currentBandwidth = bandwidthMatch ? parseInt(bandwidthMatch[1], 10) : 0;
 
                 let variantUriLine = '';
@@ -714,8 +580,11 @@ export async function onRequest(context) {
                 }
 
                 if (variantUriLine && currentBandwidth >= highestBandwidth) {
-                    highestBandwidth = currentBandwidth;
-                    bestVariantUrl = resolveUrl(baseUrl, variantUriLine);
+                    const resolvedVariant = resolvePlaylistUrl(variantUriLine, playlistUrl);
+                    if (resolvedVariant) {
+                        highestBandwidth = currentBandwidth;
+                        bestVariantUrl = resolvedVariant;
+                    }
                 }
             }
         }
@@ -725,9 +594,12 @@ export async function onRequest(context) {
             for (let i = 0; i < lines.length; i++) {
                 const line = lines[i].trim();
                 if (line && !line.startsWith('#') && (line.endsWith('.m3u8') || line.includes('.m3u8?'))) {
-                    bestVariantUrl = resolveUrl(baseUrl, line);
-                    logDebug(`备选方案：找到第一个子列表引用: ${bestVariantUrl}`);
-                    break;
+                    const resolvedVariant = resolvePlaylistUrl(line, playlistUrl);
+                    if (resolvedVariant) {
+                        bestVariantUrl = resolvedVariant;
+                        logDebug(`备选方案：找到第一个子列表引用: ${bestVariantUrl}`);
+                        break;
+                    }
                 }
             }
         }
@@ -768,9 +640,11 @@ export async function onRequest(context) {
             return processMediaPlaylist(playlistUrl, content);
         }
 
-        if (!isM3u8Content(variantContent, variantContentType)) {
-            logDebug(`获取到的子列表 ${variantFinalUrl} 不是 M3U8 内容 (类型: ${variantContentType})。`);
-            return processMediaPlaylist(variantFinalUrl, variantContent);
+        if (!isM3u8Payload(variantContent)) {
+            logDebug(`获取到的子列表 ${variantFinalUrl} 不是有效的 M3U8 内容 (类型: ${variantContentType})。`);
+            const err = new Error('上游返回的子播放列表不是有效的 M3U8 内容');
+            err.status = 502;
+            throw err;
         }
 
         const processedVariant = await processM3u8Content(variantFinalUrl, variantContent, recursionDepth + 1, env);
@@ -845,7 +719,7 @@ export async function onRequest(context) {
                     try { headers = JSON.parse(cachedData.headers); } catch {}
                     const contentType = headers['content-type'] || headers['Content-Type'] || '';
 
-                    if (isM3u8Content(content, contentType)) {
+                    if (isM3u8Payload(content)) {
                         const processedM3u8 = await processM3u8Content(cachedFinalUrl, content, 0, env);
                         return createM3u8Response(processedM3u8);
                     }
@@ -865,12 +739,18 @@ export async function onRequest(context) {
 
         const { content, contentType, responseHeaders, isBinary, streamDirectly, status, finalUrl } = await fetchContentWithType(targetUrl, rangeHeader, isHead ? 'HEAD' : 'GET');
 
+        const textM3u8Candidate = !isHead && !isBinary && !streamDirectly && !rangeHeader;
+        const payloadIsM3u8 = textM3u8Candidate && isM3u8Payload(content);
+        if (textM3u8Candidate && isM3u8ContentType(contentType) && !payloadIsM3u8) {
+            logDebug(`上游声明为 M3U8 但内容非 #EXTM3U: ${finalUrl}`);
+            return createResponse('上游资源请求失败', 502, { 'Cache-Control': 'no-store' });
+        }
+
         if (!isHead && !rangeHeader && status === 200 && !isBinary && kvNamespace && !isUncacheableInKv(responseHeaders, contentType)) {
             const headersToCache = {};
-            const droppedSet = new Set([...DROPPED_HEADERS, 'content-encoding', 'content-length']);
             responseHeaders.forEach((value, key) => {
                 const lowerKey = key.toLowerCase();
-                if (!droppedSet.has(lowerKey)) {
+                if (!DROPPED_PROXY_HEADERS.has(lowerKey)) {
                     headersToCache[lowerKey] = value;
                 }
             });
@@ -886,7 +766,7 @@ export async function onRequest(context) {
             }
         }
 
-        if (!isHead && !isBinary && !streamDirectly && !rangeHeader && isM3u8Content(content, contentType)) {
+        if (payloadIsM3u8) {
             logDebug(`内容是 M3U8，开始处理: ${finalUrl}`);
             const processedM3u8 = await processM3u8Content(finalUrl, content, 0, env);
             return createM3u8Response(processedM3u8);

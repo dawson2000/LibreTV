@@ -283,7 +283,60 @@ window.getAuthState = getAuthState;
 window.isAuthReadyForApp = isAuthReadyForApp;
 window.handleAuthExpired = handleAuthExpired;
 
-// SHA-256 实现（保留供配置导出等非鉴权功能使用）
+// SHA-256 实现（保留供配置导出等非鉴权功能使用；HTTP 环境下按需懒加载 libs/sha256.min.js）
+let jsSha256LoadPromise = null;
+
+function loadJsSha256Fallback() {
+    if (typeof window._jsSha256 === 'function') {
+        return Promise.resolve(window._jsSha256);
+    }
+    if (jsSha256LoadPromise) {
+        return jsSha256LoadPromise;
+    }
+    jsSha256LoadPromise = new Promise((resolve, reject) => {
+        if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+            jsSha256LoadPromise = null;
+            reject(new Error('No SHA-256 implementation available.'));
+            return;
+        }
+        const target = document.head || document.documentElement || document.body;
+        if (!target || typeof target.appendChild !== 'function') {
+            jsSha256LoadPromise = null;
+            reject(new Error('No SHA-256 implementation available.'));
+            return;
+        }
+        const prevSha256 = window.sha256;
+        const script = document.createElement('script');
+        script.src = '/libs/sha256.min.js';
+        script.async = true;
+        const cleanup = () => {
+            script.onload = null;
+            script.onerror = null;
+        };
+        script.onload = () => {
+            cleanup();
+            if (typeof window.sha256 === 'function' && window.sha256 !== prevSha256) {
+                window._jsSha256 = window.sha256;
+                window.sha256 = prevSha256 || sha256;
+            }
+            if (typeof window._jsSha256 === 'function') {
+                resolve(window._jsSha256);
+            } else {
+                jsSha256LoadPromise = null;
+                reject(new Error('No SHA-256 implementation available.'));
+            }
+        };
+        script.onerror = () => {
+            cleanup();
+            script.remove?.();
+            jsSha256LoadPromise = null;
+            reject(new Error('Failed to load SHA-256 fallback script.'));
+        };
+        target.appendChild(script);
+    });
+    return jsSha256LoadPromise;
+}
+
 async function sha256(message) {
     if (window.crypto && crypto.subtle && crypto.subtle.digest) {
         const msgBuffer = new TextEncoder().encode(message);
@@ -294,7 +347,8 @@ async function sha256(message) {
     if (typeof window._jsSha256 === 'function') {
         return window._jsSha256(message);
     }
-    throw new Error('No SHA-256 implementation available.');
+    const fallback = await loadJsSha256Fallback();
+    return fallback(message);
 }
 
 /**

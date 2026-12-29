@@ -375,5 +375,5 @@
         return rank * 1e9 + result.kbps * 1e3 - Math.min(result.latencyMs || 0, 999);
     }
 
-    window.SourceSpeed = { probeEpisodeUrl, describeResult, scoreResult };
+    window.SourceSpeed = { probeEpisodeUrl, describeResult, scoreResult, linkSignals };
 })();

@@ -1144,8 +1144,6 @@ html body .api-group-title {
     color: var(--lt-faint);
 }
 
-html body #customApisList .api-item { background-color: var(--lt-surface-2); }
-
 /* ========== 模态框 ========== */
 
 html body #modal,

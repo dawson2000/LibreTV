@@ -46,7 +46,7 @@ function sameOriginUrl(value) {
     }
     try {
         const url = new URL(candidate, window.location.origin);
-        return url.origin === window.location.origin ? url.href : '';
+        return url.origin === window.location.origin && (url.protocol === 'http:' || url.protocol === 'https:') ? url.href : '';
     } catch (e) {
         return '';
     }
@@ -240,9 +240,7 @@ document.addEventListener('passwordVerified', () => {
 });
 
 function isM3u8StreamUrl(url) {
-    const shared = window.PlayerUrlUtils?.isM3u8Url || window.PlayerEnhancements?.isM3u8Url;
-    if (typeof shared === 'function') return shared(url);
-    return /\.m3u8(?:[?#]|$)/i.test(String(url || '').trim());
+    return window.PlayerUrlUtils.isM3u8Url(url);
 }
 
 function clearPlaybackTimers() {
@@ -283,25 +281,7 @@ function destroyCurrentHls() {
 }
 
 function isDirectPlayableVideoUrl(url) {
-    return /^https?:\/\/.+\.(m3u8|mp4|webm|mov|m4v|ts)(\?.*)?$/i.test(String(url || '').trim());
-}
-
-function getDetailApiParamsForSource(sourceCode) {
-    if (!sourceCode) return '';
-
-    if (sourceCode.startsWith('custom_')) {
-        const customIndex = sourceCode.replace('custom_', '');
-        const customApi = getCustomApiInfo(customIndex);
-        if (!customApi) return '';
-
-        let params = '&customApi=' + encodeURIComponent(customApi.url) + '&source=custom';
-        if (customApi.detail) {
-            params += '&customDetail=' + encodeURIComponent(customApi.detail);
-        }
-        return params;
-    }
-
-    return '&source=' + encodeURIComponent(sourceCode);
+    return window.SourceUtils.isPlayableMediaUrl(url);
 }
 
 async function resolvePlayableEpisodeFromDetail(videoId, sourceCode, episodeIndex) {
@@ -2198,21 +2178,26 @@ async function initializePageContent() {
             // Shared links/new tabs have no session cache: verify episodes against the source detail.
             try {
                 const params = getDetailApiParamsForSource(sourceCode);
-                const response = await fetch(`/api/detail?id=${encodeURIComponent(videoId)}${params}`, {signal:AbortSignal.timeout(6500)});
-                if (response.status === 401) {
-                    const loadingEl = document.getElementById('player-loading');
-                    if (loadingEl) loadingEl.style.display = 'none';
-                    window.handleAuthExpired?.();
-                    pageInitialized = false;
-                    return;
-                }
-                if (response.ok) {
-                    const detail = await response.json();
-                    if (detail.episodes?.includes(videoUrl)) {
-                        currentEpisodes = detail.episodes;
-                        currentEpisodeNames = detail.episodeNames || [];
-                        window.EpisodeContext?.write({source:sourceCode, id:videoId, episodes:currentEpisodes, episodeNames:currentEpisodeNames});
+                const detailGuard = window.SourceSpeed.linkSignals(null, 6500);
+                try {
+                    const response = await fetch(`/api/detail?id=${encodeURIComponent(videoId)}${params}`, { signal: detailGuard.signal });
+                    if (response.status === 401) {
+                        const loadingEl = document.getElementById('player-loading');
+                        if (loadingEl) loadingEl.style.display = 'none';
+                        window.handleAuthExpired?.();
+                        pageInitialized = false;
+                        return;
                     }
+                    if (response.ok) {
+                        const detail = await response.json();
+                        if (detail.episodes?.includes(videoUrl)) {
+                            currentEpisodes = detail.episodes;
+                            currentEpisodeNames = detail.episodeNames || [];
+                            window.EpisodeContext?.write({source:sourceCode, id:videoId, episodes:currentEpisodes, episodeNames:currentEpisodeNames});
+                        }
+                    }
+                } finally {
+                    detailGuard.dispose();
                 }
             } catch (error) { console.warn('无法同步集数，仍可播放当前视频:', error); }
         }
@@ -3952,20 +3937,9 @@ window.cancelResourceSwitchSpeedChecks = () => {
 async function testVideoSourceSpeed(sourceKey, vodId, signal) {
     try {
         // 构建API参数
-        let apiParams = '';
-        if (sourceKey.startsWith('custom_')) {
-            const customIndex = sourceKey.replace('custom_', '');
-            const customApi = getCustomApiInfo(customIndex);
-            if (!customApi) {
-                return { kbps: -1, error: 'API配置无效' };
-            }
-            if (customApi.detail) {
-                apiParams = '&customApi=' + encodeURIComponent(customApi.url) + '&customDetail=' + encodeURIComponent(customApi.detail) + '&source=custom';
-            } else {
-                apiParams = '&customApi=' + encodeURIComponent(customApi.url) + '&source=custom';
-            }
-        } else {
-            apiParams = '&source=' + encodeURIComponent(sourceKey);
+        const apiParams = getDetailApiParamsForSource(sourceKey);
+        if (!apiParams) {
+            return { kbps: -1, error: 'API配置无效' };
         }
         
         // 添加时间戳防止缓存
@@ -3973,21 +3947,27 @@ async function testVideoSourceSpeed(sourceKey, vodId, signal) {
         const cacheBuster = `&_t=${timestamp}`;
         
         // 获取视频详情
-        const response = await fetch(`/api/detail?id=${encodeURIComponent(vodId)}${apiParams}${cacheBuster}`, {
-            method: 'GET',
-            cache: 'no-cache',
-            signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000)
-        });
-        
-        if (response.status === 401) {
-            window.handleAuthExpired?.();
-            return { kbps: -1, error: '需要登录验证' };
+        const detailGuard = window.SourceSpeed.linkSignals(signal, 8000);
+        let data;
+        try {
+            const response = await fetch(`/api/detail?id=${encodeURIComponent(vodId)}${apiParams}${cacheBuster}`, {
+                method: 'GET',
+                cache: 'no-cache',
+                signal: detailGuard.signal
+            });
+
+            if (response.status === 401) {
+                window.handleAuthExpired?.();
+                return { kbps: -1, error: '需要登录验证' };
+            }
+            if (!response.ok) {
+                return { kbps: -1, error: '获取失败' };
+            }
+
+            data = await response.json();
+        } finally {
+            detailGuard.dispose();
         }
-        if (!response.ok) {
-            return { kbps: -1, error: '获取失败' };
-        }
-        
-        const data = await response.json();
         
         if (!data.episodes || data.episodes.length === 0) {
             return { kbps: -1, error: '无播放源' };
@@ -4125,26 +4105,11 @@ async function switchToResource(sourceKey, vodId) {
     showLoading();
     try {
         // 构建API参数
-        let apiParams = '';
-        
-        // 处理自定义API源
-        if (sourceKey.startsWith('custom_')) {
-            const customIndex = sourceKey.replace('custom_', '');
-            const customApi = getCustomApiInfo(customIndex);
-            if (!customApi) {
-                showToast('自定义API配置无效', 'error');
-                hideLoading();
-                return;
-            }
-            // 传递 detail 字段
-            if (customApi.detail) {
-                apiParams = '&customApi=' + encodeURIComponent(customApi.url) + '&customDetail=' + encodeURIComponent(customApi.detail) + '&source=custom';
-            } else {
-                apiParams = '&customApi=' + encodeURIComponent(customApi.url) + '&source=custom';
-            }
-        } else {
-            // 内置API
-            apiParams = '&source=' + encodeURIComponent(sourceKey);
+        const apiParams = getDetailApiParamsForSource(sourceKey);
+        if (!apiParams) {
+            showToast('自定义API配置无效', 'error');
+            hideLoading();
+            return;
         }
         
         // Add a timestamp to prevent caching

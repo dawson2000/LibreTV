@@ -1,17 +1,27 @@
 import http from 'node:http';
-import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
-import net from 'node:net';
-import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { handleApi } from './server-api/api.mjs';
-import { isPrivateAddress, isValidPublicUrl, stripUrlCredentialsAndHash } from './server-api/ssrf.mjs';
-import { publicLookup, combineSignal, buildDecoderChain } from './server-api/node-fetch.mjs';
+import { stripUrlCredentialsAndHash } from './server-api/ssrf.mjs';
+import { buildApiCorsHeaders, isAllowedLogoutOrigin } from './server-api/http-utils.mjs';
+import { createRateLimiter } from './server-api/rate-limit.mjs';
+import {
+  buildDecoderChain,
+  fetchText as nodeFetchText,
+  fetchUpstreamWithRedirects,
+  isAbortError,
+  isAllowedTargetUrl,
+  isSsrfError
+} from './server-api/node-fetch.mjs';
 import {
   DROPPED_PROXY_HEADERS,
+  HSTS_HEADER,
+  PERMISSIONS_POLICY,
   PROXY_CONTENT_SECURITY_POLICY,
-  isActiveContentMediaType
+  getTargetReferer,
+  isActiveContentMediaType,
+  normalizePrivateCacheControl
 } from './server-api/proxy-headers.mjs';
 import {
   SESSION_COOKIE_NAME,
@@ -158,8 +168,6 @@ const AUTH_BODY_TIMEOUT_MS = 5000;
 const MAX_CONCURRENT_LOGINS_PER_IP = 2;
 const PROBE_MAX_BYTES = 2 * 1024 * 1024;
 const API_FETCH_MAX_BYTES = 12 * 1024 * 1024;
-const MAX_REDIRECTS = 5;
-const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const FORBIDDEN_FETCH_METHODS = new Set(['TRACE', 'CONNECT', 'TRACK']);
 const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const SENSITIVE_QUERY_PARAM_RE = /^(?:x[-_]?)?(?:api[-_]?key|key|token|access[-_]?token|auth|authorization|secret|password|passwd|sig|signature)$/i;
@@ -205,89 +213,6 @@ const log = (...args) => {
   }
 };
 
-function createRateLimiter({ windowMs, max, maxEntries = 10000 }) {
-  const buckets = new Map();
-  const targetSize = maxEntries > 1 ? Math.min(maxEntries - 1, Math.floor(maxEntries * 0.9)) : 0;
-
-  function getActiveTimestamps(key, now) {
-    const timestamps = buckets.get(key);
-    if (!timestamps || timestamps.length === 0) return [];
-    if (now - timestamps[timestamps.length - 1] >= windowMs) {
-      buckets.delete(key);
-      return [];
-    }
-    if (now - timestamps[0] < windowMs) {
-      return timestamps;
-    }
-    const active = timestamps.filter(ts => now - ts < windowMs);
-    if (active.length === 0) {
-      buckets.delete(key);
-      return [];
-    }
-    buckets.set(key, active);
-    return active;
-  }
-
-  function pruneBuckets(now) {
-    // 第一遍：优先清理已过期桶，避免扫描后再无谓驱逐有效记录
-    for (const [key, timestamps] of buckets) {
-      if (timestamps.length === 0 || now - timestamps[timestamps.length - 1] >= windowMs) {
-        buckets.delete(key);
-      } else if (now - timestamps[0] >= windowMs) {
-        const active = timestamps.filter(ts => now - ts < windowMs);
-        if (active.length === 0) buckets.delete(key);
-        else buckets.set(key, active);
-      }
-    }
-
-    if (buckets.size < maxEntries) {
-      return;
-    }
-
-    // 第二遍：批量驱逐至 targetSize（摊还 O(1)），优先淘汰未触发锁定的 IP，保留已锁定的攻击者 IP
-    for (const [key, timestamps] of buckets) {
-      if (buckets.size <= targetSize) break;
-      if (timestamps.length < max) {
-        buckets.delete(key);
-      }
-    }
-
-    // 仅当全部桶均处于锁定状态且仍超出水位时，按最旧顺序驱逐以保证内存有界
-    while (buckets.size > targetSize) {
-      const oldestKey = buckets.keys().next().value;
-      buckets.delete(oldestKey);
-    }
-  }
-
-  return {
-    check(key, now = Date.now()) {
-      const timestamps = getActiveTimestamps(key, now);
-      const blocked = timestamps.length >= max;
-      const retryAfter = blocked ? Math.max(1, Math.ceil((timestamps[0] + windowMs - now) / 1000)) : 0;
-      return { blocked, count: timestamps.length, retryAfter };
-    },
-    record(key, now = Date.now()) {
-      if (!buckets.has(key) && buckets.size >= maxEntries) {
-        pruneBuckets(now);
-      }
-      const timestamps = getActiveTimestamps(key, now);
-      timestamps.push(now);
-      buckets.delete(key);
-      buckets.set(key, timestamps);
-      return timestamps.length;
-    },
-    consume(key, now = Date.now()) {
-      const state = this.check(key, now);
-      if (state.blocked) return state;
-      const count = this.record(key, now);
-      return { blocked: false, count, retryAfter: 0 };
-    },
-    reset(key) {
-      buckets.delete(key);
-    }
-  };
-}
-
 const loginFailureLimiter = createRateLimiter({
   windowMs: 15 * 60 * 1000,
   max: 15
@@ -331,6 +256,27 @@ function isSecureRequest(req) {
   return parts[parts.length - 1] === 'https';
 }
 
+function getExpectedRequestOrigin(req) {
+  let host = '';
+  if (isTrustedProxy(req)) {
+    const xfh = String(req.headers['x-forwarded-host'] || '').trim();
+    if (xfh) {
+      const parts = xfh.split(',').map(part => part.trim()).filter(Boolean);
+      host = parts[parts.length - 1] || '';
+    }
+  }
+  if (!host) {
+    host = String(req.headers.host || '').trim();
+  }
+  if (!host) return '';
+  const proto = isSecureRequest(req) ? 'https' : 'http';
+  try {
+    return new URL(`${proto}://${host}`).origin;
+  } catch {
+    return '';
+  }
+}
+
 function shouldSetSecureCookie(req) {
   if (config.cookieSecure === 'always') return true;
   if (config.cookieSecure === 'never') return false;
@@ -349,9 +295,9 @@ function applySecurityHeaders(req, res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Permissions-Policy', PERMISSIONS_POLICY);
   if (isSecureRequest(req)) {
-    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    res.setHeader('Strict-Transport-Security', HSTS_HEADER);
   }
 }
 
@@ -533,361 +479,6 @@ function readJsonBody(req, limitBytes = AUTH_BODY_LIMIT_BYTES, timeoutMs = AUTH_
   });
 }
 
-function createSsrfError(message) {
-  const err = new Error(message);
-  err.ssrfBlocked = true;
-  return err;
-}
-
-function isSsrfError(error, depth = 0) {
-  if (!error || typeof error !== 'object' || depth > 6) return false;
-  if (error.ssrfBlocked === true) return true;
-  if (error.cause && isSsrfError(error.cause, depth + 1)) return true;
-  if (Array.isArray(error.errors) && error.errors.some(item => isSsrfError(item, depth + 1))) return true;
-  return false;
-}
-
-function isAbortError(error, signal) {
-  return Boolean(
-    signal?.aborted ||
-    error?.name === 'AbortError' ||
-    error?.code === 'ABORT_ERR' ||
-    error?.code === 'ERR_CANCELED'
-  );
-}
-
-function isValidUrl(urlString) {
-  const blockedHosts = parseCsvList(process.env.BLOCKED_HOSTS, 'localhost,127.0.0.1,0.0.0.0,::1');
-  // 默认不配置 IP 前缀黑名单（由 isPrivateAddress 精确拦私网），避免误伤 Cloudflare 172.64-67.*
-  const blockedIpPrefixes = parseCsvList(process.env.BLOCKED_IP_PREFIXES, '');
-  return isValidPublicUrl(urlString, {
-    blockedHosts,
-    blockedIpPrefixes
-  });
-}
-
-function getTargetReferer(targetUrl) {
-  const target = new URL(targetUrl);
-  if (target.hostname.endsWith('doubanio.com')) {
-    return 'https://movie.douban.com/';
-  }
-  return `${target.origin}/`;
-}
-
-function shouldBypassProxy(hostname) {
-  const raw = process.env.NO_PROXY || process.env.no_proxy || '';
-  if (!raw) return false;
-  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  for (const entry of raw.split(',')) {
-    let item = entry.trim().toLowerCase();
-    if (!item) continue;
-    if (item === '*') return true;
-    if (item.startsWith('[')) {
-      const end = item.indexOf(']');
-      if (end !== -1) item = item.slice(1, end);
-    } else if ((item.match(/:/g) || []).length === 1) {
-      item = item.slice(0, item.indexOf(':'));
-    }
-    item = item.replace(/\.+$/, '');
-    if (!item) continue;
-    const normalized = item.startsWith('.') ? item.slice(1) : item;
-    if (host === normalized || host.endsWith(`.${normalized}`)) return true;
-  }
-  return false;
-}
-
-function getEnvProxyUrl(targetUrl) {
-  if (shouldBypassProxy(targetUrl.hostname)) return null;
-  const raw = targetUrl.protocol === 'https:'
-    ? (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy)
-    : (process.env.HTTP_PROXY || process.env.http_proxy);
-  if (!raw) return null;
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function buildProxyAuthHeader(proxyUrl) {
-  if (!proxyUrl.username && !proxyUrl.password) return null;
-  const user = decodeURIComponent(proxyUrl.username || '');
-  const pass = decodeURIComponent(proxyUrl.password || '');
-  return `Basic ${Buffer.from(`${user}:${pass}`, 'utf8').toString('base64')}`;
-}
-
-// 专用 HTTPS CONNECT 隧道 Agent：避免 agent:false 绕过 createConnection，并始终向 tls.connect 传递 host 做 IP-SAN/域名校验
-class TunnelHttpsAgent extends https.Agent {
-  constructor(socket, targetHost, onTlsSocket) {
-    super({ keepAlive: false });
-    this.tunnelSocket = socket;
-    this.targetHost = targetHost;
-    this.onTlsSocket = onTlsSocket;
-    this.used = false;
-  }
-
-  createConnection(_options, cb) {
-    if (this.used) {
-      const err = new Error('代理隧道连接已使用');
-      if (typeof cb === 'function') cb(err);
-      return null;
-    }
-    this.used = true;
-    const tlsSocket = tls.connect({
-      socket: this.tunnelSocket,
-      host: this.targetHost,
-      ...(net.isIP(this.targetHost) ? {} : { servername: this.targetHost })
-    });
-    if (typeof this.onTlsSocket === 'function') {
-      this.onTlsSocket(tlsSocket);
-    }
-    return tlsSocket;
-  }
-}
-
-function openSingleUpstreamRequest(targetUrl, { method = 'GET', headers, timeout, signal, registerCleanup }) {
-  return new Promise((resolve, reject) => {
-    let cleanUrl;
-    try {
-      cleanUrl = stripUrlCredentialsAndHash(targetUrl);
-    } catch {
-      return reject(createSsrfError('无效的 URL'));
-    }
-    const rawHost = cleanUrl.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-    if (!isValidUrl(cleanUrl.href) || isPrivateAddress(rawHost)) {
-      return reject(createSsrfError('不允许的地址'));
-    }
-    if (signal?.aborted) {
-      return reject(Object.assign(new Error('请求已取消'), { name: 'AbortError', code: 'ERR_CANCELED' }));
-    }
-
-    const proxyUrl = getEnvProxyUrl(cleanUrl);
-    let settled = false;
-    let activeReq = null;
-    let tunnelReq = null;
-    let tunnelSocket = null;
-    let tunnelTlsSocket = null;
-    let tunnelAgent = null;
-
-    const onHeaderTimeout = () => {
-      if (activeReq && !activeReq.destroyed) {
-        activeReq.destroy(Object.assign(new Error(`timeout of ${timeout}ms exceeded`), { code: 'ETIMEDOUT' }));
-      }
-    };
-
-    const onTunnelTimeout = () => {
-      if (tunnelReq && !tunnelReq.destroyed) {
-        tunnelReq.destroy(Object.assign(new Error(`timeout of ${timeout}ms exceeded`), { code: 'ETIMEDOUT' }));
-      }
-    };
-
-    const clearHeaderTimeouts = () => {
-      if (activeReq) {
-        activeReq.removeListener('timeout', onHeaderTimeout);
-        activeReq.setTimeout(0);
-        activeReq.socket?.setTimeout?.(0);
-      }
-      if (tunnelReq) {
-        tunnelReq.removeListener('timeout', onTunnelTimeout);
-        tunnelReq.setTimeout(0);
-      }
-      tunnelSocket?.setTimeout?.(0);
-      tunnelTlsSocket?.setTimeout?.(0);
-    };
-
-    const destroyTransport = () => {
-      clearHeaderTimeouts();
-      if (activeReq && !activeReq.destroyed) activeReq.destroy();
-      if (tunnelReq && !tunnelReq.destroyed) tunnelReq.destroy();
-      if (tunnelTlsSocket && !tunnelTlsSocket.destroyed) tunnelTlsSocket.destroy();
-      if (tunnelSocket && !tunnelSocket.destroyed) tunnelSocket.destroy();
-      if (tunnelAgent) {
-        tunnelAgent.destroy();
-        tunnelAgent = null;
-      }
-    };
-
-    const onAbort = () => {
-      destroyTransport();
-      fail(Object.assign(new Error('请求已取消'), { name: 'AbortError', code: 'ERR_CANCELED' }));
-    };
-
-    const finish = fn => {
-      if (settled) return;
-      settled = true;
-      if (signal) signal.removeEventListener('abort', onAbort);
-      fn();
-    };
-
-    const fail = err => finish(() => {
-      destroyTransport();
-      reject(err);
-    });
-
-    if (signal) {
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-
-    const attachRequestHandlers = req => {
-      activeReq = req;
-      if (typeof registerCleanup === 'function') {
-        registerCleanup(destroyTransport);
-      }
-      req.setTimeout(timeout, onHeaderTimeout);
-      req.on('error', fail);
-    };
-
-    const handleResponse = response => {
-      // 上游响应头到达后立即撤除收头阶段超时，后续由流式空闲超时接管（背压暂停时不会误杀流）
-      clearHeaderTimeouts();
-      finish(() => resolve({ request: activeReq, response, destroyTransport }));
-    };
-
-    // 通过 HTTP(S)_PROXY 出站时目标由代理解析，这里仍已校验目标 URL 与每一跳重定向地址
-    if (proxyUrl) {
-      const proxyAuth = buildProxyAuthHeader(proxyUrl);
-      const proxyTransport = proxyUrl.protocol === 'https:' ? https : http;
-      const proxyPort = Number(proxyUrl.port) || (proxyUrl.protocol === 'https:' ? 443 : 80);
-      const proxyHost = proxyUrl.hostname.replace(/^\[|\]$/g, '');
-
-      if (cleanUrl.protocol === 'http:') {
-        const reqHeaders = { ...headers, Host: cleanUrl.host };
-        if (proxyAuth) reqHeaders['Proxy-Authorization'] = proxyAuth;
-        const req = proxyTransport.request({
-          protocol: proxyUrl.protocol,
-          hostname: proxyHost,
-          port: proxyPort,
-          method,
-          path: cleanUrl.href,
-          headers: reqHeaders
-        }, handleResponse);
-        attachRequestHandlers(req);
-        req.end();
-        return;
-      }
-
-      // HTTPS 目标经 HTTP(S) 代理走 CONNECT 隧道
-      const connectPort = Number(cleanUrl.port) || 443;
-      const connectAuthority = `${cleanUrl.hostname}:${connectPort}`;
-      const connectHeaders = { Host: connectAuthority };
-      if (proxyAuth) connectHeaders['Proxy-Authorization'] = proxyAuth;
-
-      tunnelReq = proxyTransport.request({
-        protocol: proxyUrl.protocol,
-        hostname: proxyHost,
-        port: proxyPort,
-        method: 'CONNECT',
-        path: connectAuthority,
-        headers: connectHeaders
-      });
-      if (typeof registerCleanup === 'function') {
-        registerCleanup(destroyTransport);
-      }
-      tunnelReq.setTimeout(timeout, onTunnelTimeout);
-      tunnelReq.on('error', fail);
-      tunnelReq.on('connect', (connectRes, socket, head) => {
-        tunnelReq.removeListener('timeout', onTunnelTimeout);
-        tunnelReq.setTimeout(0);
-        tunnelSocket = socket;
-        socket.setTimeout?.(0);
-        socket.on('error', fail);
-        if (settled || signal?.aborted) {
-          socket.destroy();
-          return;
-        }
-        if (connectRes.statusCode !== 200) {
-          socket.destroy();
-          return fail(new Error(`代理隧道建立失败: HTTP ${connectRes.statusCode}`));
-        }
-        if (head && head.length > 0) {
-          socket.unshift(head);
-        }
-        const targetHost = cleanUrl.hostname.replace(/^\[|\]$/g, '');
-        tunnelAgent = new TunnelHttpsAgent(socket, targetHost, tlsSocket => {
-          tunnelTlsSocket = tlsSocket;
-          tlsSocket.on('error', fail);
-        });
-        const req = https.request({
-          hostname: targetHost,
-          port: connectPort,
-          method,
-          path: `${cleanUrl.pathname}${cleanUrl.search}`,
-          headers: { ...headers, Host: cleanUrl.host },
-          agent: tunnelAgent
-        }, handleResponse);
-        attachRequestHandlers(req);
-        req.end();
-      });
-      tunnelReq.end();
-      return;
-    }
-
-    const transport = cleanUrl.protocol === 'https:' ? https : http;
-    const req = transport.request(cleanUrl, {
-      method,
-      headers,
-      lookup: publicLookup
-    }, handleResponse);
-    attachRequestHandlers(req);
-    req.end();
-  });
-}
-
-async function fetchUpstreamWithRedirects(initialUrl, { method = 'GET', headersBuilder, timeout, signal, registerCleanup }) {
-  let currentUrl;
-  try {
-    currentUrl = stripUrlCredentialsAndHash(initialUrl);
-  } catch {
-    throw createSsrfError('无效的 URL');
-  }
-
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    if (!isValidUrl(currentUrl.href)) {
-      throw createSsrfError(hop === 0 ? '无效的 URL' : '跳转到了不允许的地址');
-    }
-
-    const result = await openSingleUpstreamRequest(currentUrl, {
-      method,
-      headers: headersBuilder(currentUrl),
-      timeout,
-      signal,
-      registerCleanup
-    });
-
-    const { response, destroyTransport } = result;
-    const statusCode = Number(response.statusCode) || 0;
-    const rawLocation = response.headers?.location;
-
-    if (REDIRECT_STATUSES.has(statusCode) && rawLocation) {
-      response.resume();
-      response.destroy();
-      destroyTransport();
-
-      if (hop >= MAX_REDIRECTS) {
-        throw new Error('跳转次数过多');
-      }
-
-      const location = Array.isArray(rawLocation) ? rawLocation[0] : rawLocation;
-      let nextUrl;
-      try {
-        nextUrl = stripUrlCredentialsAndHash(new URL(location, currentUrl));
-      } catch {
-        throw new Error('无效的重定向地址');
-      }
-      if (!isValidUrl(nextUrl.href)) {
-        throw createSsrfError('跳转到了不允许的地址');
-      }
-      currentUrl = nextUrl;
-      continue;
-    }
-
-    return { ...result, finalUrl: currentUrl.href, statusCode };
-  }
-
-  throw new Error('跳转次数过多');
-}
-
 function isLikelyApiUrl(urlString) {
   try {
     const pathname = new URL(urlString).pathname.toLowerCase();
@@ -895,6 +486,15 @@ function isLikelyApiUrl(urlString) {
   } catch {
     return false;
   }
+}
+
+function parseDeclaredContentLength(rawHeader) {
+  const value = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+  if (value === undefined || value === null) return null;
+  const trimmed = String(value).trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
 function buildProxyCacheControl(upstreamCacheControl, { statusCode, mediaType, probe, finalUrl }) {
@@ -910,37 +510,16 @@ function buildProxyCacheControl(upstreamCacheControl, { statusCode, mediaType, p
   if (isJsonOrApi) {
     return 'no-store';
   }
-  const raw = Array.isArray(upstreamCacheControl)
-    ? upstreamCacheControl.join(', ')
-    : String(upstreamCacheControl || '');
-  const directives = raw
-    .split(',')
-    .map(part => part.trim())
-    .filter(Boolean);
-  if (directives.some(d => d.toLowerCase() === 'no-store')) {
-    return 'no-store';
-  }
-  const safeDirectives = [];
-  for (const directive of directives) {
-    const lower = directive.toLowerCase();
-    if (
-      lower === 'public' ||
-      lower === 'private' ||
-      lower.startsWith('private=') ||
-      lower.startsWith('s-maxage=') ||
-      lower === 'proxy-revalidate'
-    ) {
-      continue;
-    }
-    safeDirectives.push(directive);
-  }
-  if (safeDirectives.length === 0) {
-    return 'private, no-cache';
-  }
-  return `private, ${safeDirectives.join(', ')}`;
+  return normalizePrivateCacheControl(upstreamCacheControl, 'private, no-cache');
 }
 
-function proxyResponseHeaders(upstreamHeaders, { statusCode = 200, isCompressed = false, probe = false, finalUrl = '' } = {}) {
+function proxyResponseHeaders(upstreamHeaders, {
+  statusCode = 200,
+  isCompressed = false,
+  probe = false,
+  finalUrl = '',
+  maxBytes = config.proxyMaxBytes
+} = {}) {
   const extra = parseCsvList(process.env.FILTERED_HEADERS, '');
   const headers = {};
   for (const [key, value] of Object.entries(upstreamHeaders || {})) {
@@ -955,8 +534,14 @@ function proxyResponseHeaders(upstreamHeaders, { statusCode = 200, isCompressed 
     headers['content-type'] = 'text/plain; charset=utf-8';
   }
 
-  if (!isCompressed && statusCode === 206 && upstreamHeaders?.['content-length'] !== undefined) {
-    headers['content-length'] = upstreamHeaders['content-length'];
+  const declaredLength = parseDeclaredContentLength(upstreamHeaders?.['content-length']);
+  if (
+    !isCompressed &&
+    declaredLength !== null &&
+    declaredLength <= maxBytes &&
+    (statusCode === 200 || statusCode === 206)
+  ) {
+    headers['content-length'] = String(declaredLength);
   }
 
   headers['cache-control'] = buildProxyCacheControl(upstreamHeaders?.['cache-control'], {
@@ -1037,8 +622,9 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
     return;
   }
 
-  const declaredLength = Number(upstreamRes.headers?.['content-length']);
-  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+  const declaredLength = parseDeclaredContentLength(upstreamRes.headers?.['content-length']);
+  // 测速探针 (?probe=1) 遇到忽略 Range 且返回 >2 MiB 的上游时，与 CF 版保持一致：流式截断于 2 MiB 而非直接 413
+  if (!probe && declaredLength !== null && declaredLength > maxBytes) {
     finished = true;
     controller.abort();
     destroyAll();
@@ -1054,7 +640,8 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
     statusCode,
     isCompressed,
     probe,
-    finalUrl
+    finalUrl,
+    maxBytes
   });
 
   const writeResponseHeaders = () => {
@@ -1108,6 +695,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
   };
 
   upstreamRes.on('error', handleStreamError);
+  upstreamRes.on('aborted', handleStreamError);
   for (const decoder of decoders) {
     decoder.on('error', handleStreamError);
   }
@@ -1151,6 +739,30 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
       destroyAll();
       return;
     }
+    if (probe) {
+      const remaining = maxBytes - streamedBytes;
+      if (remaining <= 0) {
+        finished = true;
+        res.removeListener('drain', onDrain);
+        writeResponseHeaders();
+        res.end();
+        controller.abort();
+        destroyAll();
+        return;
+      }
+      if (chunk.length >= remaining) {
+        const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+        streamedBytes += slice.length;
+        finished = true;
+        res.removeListener('drain', onDrain);
+        writeResponseHeaders();
+        if (slice.length > 0) res.write(slice);
+        res.end();
+        controller.abort();
+        destroyAll();
+        return;
+      }
+    }
     streamedBytes += chunk.length;
     if (streamedBytes > maxBytes) {
       handleExceed();
@@ -1180,104 +792,14 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
   });
 }
 
-// 点播 API 取资源站数据用：拒绝内网地址与跳转，12 MiB 上限，仅在调用方显式传入时携带 Referer
-async function fetchText(url, { timeout, accept = '*/*', referer, signal: externalSignal } = {}) {
-  const effectiveTimeout = parsePositiveInt(timeout, config.timeout);
-  const { signal, cleanup: cleanupSignal } = combineSignal(effectiveTimeout, externalSignal);
-  const cleanups = [];
-  const registerCleanup = fn => cleanups.push(fn);
-
-  try {
-    if (!isValidUrl(url)) throw createSsrfError('无效的 URL');
-
-    const upstream = await fetchUpstreamWithRedirects(url, {
-      headersBuilder: () => {
-        const headers = {
-          'User-Agent': config.userAgent,
-          Accept: accept,
-          'Accept-Encoding': 'gzip, deflate, br'
-        };
-        if (referer) headers.Referer = referer;
-        return headers;
-      },
-      timeout: effectiveTimeout,
-      signal,
-      registerCleanup
-    });
-
-    const { response, destroyTransport, statusCode, finalUrl } = upstream;
-    if (statusCode !== 200) {
-      response.resume();
-      destroyTransport();
-      throw new Error(`HTTP ${statusCode}`);
-    }
-
-    const declaredLength = Number(response.headers?.['content-length']);
-    if (Number.isFinite(declaredLength) && declaredLength > API_FETCH_MAX_BYTES) {
-      response.destroy();
-      destroyTransport();
-      throw new Error('内容过大');
-    }
-
-    const { stream, decoders, unsupported } = buildDecoderChain(response, response.headers?.['content-encoding']);
-    if (unsupported) {
-      response.destroy();
-      destroyTransport();
-      throw new Error('不支持的内容编码');
-    }
-
-    const body = await new Promise((resolve, reject) => {
-      const chunks = [];
-      let size = 0;
-      let settled = false;
-
-      const destroyAll = () => {
-        for (const decoder of decoders) {
-          if (!decoder.destroyed) decoder.destroy();
-        }
-        if (!response.destroyed) response.destroy();
-        destroyTransport();
-      };
-
-      const onAbort = () => fail(signal?.reason || new Error('请求已取消'));
-      const fail = err => {
-        if (settled) return;
-        settled = true;
-        signal?.removeEventListener('abort', onAbort);
-        destroyAll();
-        reject(err);
-      };
-
-      signal?.addEventListener('abort', onAbort, { once: true });
-      response.on('error', fail);
-      for (const decoder of decoders) decoder.on('error', fail);
-      stream.on('error', fail);
-
-      stream.on('data', chunk => {
-        size += chunk.length;
-        if (size > API_FETCH_MAX_BYTES) {
-          fail(new Error('内容过大'));
-          return;
-        }
-        chunks.push(chunk);
-      });
-
-      stream.on('end', () => {
-        if (settled) return;
-        settled = true;
-        signal?.removeEventListener('abort', onAbort);
-        destroyAll();
-        resolve(Buffer.concat(chunks).toString('utf8'));
-      });
-    });
-
-    return { body, url: finalUrl };
-  } finally {
-    cleanupSignal();
-    for (const fn of cleanups.splice(0)) {
-      fn();
-    }
-  }
+// 点播 API 取资源站数据用：复用统一 node-fetch 传输（SSRF 防护、代理、重定向与 12 MiB 解压上限）
+function fetchText(url, options = {}) {
+  return nodeFetchText(url, {
+    ...options,
+    timeout: parsePositiveInt(options.timeout, config.timeout),
+    userAgent: config.userAgent,
+    maxBytes: API_FETCH_MAX_BYTES
+  });
 }
 
 // 严格静态资源白名单：仅允许显式公开的目录与根文件，拒绝路径穿越、点文件、尾随斜杠及服务端源码/配置。
@@ -1583,7 +1105,7 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
       }
     }
 
-    if (!isValidUrl(targetUrl)) {
+    if (!isAllowedTargetUrl(targetUrl)) {
       sendText(req, res, 400, errorText('无效的 URL', 'Bad Request'), { 'Cache-Control': 'no-store' });
       return;
     }
@@ -1667,15 +1189,7 @@ async function handleApiV1Route(req, res, rawTarget) {
     return;
   }
 
-  const origin = config.corsOrigin || '*';
-  const corsHeaders = {
-    'Access-Control-Allow-Origin': origin,
-    'Access-Control-Allow-Methods': 'GET, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key'
-  };
-  if (origin !== '*') {
-    corsHeaders.Vary = 'Origin';
-  }
+  const corsHeaders = buildApiCorsHeaders(config.corsOrigin);
 
   for (const [key, value] of Object.entries(corsHeaders)) {
     res.setHeader(key, value);
@@ -1939,6 +1453,14 @@ async function handleRequest(req, res) {
   if (rawPathname === '/api/auth/logout') {
     if (req.method !== 'POST') {
       sendJson(req, res, 405, { ok: false, error: errorText('不支持的请求方法', 'Method Not Allowed') }, { 'Cache-Control': 'no-store', Allow: 'POST' });
+      return;
+    }
+    if (!isAllowedLogoutOrigin({
+      origin: req.headers.origin,
+      secFetchSite: req.headers['sec-fetch-site'],
+      expectedOrigin: getExpectedRequestOrigin(req)
+    })) {
+      sendJson(req, res, 403, { ok: false, error: errorText('拒绝跨站退出登录请求', 'Forbidden') }, { 'Cache-Control': 'no-store' });
       return;
     }
     sendJson(req, res, 200, { ok: true }, {

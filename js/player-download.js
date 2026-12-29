@@ -8,22 +8,7 @@
     const MUX_SCRIPT = 'libs/mux-mp4.min.js';
     const mapKeys = new WeakMap();
 
-    function isM3u8(url) {
-        const shared = window.PlayerUrlUtils?.isM3u8Url || window.PlayerEnhancements?.isM3u8Url;
-        if (typeof shared === 'function') return shared(url);
-        const raw = String(url || '').trim();
-        if (!raw) return false;
-        try {
-            const parsed = new URL(raw, 'http://localhost');
-            if (parsed.pathname.startsWith('/proxy/')) {
-                const target = decodeURIComponent(parsed.pathname.slice('/proxy/'.length));
-                return /\.m3u8$/i.test(new URL(target, 'http://localhost').pathname);
-            }
-            return /\.m3u8$/i.test(parsed.pathname);
-        } catch {
-            return /\.m3u8(?:[?#]|$)/i.test(raw);
-        }
-    }
+    const isM3u8 = url => window.PlayerUrlUtils.isM3u8Url(url);
 
     function resolveUrl(uri, base) {
         try { return new URL(uri, base).href; } catch { return uri; }

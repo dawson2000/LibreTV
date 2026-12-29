@@ -1,404 +1,942 @@
-const SOURCE_HEALTH_STORAGE_KEY = 'sourceHealthReport';
-const SOURCE_HEALTH_CHECKED_AT_KEY = 'sourceHealthCheckedAt';
-const SOURCE_HEALTH_TTL_MS = 24 * 60 * 60 * 1000;
-const SOURCE_HEALTH_PROBE_QUERY = '阿凡达';
-const SOURCE_HEALTH_CONCURRENCY = 10;
-const SELECTED_APIS_STORAGE_KEY = 'selectedAPIs';
+// Unified source health diagnostics, daily autopilot upkeep, and speed benchmark engine.
+// Consolidates manual diagnostics (diagnostics.html), daily health probes (SourceAutopilot),
+// and first-run/weekly throughput selection (SourceBenchmark) behind one probe lock and
+// one startup scheduler, backed by window.SourceUtils and window.SourceSpeed.
+(() => {
+    const SOURCE_HEALTH_STORAGE_KEY = 'sourceHealthReport';
+    const SOURCE_HEALTH_CHECKED_AT_KEY = 'sourceHealthCheckedAt';
+    const SOURCE_HEALTH_TTL_MS = 24 * 60 * 60 * 1000;
+    const SOURCE_HEALTH_CONCURRENCY = 10;
+    const PROBE_QUERY = '阿凡达';
 
-function getCustomHealthSourceIds() {
-    try {
-        const customSources = JSON.parse(localStorage.getItem('customAPIs') || '[]');
+    const HISTORY_KEY = 'sourceHealthHistoryV1';
+    const AUTOPILOT_STATE_KEY = 'sourceAutopilotV1';
+    const AUTOPILOT_INTERVAL_MS = 20 * 60 * 60 * 1000;
+    const AUTOPILOT_CONCURRENCY = 3;
+    const HISTORY_LIMIT = 10;
+    const FAILED_DAYS_TO_DISABLE = 3;
+    const FORBIDDEN_DAYS_TO_DISABLE = 2;
+    const HEALTHY_DAYS_TO_SUGGEST = 2;
+    const DISMISS_MS = 30 * 24 * 60 * 60 * 1000;
+    const NOTICE_MS = 14 * 24 * 60 * 60 * 1000;
+    const FORBIDDEN = /forbid|不支持搜索|禁止搜索|关闭搜索/i;
+    const UNREACHABLE = '无法访问';
+    const OUTAGE_SHARE = 0.6;
+
+    const BENCHMARK_STORE_KEY = 'sourceBenchmarkV1';
+    const BENCHMARK_PICK = 6;
+    const BENCHMARK_ADULT_PICK = 4;
+    const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+    const SLOW_RATIO = 3;
+    const MIN_PLAYABLE = 3;
+    const FIRST_RUN_DELAY_MS = 8000;
+    const BENCHMARK_SEARCH_CONCURRENCY = 4;
+    const BENCHMARK_PROBE_QUERIES = ['繁花', '狂飙', '流浪地球'];
+
+    // ---- Shared helpers (reusing js/config.js SourceUtils) ----
+
+    const utils = () => window.SourceUtils;
+    const readJson = (key, fallback) => utils().readJson(key, fallback);
+    const writeJson = (key, value) => utils().writeJson(key, value);
+    const sites = () => window.API_SITES || {};
+    const currentSelected = (fallback = window.DEFAULT_SELECTED_APIS || []) => utils().getSelectedSourceIds(fallback);
+    const applySelection = ids => utils().setSelectedSourceIds(ids);
+    const isPlayableMediaUrl = url => utils().isPlayableMediaUrl(url);
+
+    function sourceName(id) {
+        if (id.startsWith('custom_')) {
+            return window.getCustomApiInfo?.(id.slice(7))?.name || id;
+        }
+        return sites()[id]?.name || id;
+    }
+
+    function isAuthBlocked() {
+        return Boolean(
+            window.isPasswordRequired?.()
+            || (window.isPasswordProtected?.() && !window.isPasswordVerified?.())
+        );
+    }
+
+    function dayOf(time) {
+        const date = new Date(time);
+        return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+    }
+
+    async function withSharedProbeLock(owner, task) {
+        while (window.__libretvSourceProbeLock?.promise) {
+            try { await window.__libretvSourceProbeLock.promise; } catch { /* ignore */ }
+        }
+        let release;
+        const promise = new Promise(resolve => { release = resolve; });
+        const token = { owner, promise, startedAt: Date.now() };
+        window.__libretvSourceProbeLock = token;
+        try {
+            return await task();
+        } finally {
+            if (window.__libretvSourceProbeLock === token) {
+                window.__libretvSourceProbeLock = null;
+            }
+            release();
+        }
+    }
+
+    async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+            return await fetch(url, {
+                ...options,
+                signal: controller.signal
+            });
+        } finally {
+            clearTimeout(timeoutId);
+        }
+    }
+
+    // ---- 1. Manual Diagnostics (diagnostics.html) ----
+
+    function getCustomHealthSourceIds() {
+        const customSources = readJson('customAPIs', []);
         if (!Array.isArray(customSources)) return [];
         return customSources
             .map((source, index) => source?.url ? `custom_${index}` : '')
             .filter(Boolean);
-    } catch (error) {
-        console.warn('读取自定义源失败:', error);
-        return [];
-    }
-}
-
-function getHealthSourceIds() {
-    const builtInSourceIds = Object.keys(window.API_SITES || {});
-    return [...builtInSourceIds, ...getCustomHealthSourceIds()];
-}
-
-function getHealthSourceName(sourceId) {
-    if (sourceId.startsWith('custom_')) {
-        const customApi = window.getCustomApiInfo?.(sourceId.replace('custom_', ''));
-        return customApi?.name || sourceId;
-    }
-    return window.API_SITES?.[sourceId]?.name || sourceId;
-}
-
-function isPlayableMediaUrl(url) {
-    if (window.SourceUtils?.isPlayableMediaUrl) return window.SourceUtils.isPlayableMediaUrl(url);
-    return /^https?:\/\/.+\.(m3u8|mp4|webm|mov|m4v|ts)(\?.*)?$/i.test(String(url || '').trim());
-}
-
-function loadSourceHealthReport() {
-    try {
-        const raw = localStorage.getItem(SOURCE_HEALTH_STORAGE_KEY);
-        return raw ? JSON.parse(raw) : null;
-    } catch (error) {
-        console.warn('读取源健康报告失败:', error);
-        return null;
-    }
-}
-
-function saveSourceHealthReport(report) {
-    try {
-        localStorage.setItem(SOURCE_HEALTH_STORAGE_KEY, JSON.stringify(report));
-        localStorage.setItem(SOURCE_HEALTH_CHECKED_AT_KEY, report.checkedAt || new Date().toISOString());
-    } catch (error) {
-        console.warn('保存源健康报告失败:', error);
-    }
-}
-
-async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-        return await fetch(url, {
-            ...options,
-            signal: controller.signal
-        });
-    } finally {
-        clearTimeout(timeoutId);
-    }
-}
-
-async function fetchApiJson(path) {
-    const requestUrl = new URL(path, window.location.origin);
-    if (typeof handleApiRequest === 'function') {
-        return JSON.parse(await handleApiRequest(requestUrl));
     }
 
-    const response = await fetchWithTimeout(path, { headers: { Accept: 'application/json' } }, 12000);
-    if (!response) {
-        throw new Error('详情请求被密码保护拦截');
-    }
-    if (response.status === 401) {
-        window.handleAuthExpired?.();
-        await response.body?.cancel?.().catch(() => {});
-        throw new Error('登录已过期，请重新验证');
-    }
-    if (!response.ok) {
-        await response.body?.cancel?.().catch(() => {});
-        throw new Error(`详情请求失败: ${response.status}`);
-    }
-    return response.json();
-}
-
-async function probePlayableUrl(url) {
-    if (!isPlayableMediaUrl(url)) {
-        return { ok: false, message: '未返回可播放链接' };
+    function getHealthSourceIds() {
+        return [...Object.keys(sites()), ...getCustomHealthSourceIds()];
     }
 
-    let response = null;
-    try {
-        const proxyUrl = window.PROXY_URL || '/proxy/';
-        const proxiedUrl = `${proxyUrl}${encodeURIComponent(url)}?probe=1`;
-        response = await fetchWithTimeout(proxiedUrl, {
-            headers: {
-                Range: 'bytes=0-2048',
-                Accept: url.includes('.m3u8') ? 'application/vnd.apple.mpegurl,text/plain,*/*' : '*/*'
-            }
-        }, 12000);
+    function loadSourceHealthReport() {
+        try {
+            const raw = localStorage.getItem(SOURCE_HEALTH_STORAGE_KEY);
+            return raw ? JSON.parse(raw) : null;
+        } catch (error) {
+            console.warn('读取源健康报告失败:', error);
+            return null;
+        }
+    }
 
+    function saveSourceHealthReport(report) {
+        try {
+            localStorage.setItem(SOURCE_HEALTH_STORAGE_KEY, JSON.stringify(report));
+            localStorage.setItem(SOURCE_HEALTH_CHECKED_AT_KEY, report.checkedAt || new Date().toISOString());
+        } catch (error) {
+            console.warn('保存源健康报告失败:', error);
+        }
+    }
+
+    async function fetchApiJson(path) {
+        const requestUrl = new URL(path, window.location.origin);
+        if (typeof handleApiRequest === 'function') {
+            return JSON.parse(await handleApiRequest(requestUrl));
+        }
+
+        const response = await fetchWithTimeout(path, { headers: { Accept: 'application/json' } }, 12000);
+        if (!response) {
+            throw new Error('详情请求被密码保护拦截');
+        }
         if (response.status === 401) {
             window.handleAuthExpired?.();
-            return { ok: false, message: '登录已过期，请重新验证' };
+            await response.body?.cancel?.().catch(() => {});
+            throw new Error('登录已过期，请重新验证');
         }
         if (!response.ok) {
-            return { ok: false, message: `m3u8 检测失败: ${response.status}` };
+            await response.body?.cancel?.().catch(() => {});
+            throw new Error(`详情请求失败: ${response.status}`);
         }
-        return { ok: true, message: 'm3u8 可访问' };
-    } catch (error) {
-        const message = error?.name === 'AbortError' ? 'm3u8 检测超时' : `m3u8 检测失败: ${error?.message || '网络错误'}`;
-        return { ok: false, message };
-    } finally {
-        await response?.body?.cancel?.().catch(() => {});
+        return response.json();
     }
-}
 
-function buildDetailParams(sourceId) {
-    if (sourceId.startsWith('custom_')) {
-        const customApi = window.getCustomApiInfo?.(sourceId.replace('custom_', ''));
-        if (!customApi) return '';
-        let params = `&customApi=${encodeURIComponent(customApi.url)}&source=custom`;
-        if (customApi.detail) {
-            params += `&customDetail=${encodeURIComponent(customApi.detail)}`;
+    async function probePlayableUrl(url) {
+        if (!isPlayableMediaUrl(url)) {
+            return { ok: false, message: '未返回可播放链接' };
         }
-        return params;
+
+        let response = null;
+        try {
+            const proxyUrl = window.PROXY_URL || '/proxy/';
+            const proxiedUrl = `${proxyUrl}${encodeURIComponent(url)}?probe=1`;
+            response = await fetchWithTimeout(proxiedUrl, {
+                headers: {
+                    Range: 'bytes=0-2048',
+                    Accept: url.includes('.m3u8') ? 'application/vnd.apple.mpegurl,text/plain,*/*' : '*/*'
+                }
+            }, 12000);
+
+            if (response.status === 401) {
+                window.handleAuthExpired?.();
+                return { ok: false, message: '登录已过期，请重新验证' };
+            }
+            if (!response.ok) {
+                return { ok: false, message: `m3u8 检测失败: ${response.status}` };
+            }
+            return { ok: true, message: 'm3u8 可访问' };
+        } catch (error) {
+            const message = error?.name === 'AbortError' ? 'm3u8 检测超时' : `m3u8 检测失败: ${error?.message || '网络错误'}`;
+            return { ok: false, message };
+        } finally {
+            await response?.body?.cancel?.().catch(() => {});
+        }
     }
-    return `&source=${encodeURIComponent(sourceId)}`;
-}
 
-async function probeSourceHealth(sourceId) {
-    const startedAt = performance.now();
-    const sourceName = getHealthSourceName(sourceId);
-    const result = {
-        id: sourceId,
-        name: sourceName,
-        status: 'failed',
-        successRate: 0,
-        checkedAt: new Date().toISOString(),
-        latencyMs: 0,
-        searchOk: false,
-        detailOk: false,
-        playableOk: false,
-        message: '',
-        sampleTitle: '',
-        sampleUrl: ''
-    };
+    function finalizeSourceHealthResult(result, startedAt) {
+        const passed = [result.searchOk, result.detailOk, result.playableOk].filter(Boolean).length;
+        result.successRate = Math.round((passed / 3) * 100);
+        result.status = passed === 3 ? 'ok' : passed > 0 ? 'degraded' : 'failed';
+        result.latencyMs = Math.round(performance.now() - startedAt);
+        return result;
+    }
 
-    try {
-        const searchResults = await searchByAPIAndKeyWord(sourceId, SOURCE_HEALTH_PROBE_QUERY);
-        result.searchOk = Array.isArray(searchResults) && searchResults.length > 0;
-        if (!result.searchOk) {
-            result.message = '搜索无结果或源不可达';
+    async function probeSourceHealth(sourceId) {
+        const startedAt = performance.now();
+        const result = {
+            id: sourceId,
+            name: sourceName(sourceId),
+            status: 'failed',
+            successRate: 0,
+            checkedAt: new Date().toISOString(),
+            latencyMs: 0,
+            searchOk: false,
+            detailOk: false,
+            playableOk: false,
+            message: '',
+            sampleTitle: '',
+            sampleUrl: ''
+        };
+
+        try {
+            const searchResults = await searchByAPIAndKeyWord(sourceId, PROBE_QUERY);
+            result.searchOk = Array.isArray(searchResults) && searchResults.length > 0;
+            if (!result.searchOk) {
+                result.message = '搜索无结果或源不可达';
+                return finalizeSourceHealthResult(result, startedAt);
+            }
+
+            const sample = searchResults.find(item => item?.vod_id) || searchResults[0];
+            result.sampleTitle = sample?.vod_name || sample?.title || '';
+            const detailParams = window.getDetailApiParamsForSource(sourceId);
+            const detail = await fetchApiJson(`/api/detail?id=${encodeURIComponent(sample.vod_id)}${detailParams}&_t=${Date.now()}`);
+            const episodes = Array.isArray(detail?.episodes) ? detail.episodes : [];
+            result.detailOk = detail?.code === 200 && episodes.length > 0;
+            if (!result.detailOk) {
+                result.message = detail?.msg || '详情无可播放集数';
+                return finalizeSourceHealthResult(result, startedAt);
+            }
+
+            result.sampleUrl = episodes.find(isPlayableMediaUrl) || episodes[0] || '';
+            const playable = await probePlayableUrl(result.sampleUrl);
+            result.playableOk = playable.ok;
+            result.message = playable.message;
+            return finalizeSourceHealthResult(result, startedAt);
+        } catch (error) {
+            result.message = error?.name === 'AbortError' ? '检测超时' : (error?.message || '检测失败');
             return finalizeSourceHealthResult(result, startedAt);
         }
+    }
 
-        const sample = searchResults.find(item => item?.vod_id) || searchResults[0];
-        result.sampleTitle = sample?.vod_name || sample?.title || '';
-        const detailParams = buildDetailParams(sourceId);
-        const detail = await fetchApiJson(`/api/detail?id=${encodeURIComponent(sample.vod_id)}${detailParams}&_t=${Date.now()}`);
-        const episodes = Array.isArray(detail?.episodes) ? detail.episodes : [];
-        result.detailOk = detail?.code === 200 && episodes.length > 0;
-        if (!result.detailOk) {
-            result.message = detail?.msg || '详情无可播放集数';
-            return finalizeSourceHealthResult(result, startedAt);
+    function summarizeSourceHealth(sources) {
+        const total = sources.length;
+        const ok = sources.filter(item => item.status === 'ok').length;
+        const degraded = sources.filter(item => item.status === 'degraded').length;
+        const failed = sources.filter(item => item.status === 'failed').length;
+        const successRate = total ? Math.round(sources.reduce((sum, item) => sum + item.successRate, 0) / total) : 0;
+        return { total, ok, degraded, failed, successRate };
+    }
+
+    async function runSourceHealthCheck(sourceIds = getHealthSourceIds()) {
+        const checkedAt = new Date().toISOString();
+        const sourceList = Array.from(sourceIds || []);
+        const button = document.getElementById('sourceHealthButton');
+        if (button) {
+            button.disabled = true;
+            button.textContent = '检测中...';
         }
 
-        result.sampleUrl = episodes.find(isPlayableMediaUrl) || episodes[0] || '';
-        const playable = await probePlayableUrl(result.sampleUrl);
-        result.playableOk = playable.ok;
-        result.message = playable.message;
-        return finalizeSourceHealthResult(result, startedAt);
-    } catch (error) {
-        result.message = error?.name === 'AbortError' ? '检测超时' : (error?.message || '检测失败');
-        return finalizeSourceHealthResult(result, startedAt);
-    }
-}
+        try {
+            const sources = await utils().mapWithConcurrency(sourceList, SOURCE_HEALTH_CONCURRENCY, probeSourceHealth, (_result, _index, completedSources) => {
+                renderSourceHealthSummary({
+                    version: window.SITE_CONFIG?.version || '',
+                    checkedAt,
+                    sources: completedSources,
+                    summary: summarizeSourceHealth(completedSources)
+                });
+            });
+            const failedSourceIds = sources
+                .filter(source => source?.status === 'failed')
+                .map(source => source.id);
+            // Diagnostics only: do not silently mutate selectedAPIs on a single check.
+            const disabledSourceIds = [];
+            if (failedSourceIds.length > 0 && typeof showToast === 'function') {
+                showToast(`检测到 ${failedSourceIds.length} 个检测失败源，未自动取消勾选（可按需手动调整）`, 'warning');
+            }
 
-function finalizeSourceHealthResult(result, startedAt) {
-    const passed = [result.searchOk, result.detailOk, result.playableOk].filter(Boolean).length;
-    result.successRate = Math.round((passed / 3) * 100);
-    result.status = passed === 3 ? 'ok' : passed > 0 ? 'degraded' : 'failed';
-    result.latencyMs = Math.round(performance.now() - startedAt);
-    return result;
-}
-
-function summarizeSourceHealth(sources) {
-    const total = sources.length;
-    const ok = sources.filter(item => item.status === 'ok').length;
-    const degraded = sources.filter(item => item.status === 'degraded').length;
-    const failed = sources.filter(item => item.status === 'failed').length;
-    const successRate = total ? Math.round(sources.reduce((sum, item) => sum + item.successRate, 0) / total) : 0;
-    return { total, ok, degraded, failed, successRate };
-}
-
-async function mapWithConcurrency(items, limit, mapper, onResult) {
-    if (window.SourceUtils?.mapWithConcurrency) {
-        return window.SourceUtils.mapWithConcurrency(items, limit, mapper, onResult);
-    }
-    const list = Array.from(items || []);
-    if (list.length === 0) return [];
-    const workerCount = Math.min(Math.max(1, Number(limit) || 1), list.length);
-    const results = new Array(list.length);
-    let nextIndex = 0;
-    async function runWorker() {
-        while (nextIndex < list.length) {
-            const index = nextIndex++;
-            const result = await mapper(list[index], index);
-            results[index] = result;
-            onResult?.(result, index, results.filter(Boolean));
-        }
-    }
-    await Promise.all(Array.from({ length: workerCount }, runWorker));
-    return results;
-}
-
-function getSelectedApiIds() {
-    if (window.SourceUtils?.getSelectedSourceIds) return window.SourceUtils.getSelectedSourceIds([]);
-    try {
-        const selected = JSON.parse(localStorage.getItem(SELECTED_APIS_STORAGE_KEY) || '[]');
-        return Array.isArray(selected) ? selected : [];
-    } catch { return []; }
-}
-
-function saveSelectedApiIds(sourceIds) {
-    if (window.SourceUtils?.setSelectedSourceIds) return window.SourceUtils.setSelectedSourceIds(sourceIds);
-    const normalized = [...new Set(Array.from(sourceIds || []))];
-    if (typeof window.setSelectedApiIds === 'function') {
-        window.setSelectedApiIds(normalized);
-        return true;
-    }
-    localStorage.setItem(SELECTED_APIS_STORAGE_KEY, JSON.stringify(normalized));
-    try {
-        if (typeof selectedAPIs !== 'undefined' && Array.isArray(selectedAPIs)) selectedAPIs = [...normalized];
-    } catch { /* selectedAPIs is owned by app.js */ }
-    return false;
-}
-
-function getSourceCheckbox(sourceId) {
-    if (sourceId.startsWith('custom_')) {
-        return document.getElementById(`custom_api_${sourceId.replace('custom_', '')}`);
-    }
-    return document.getElementById(`api_${sourceId}`);
-}
-
-function refreshSelectedApiUi(removedSourceIds) {
-    removedSourceIds.forEach(sourceId => {
-        const checkbox = getSourceCheckbox(sourceId);
-        if (checkbox) checkbox.checked = false;
-    });
-
-    if (typeof updateSelectedApiCount === 'function') {
-        updateSelectedApiCount();
-    }
-    if (typeof checkAdultAPIsSelected === 'function') {
-        checkAdultAPIsSelected();
-    }
-}
-
-function unselectFailedSources(sources) {
-    const failedSourceIds = sources
-        .filter(source => source?.status === 'failed')
-        .map(source => source.id);
-    if (failedSourceIds.length === 0) return [];
-    // Most sources failing at once means this side is offline or the proxy is down: change nothing.
-    if (sources.length >= 3 && failedSourceIds.length / sources.length >= 0.6) return [];
-
-    const failedSet = new Set(failedSourceIds);
-    const selectedSourceIds = getSelectedApiIds();
-    const nextSelectedSourceIds = selectedSourceIds.filter(sourceId => !failedSet.has(sourceId));
-    // Never leave the viewer with nothing to search.
-    if (nextSelectedSourceIds.length === 0 && selectedSourceIds.length) nextSelectedSourceIds.push(selectedSourceIds[0]);
-    if (nextSelectedSourceIds.length === selectedSourceIds.length) return [];
-
-    const removedSourceIds = selectedSourceIds.filter(sourceId => !nextSelectedSourceIds.includes(sourceId));
-    const handledByApp = saveSelectedApiIds(nextSelectedSourceIds);
-    if (!handledByApp) {
-        refreshSelectedApiUi(removedSourceIds);
-    }
-    return removedSourceIds;
-}
-
-async function runSourceHealthCheck(sourceIds = getHealthSourceIds()) {
-    const checkedAt = new Date().toISOString();
-    const sourceList = Array.from(sourceIds || []);
-    let sources = [];
-    const button = document.getElementById('sourceHealthButton');
-    if (button) {
-        button.disabled = true;
-        button.textContent = '检测中...';
-    }
-
-    try {
-        sources = await mapWithConcurrency(sourceList, SOURCE_HEALTH_CONCURRENCY, probeSourceHealth, (_result, _index, completedSources) => {
-            renderSourceHealthSummary({
+            const report = {
                 version: window.SITE_CONFIG?.version || '',
                 checkedAt,
-                sources: completedSources,
-                summary: summarizeSourceHealth(completedSources)
-            });
-        });
-        const failedSourceIds = sources
-            .filter(source => source?.status === 'failed')
-            .map(source => source.id);
-        // Diagnostics only: do not silently mutate selectedAPIs on a single check
-        // (conflicts with SourceAutopilot's 3-day hysteresis and SourceBenchmark's weekly swaps).
-        const disabledSourceIds = [];
-        if (failedSourceIds.length > 0 && typeof showToast === 'function') {
-            showToast(`检测到 ${failedSourceIds.length} 个检测失败源，未自动取消勾选（可按需手动调整）`, 'warning');
-        }
-
-        const report = {
-            version: window.SITE_CONFIG?.version || '',
-            checkedAt,
-            ttlMs: SOURCE_HEALTH_TTL_MS,
-            sources,
-            failedSourceIds,
-            disabledSourceIds,
-            summary: summarizeSourceHealth(sources)
-        };
-        saveSourceHealthReport(report);
-        renderSourceHealthSummary(report);
-        return report;
-    } finally {
-        if (button) {
-            button.disabled = false;
-            button.textContent = '检测源';
+                ttlMs: SOURCE_HEALTH_TTL_MS,
+                sources,
+                failedSourceIds,
+                disabledSourceIds,
+                summary: summarizeSourceHealth(sources)
+            };
+            saveSourceHealthReport(report);
+            renderSourceHealthSummary(report);
+            return report;
+        } finally {
+            if (button) {
+                button.disabled = false;
+                button.textContent = '检测源';
+            }
         }
     }
-}
 
-function formatHealthTime(value) {
-    if (!value) return '尚未检测';
-    try {
-        return new Date(value).toLocaleString('zh-CN', { hour12: false });
-    } catch {
-        return value;
-    }
-}
-
-function getSourceHealthBadge(status) {
-    if (status === 'ok') return '健康';
-    if (status === 'degraded') return '部分异常';
-    return '失败';
-}
-
-function renderSourceHealthSummary(report = loadSourceHealthReport()) {
-    const summaryEl = document.getElementById('sourceHealthSummary');
-    const listEl = document.getElementById('sourceHealthList');
-    const timeEl = document.getElementById('sourceHealthLastChecked');
-
-    if (!summaryEl && !listEl && !timeEl) return;
-
-    if (!report || !Array.isArray(report.sources)) {
-        if (summaryEl) summaryEl.textContent = '源健康：尚未检测';
-        if (timeEl) timeEl.textContent = '最近检测：尚未检测';
-        if (listEl) listEl.innerHTML = '';
-        return;
+    function formatHealthTime(value) {
+        if (!value) return '尚未检测';
+        try {
+            return new Date(value).toLocaleString('zh-CN', { hour12: false });
+        } catch {
+            return value;
+        }
     }
 
-    const summary = report.summary || summarizeSourceHealth(report.sources);
-    if (summaryEl) {
-        const failedHint = summary.failed > 0
-            ? `，${summary.failed} 个失败（未自动取消勾选，可按需手动调整）`
-            : '';
-        summaryEl.textContent = `源健康：${summary.successRate}% 成功，${summary.ok}/${summary.total} 完全可用${failedHint}`;
+    function getSourceHealthBadge(status) {
+        if (status === 'ok') return '健康';
+        if (status === 'degraded') return '部分异常';
+        return '失败';
     }
-    if (timeEl) {
-        timeEl.textContent = `最近检测：${formatHealthTime(report.checkedAt)}`;
-    }
-    if (listEl) {
-        listEl.innerHTML = report.sources.map(item => `
-            <div class="source-health-item source-health-${item.status}">
-                <div class="source-health-row">
-                    <span>${escapeHtmlAttr(item.name)}</span>
-                    <span>${getSourceHealthBadge(item.status)} · ${item.successRate}%</span>
+
+    function renderSourceHealthSummary(report = loadSourceHealthReport()) {
+        const summaryEl = document.getElementById('sourceHealthSummary');
+        const listEl = document.getElementById('sourceHealthList');
+        const timeEl = document.getElementById('sourceHealthLastChecked');
+
+        if (!summaryEl && !listEl && !timeEl) return;
+
+        if (!report || !Array.isArray(report.sources)) {
+            if (summaryEl) summaryEl.textContent = '源健康：尚未检测';
+            if (timeEl) timeEl.textContent = '最近检测：尚未检测';
+            if (listEl) listEl.innerHTML = '';
+            return;
+        }
+
+        const summary = report.summary || summarizeSourceHealth(report.sources);
+        if (summaryEl) {
+            const failedHint = summary.failed > 0
+                ? `，${summary.failed} 个失败（未自动取消勾选，可按需手动调整）`
+                : '';
+            summaryEl.textContent = `源健康：${summary.successRate}% 成功，${summary.ok}/${summary.total} 完全可用${failedHint}`;
+        }
+        if (timeEl) {
+            timeEl.textContent = `最近检测：${formatHealthTime(report.checkedAt)}`;
+        }
+        if (listEl) {
+            listEl.innerHTML = report.sources.map(item => `
+                <div class="source-health-item source-health-${item.status}">
+                    <div class="source-health-row">
+                        <span>${escapeHtmlAttr(item.name)}</span>
+                        <span>${getSourceHealthBadge(item.status)} · ${item.successRate}%</span>
+                    </div>
+                    <div class="source-health-message">${escapeHtmlAttr(item.message || '无异常')}</div>
                 </div>
-                <div class="source-health-message">${escapeHtmlAttr(item.message || '无异常')}</div>
-            </div>
-        `).join('');
+            `).join('');
+        }
     }
-}
 
-document.addEventListener('DOMContentLoaded', () => {
-    renderSourceHealthSummary();
-});
+    // ---- 2. Daily Health Autopilot (SourceAutopilot) ----
 
-window.SOURCE_HEALTH_STORAGE_KEY = SOURCE_HEALTH_STORAGE_KEY;
-window.loadSourceHealthReport = loadSourceHealthReport;
-window.saveSourceHealthReport = saveSourceHealthReport;
-window.getHealthSourceIds = getHealthSourceIds;
-window.SOURCE_HEALTH_CONCURRENCY = SOURCE_HEALTH_CONCURRENCY;
-window.unselectFailedSources = unselectFailedSources;
-window.probeSourceHealth = probeSourceHealth;
-window.runSourceHealthCheck = runSourceHealthCheck;
-window.renderSourceHealthSummary = renderSourceHealthSummary;
-window.isPlayableMediaUrl = isPlayableMediaUrl;
+    function classify(data) {
+        if (!data || typeof data !== 'object') return { status: 'failed', reason: UNREACHABLE };
+        const list = Array.isArray(data.list) ? data.list : [];
+        if (list.some(item => utils().hasPlayableMediaUrl(item?.vod_play_url))) return { status: 'ok', reason: '' };
+        if (FORBIDDEN.test(String(data.msg || ''))) return { status: 'forbidden', reason: '已关闭关键词搜索' };
+        return { status: 'failed', reason: list.length ? '搜索结果没有可播放地址' : (String(data.msg || '').slice(0, 40) || '搜索无结果') };
+    }
+
+    function isOutage(results) {
+        const unreachable = results.filter(([, result]) => result.status === 'failed' && result.reason === UNREACHABLE).length;
+        return results.length >= 3 && unreachable / results.length >= OUTAGE_SHARE;
+    }
+
+    function addEntry(history, id, entry) {
+        const list = (history[id] || []).filter(item => item.day !== entry.day);
+        list.push(entry);
+        return { ...history, [id]: list.slice(-HISTORY_LIMIT) };
+    }
+
+    function trailing(list, predicate) {
+        let count = 0;
+        for (let i = list.length - 1; i >= 0 && predicate(list[i]); i--) count++;
+        return count;
+    }
+
+    function healthScore(history, id) {
+        const recent = (history[id] || []).slice(-5);
+        if (!recent.length) return 0;
+        const ok = recent.filter(item => item.status === 'ok');
+        const okRatio = ok.length / recent.length;
+        const latency = ok.length ? ok.reduce((sum, item) => sum + (item.latencyMs || 0), 0) / ok.length : 0;
+        return okRatio * 10 - Math.min(latency / 1000, 3);
+    }
+
+    function decide({ history, selected, siteMap, state = {}, now = Date.now() }) {
+        const selectedSet = new Set(selected);
+        const disable = [];
+        const enable = [];
+        const searchable = selected.filter(id => !siteMap[id]?.adult);
+        let remaining = searchable.length;
+        for (const id of selected) {
+            if (state.kept?.[id]) continue;
+            const list = history[id] || [];
+            const probeFits = !siteMap[id]?.adult && !id.startsWith('custom_');
+            const forbiddenDays = probeFits ? trailing(list, item => item.status === 'forbidden') : 0;
+            const failedDays = trailing(list, probeFits
+                ? item => item.status !== 'ok'
+                : item => item.status === 'failed' && item.reason === UNREACHABLE);
+            let reason = '';
+            if (forbiddenDays >= FORBIDDEN_DAYS_TO_DISABLE) reason = '已关闭关键词搜索';
+            else if (failedDays >= FAILED_DAYS_TO_DISABLE) reason = `连续 ${failedDays} 天无法搜索`;
+            if (!reason) continue;
+            const counts = !siteMap[id]?.adult;
+            if (counts && remaining <= 1) continue;
+            if (counts) remaining--;
+            const family = siteMap[id]?.family;
+            const replacement = family && Object.keys(siteMap).find(other => other !== id &&
+                siteMap[other].family === family && !selectedSet.has(other) && !enable.includes(other) &&
+                (history[other] || []).at(-1)?.status === 'ok');
+            disable.push({ id, reason, replacement: replacement || '' });
+            if (replacement) {
+                enable.push(replacement);
+                remaining++;
+            }
+        }
+        const disabledIds = new Set(disable.map(item => item.id));
+        const finalSelected = [...selected.filter(id => !disabledIds.has(id)), ...enable];
+        const takenFamilies = new Set(finalSelected.map(id => siteMap[id]?.family).filter(Boolean));
+        const suggestions = Object.keys(siteMap)
+            .filter(id => !siteMap[id].adult && !finalSelected.includes(id))
+            .filter(id => !siteMap[id].family || !takenFamilies.has(siteMap[id].family))
+            .filter(id => !(now - (state.dismissed?.[id] || 0) < DISMISS_MS))
+            .filter(id => !(now - (state.disabled?.[id]?.at || 0) < WEEK_MS))
+            .filter(id => trailing(history[id] || [], item => item.status === 'ok') >= HEALTHY_DAYS_TO_SUGGEST)
+            .sort((a, b) => healthScore(history, b) - healthScore(history, a))
+            .slice(0, 2);
+        return { disable, enable, suggestions };
+    }
+
+    function speedOf(id) {
+        const result = readJson(BENCHMARK_STORE_KEY, {})?.results?.[id];
+        return result?.ok ? Number(result.kbps) || 0 : 0;
+    }
+
+    function autopilotScore(id) {
+        const quality = window.LibreExperience?.qualityScore?.(id) || 0;
+        const kbps = speedOf(id);
+        const speed = kbps > 0 ? Math.min(5, Math.log2(1 + kbps / 128)) : 0;
+        return healthScore(readJson(HISTORY_KEY, {}), id) + quality + speed;
+    }
+
+    function rank(ids) {
+        return [...ids].map((id, index) => ({ id, index, value: autopilotScore(id) }))
+            .sort((a, b) => b.value - a.value || a.index - b.index)
+            .map(item => item.id);
+    }
+
+    async function probeAutopilotSource(id) {
+        const context = window.getApiSearchContext?.(id);
+        if (!context) return null;
+        const started = performance.now();
+        let data = null;
+        try {
+            data = await window.fetchVodApiJson(context.apiBaseUrl + API_CONFIG.search.path + encodeURIComponent(PROBE_QUERY));
+            window.SourceHosts?.learnItems(data?.list);
+        } catch { data = null; }
+        return { ...classify(data), latencyMs: Math.round(performance.now() - started) };
+    }
+
+    function autopilotTargets() {
+        const filtered = localStorage.getItem('yellowFilterEnabled') === 'true';
+        const selected = currentSelected();
+        const builtIn = Object.keys(sites()).filter(id => !sites()[id].adult || (!filtered && selected.includes(id)));
+        const custom = selected.filter(id => id.startsWith('custom_'));
+        return [...new Set([...builtIn, ...custom])];
+    }
+
+    function setSelected(id, on) {
+        const next = currentSelected().filter(item => item !== id);
+        if (on) next.push(id);
+        applySelection(next);
+    }
+
+    function renderHealthDots() {
+        const history = readJson(HISTORY_KEY, {});
+        document.querySelectorAll('[data-health-for]').forEach(dot => {
+            const last = (history[dot.dataset.healthFor] || []).at(-1);
+            if (!last) return;
+            dot.dataset.health = last.status === 'ok' ? 'ok' : last.status === 'forbidden' ? 'failed' : 'degraded';
+            dot.title = last.status === 'ok'
+                ? `体检正常 · ${last.latencyMs} ms · ${last.day}`
+                : `${last.reason || '体检失败'} · ${last.day}`;
+        });
+    }
+
+    function renderAutopilotNotice() {
+        const target = document.getElementById('sourceAutopilotNotice');
+        if (!target) return;
+        const state = readJson(AUTOPILOT_STATE_KEY, {});
+        const now = Date.now();
+        target.replaceChildren();
+        const addRow = (text, actions) => {
+            const row = document.createElement('div');
+            row.className = 'source-autopilot-row';
+            const label = document.createElement('span');
+            label.textContent = text;
+            row.appendChild(label);
+            for (const [caption, handler] of actions) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.textContent = caption;
+                button.onclick = event => {
+                    event.stopPropagation();
+                    handler();
+                };
+                row.appendChild(button);
+            }
+            target.appendChild(row);
+        };
+        const autopilotName = id => id.startsWith('custom_')
+            ? (window.getCustomApiInfo?.(id.slice(7))?.name || '自定义资源')
+            : (sites()[id]?.name || id);
+        for (const [id, info] of Object.entries(state.disabled || {})) {
+            if (now - info.at > NOTICE_MS || (!sites()[id] && !id.startsWith('custom_'))) continue;
+            if (currentSelected().includes(id)) continue;
+            addRow(`已自动停用「${autopilotName(id)}」：${info.reason}${info.replacement ? `，已换用同源的「${autopilotName(info.replacement)}」` : ''}`, [
+                ['恢复', () => {
+                    setSelected(id, true);
+                    const latest = readJson(AUTOPILOT_STATE_KEY, {});
+                    if (latest.disabled) delete latest.disabled[id];
+                    latest.kept = { ...(latest.kept || {}), [id]: Date.now() };
+                    writeJson(AUTOPILOT_STATE_KEY, latest);
+                    renderAutopilotNotice();
+                }],
+                ['知道了', () => {
+                    const latest = readJson(AUTOPILOT_STATE_KEY, {});
+                    if (latest.disabled) delete latest.disabled[id];
+                    writeJson(AUTOPILOT_STATE_KEY, latest);
+                    renderAutopilotNotice();
+                }]
+            ]);
+        }
+        for (const id of state.suggestions || []) {
+            if (!sites()[id] || currentSelected().includes(id)) continue;
+            addRow(`推荐启用「${autopilotName(id)}」：最近几次体检都正常`, [
+                ['启用', () => {
+                    setSelected(id, true);
+                    const latest = readJson(AUTOPILOT_STATE_KEY, {});
+                    latest.suggestions = (latest.suggestions || []).filter(item => item !== id);
+                    writeJson(AUTOPILOT_STATE_KEY, latest);
+                    renderAutopilotNotice();
+                    renderHealthDots();
+                }],
+                ['忽略', () => {
+                    const latest = readJson(AUTOPILOT_STATE_KEY, {});
+                    latest.dismissed = { ...(latest.dismissed || {}), [id]: Date.now() };
+                    latest.suggestions = (latest.suggestions || []).filter(item => item !== id);
+                    writeJson(AUTOPILOT_STATE_KEY, latest);
+                    renderAutopilotNotice();
+                }]
+            ]);
+        }
+        target.hidden = !target.childElementCount;
+    }
+
+    async function runAutopilot({ force = false } = {}) {
+        const initialState = readJson(AUTOPILOT_STATE_KEY, {});
+        if (!force && Date.now() - (initialState.lastRunAt || 0) < AUTOPILOT_INTERVAL_MS) return null;
+        if (navigator.onLine === false || isAuthBlocked()) return null;
+
+        return withSharedProbeLock('autopilot', async () => {
+            const state = readJson(AUTOPILOT_STATE_KEY, {});
+            if (!force && Date.now() - (state.lastRunAt || 0) < AUTOPILOT_INTERVAL_MS) return null;
+            if (navigator.onLine === false || isAuthBlocked()) return null;
+
+            const targets = autopilotTargets();
+            const day = dayOf(Date.now());
+            let history = readJson(HISTORY_KEY, {});
+            const results = [];
+            await utils().mapWithConcurrency(targets, AUTOPILOT_CONCURRENCY, async id => {
+                const result = await probeAutopilotSource(id);
+                if (result) results.push([id, result]);
+            });
+            if (!results.length || isOutage(results)) return null;
+            for (const [id, result] of results) history = addEntry(history, id, { day, ...result });
+            for (const id of Object.keys(history)) if (!sites()[id] && !id.startsWith('custom_')) delete history[id];
+            writeJson(HISTORY_KEY, history);
+
+            const fresh = readJson(AUTOPILOT_STATE_KEY, {});
+            const outcome = decide({ history, selected: currentSelected(), siteMap: sites(), state: fresh });
+            fresh.lastRunAt = Date.now();
+            fresh.disabled = fresh.disabled || {};
+            if (outcome.disable.length || outcome.enable.length) {
+                const disabledSet = new Set(outcome.disable.map(item => item.id));
+                const next = currentSelected().filter(id => !disabledSet.has(id));
+                for (const id of outcome.enable) {
+                    if (!next.includes(id)) next.push(id);
+                }
+                applySelection(next);
+            }
+            for (const item of outcome.disable) {
+                fresh.disabled[item.id] = { at: Date.now(), reason: item.reason, replacement: item.replacement };
+            }
+            const newSuggestions = outcome.suggestions.filter(id => !(fresh.suggestions || []).includes(id));
+            fresh.suggestions = outcome.suggestions;
+            writeJson(AUTOPILOT_STATE_KEY, fresh);
+
+            if (typeof window.showToast === 'function') {
+                for (const item of outcome.disable) {
+                    window.showToast(`已自动停用「${sourceName(item.id)}」：${item.reason}${item.replacement ? `，改用同源的「${sourceName(item.replacement)}」` : ''}`, 'warning');
+                }
+                if (newSuggestions.length) {
+                    window.showToast(`发现可用的资源站「${newSuggestions.map(sourceName).join('」「')}」，可在设置中启用`, 'info');
+                }
+            }
+            renderHealthDots();
+            renderAutopilotNotice();
+            return { history, ...outcome };
+        });
+    }
+
+    // ---- 3. Throughput Benchmark (SourceBenchmark) ----
+
+    function firstEpisodeUrl(playUrl) {
+        for (const group of String(playUrl || '').split('$$$')) {
+            for (const episode of group.split('#')) {
+                const url = episode.split('$').pop().trim();
+                if (url && !/\s/.test(url) && isPlayableMediaUrl(url)) return url;
+            }
+        }
+        return '';
+    }
+
+    function speedScore(result) {
+        if (!result?.ok) return -1;
+        if (result.kbps > 0) return 1e6 + result.kbps;
+        return Math.max(0, 1e5 - (result.searchMs || 0));
+    }
+
+    function choose({ results, siteMap, selected, pick = BENCHMARK_PICK, adultPick = BENCHMARK_ADULT_PICK }) {
+        const known = Object.keys(results).filter(id => siteMap[id]);
+        const playable = known.filter(id => results[id]?.ok)
+            .sort((a, b) => speedScore(results[b]) - speedScore(results[a]));
+        const searchable = known.filter(id => !results[id]?.ok && results[id]?.searchOk)
+            .sort((a, b) => (results[a].searchMs || 0) - (results[b].searchMs || 0));
+        const take = (ids, limit, families = new Set(), picked = []) => {
+            for (const id of ids) {
+                if (picked.length >= limit) break;
+                const family = siteMap[id].family;
+                if (picked.includes(id) || (family && families.has(family))) continue;
+                if (family) families.add(family);
+                picked.push(id);
+            }
+            return picked;
+        };
+        const pickGroup = (adult, limit) => {
+            const filter = id => Boolean(siteMap[id].adult) === adult;
+            const families = new Set();
+            const picked = take(playable.filter(filter), limit, families);
+            if (picked.length < MIN_PLAYABLE) take(searchable.filter(filter), limit, families, picked);
+            return picked;
+        };
+        const normal = pickGroup(false, pick);
+        const hadAdult = selected.some(id => siteMap[id]?.adult);
+        const adult = hadAdult ? pickGroup(true, adultPick) : [];
+        const custom = selected.filter(id => id.startsWith('custom_'));
+        if (!normal.length) return { selected: [...selected], added: [], removed: [], changed: false };
+        const next = [...normal, ...adult, ...custom];
+        const added = next.filter(id => !selected.includes(id));
+        const removed = selected.filter(id => !next.includes(id));
+        return { selected: next, added, removed, changed: Boolean(added.length || removed.length) };
+    }
+
+    function weeklySwaps({ results, siteMap, selected, kept = {} }) {
+        const swaps = [];
+        const next = [...selected];
+        const taken = new Set(next.map(id => siteMap[id]?.family).filter(Boolean));
+        for (const id of selected) {
+            if (kept?.[id]) continue;
+            const site = siteMap[id];
+            const own = results[id];
+            if (!site || !own) continue;
+            const candidates = Object.keys(results)
+                .filter(other => siteMap[other] && !next.includes(other) && Boolean(siteMap[other].adult) === Boolean(site.adult))
+                .filter(other => results[other]?.ok)
+                .filter(other => !siteMap[other].family || siteMap[other].family === site.family || !taken.has(siteMap[other].family))
+                .sort((a, b) => speedScore(results[b]) - speedScore(results[a]));
+            const best = candidates[0];
+            if (!best) continue;
+            const failed = !own.ok;
+            const slow = own.ok && own.kbps > 0 && results[best].kbps > own.kbps * SLOW_RATIO;
+            if (!failed && !slow) continue;
+            next.splice(next.indexOf(id), 1, best);
+            if (siteMap[best].family) taken.add(siteMap[best].family);
+            swaps.push({ from: id, to: best, reason: failed ? '已无法使用' : '明显变慢' });
+        }
+        return { selected: next, swaps };
+    }
+
+    function isOutageResults(results, siteMap) {
+        const entries = Object.values(results || {});
+        if (!entries.length) return true;
+        const unreachable = entries.filter(result => !result?.ok && result?.reason === UNREACHABLE).length;
+        if (entries.length >= 3 && unreachable / entries.length >= OUTAGE_SHARE) return true;
+        return !Object.keys(results || {}).some(id => {
+            const site = siteMap[id];
+            const result = results[id];
+            return site && !site.adult && (result?.ok || result?.searchOk);
+        });
+    }
+
+    function savingData() {
+        const connection = navigator.connection || {};
+        return Boolean(connection.saveData) || connection.type === 'cellular';
+    }
+
+    async function probeBenchmarkSource(id, { signal, light }) {
+        const startedAt = performance.now();
+        const context = window.getApiSearchContext?.(id);
+        if (!context) return { ok: false, reason: '配置无效', at: Date.now() };
+        let episodeUrl = '';
+        let searchMs = 0;
+        try {
+            const queries = sites()[id]?.adult ? [null] : BENCHMARK_PROBE_QUERIES;
+            for (const query of queries) {
+                const path = query === null ? '?ac=videolist&pg=1' : API_CONFIG.search.path + encodeURIComponent(query);
+                const data = await window.fetchVodApiJson(context.apiBaseUrl + path, API_CONFIG.search.headers, signal);
+                searchMs = Math.round(performance.now() - startedAt);
+                window.SourceHosts?.learnItems?.(data?.list);
+                for (const item of Array.isArray(data?.list) ? data.list : []) {
+                    episodeUrl = firstEpisodeUrl(item?.vod_play_url);
+                    if (episodeUrl) break;
+                }
+                if (episodeUrl) break;
+            }
+        } catch (error) {
+            if (signal?.aborted) throw error;
+            return { ok: false, reason: UNREACHABLE, at: Date.now() };
+        }
+        if (!episodeUrl) return { ok: false, reason: '搜不到可播放的视频', searchMs, at: Date.now() };
+        if (light || !window.SourceSpeed?.probeEpisodeUrl) return { ok: true, searchOk: true, searchMs, kbps: 0, at: Date.now() };
+        try {
+            const speed = await window.SourceSpeed.probeEpisodeUrl(episodeUrl, { signal, quick: true });
+            return { ok: true, searchOk: true, searchMs, kbps: speed.kbps, latencyMs: speed.latencyMs, transport: speed.transport, at: Date.now() };
+        } catch (error) {
+            if (signal?.aborted) throw error;
+            return { ok: false, searchOk: true, reason: '视频加载失败', searchMs, at: Date.now() };
+        }
+    }
+
+    function benchmarkTargetIds() {
+        const adultAllowed = localStorage.getItem('yellowFilterEnabled') === 'false';
+        return Object.keys(sites()).filter(id => !sites()[id].adult || adultAllowed);
+    }
+
+    async function benchmark({ ids = benchmarkTargetIds(), onProgress, signal, light = savingData() } = {}) {
+        const results = {};
+        let done = 0;
+        await utils().mapWithConcurrency(ids, BENCHMARK_SEARCH_CONCURRENCY, async id => {
+            if (signal?.aborted) return;
+            try {
+                results[id] = await probeBenchmarkSource(id, { signal, light });
+            } catch {
+                return;
+            }
+            done++;
+            onProgress?.({ done, total: ids.length, id, result: results[id] });
+        });
+        return { results, light };
+    }
+
+    function formatSpeed(result) {
+        if (!result?.ok) return result?.reason || '不可用';
+        if (result.kbps > 0) return result.kbps >= 1024 ? `${(result.kbps / 1024).toFixed(1)} MB/s` : `${result.kbps} KB/s`;
+        return `可用 · 搜索 ${(result.searchMs / 1000).toFixed(1)} 秒`;
+    }
+
+    let benchmarkRunning = null;
+
+    async function optimize({ mode = 'manual', onProgress } = {}) {
+        if (benchmarkRunning) return benchmarkRunning;
+        if (isAuthBlocked()) return { selected: currentSelected(), added: [], removed: [], changed: false, results: {}, light: savingData() };
+        benchmarkRunning = withSharedProbeLock('benchmark', async () => {
+            if (isAuthBlocked()) return { selected: currentSelected(), added: [], removed: [], changed: false, results: {}, light: savingData() };
+            const before = currentSelected();
+            const { results, light } = await benchmark({ onProgress });
+            const siteMap = sites();
+            if (isOutageResults(results, siteMap)) {
+                const outageOutcome = { selected: [...before], added: [], removed: [], changed: false, swaps: [], outage: true };
+                renderBenchmarkNotice(outageOutcome, mode);
+                return { ...outageOutcome, results, light };
+            }
+            const store = { at: Date.now(), light, results, mode };
+            let outcome;
+            if (mode === 'weekly') {
+                const kept = readJson(AUTOPILOT_STATE_KEY, {})?.kept || {};
+                const { selected, swaps } = weeklySwaps({ results, siteMap, selected: before, kept });
+                outcome = { selected, added: swaps.map(s => s.to), removed: swaps.map(s => s.from), changed: swaps.length > 0, swaps };
+            } else {
+                outcome = choose({ results, siteMap, selected: before });
+            }
+            store.undo = outcome.changed
+                ? { selected: before, at: Date.now(), added: outcome.added, removed: outcome.removed }
+                : readJson(BENCHMARK_STORE_KEY, {})?.undo || null;
+            writeJson(BENCHMARK_STORE_KEY, store);
+            if (outcome.changed) applySelection(outcome.selected);
+            renderBenchmarkNotice(outcome, mode);
+            return { ...outcome, results, light };
+        });
+        try { return await benchmarkRunning; } finally { benchmarkRunning = null; }
+    }
+
+    function undo() {
+        const store = readJson(BENCHMARK_STORE_KEY, {});
+        if (!store?.undo?.selected) return false;
+        applySelection(store.undo.selected);
+        store.undo = null;
+        writeJson(BENCHMARK_STORE_KEY, store);
+        renderBenchmarkNotice(null);
+        return true;
+    }
+
+    function qualityOf(id) {
+        const result = readJson(BENCHMARK_STORE_KEY, {})?.results?.[id];
+        const health = autopilotScore(id);
+        if (result && !result.ok) return -1000 + health;
+        return (result?.kbps > 0 ? Math.log2(1 + result.kbps) * 10 : 0) + health;
+    }
+
+    function summaryText(outcome, mode) {
+        if (!outcome) return '';
+        if (outcome.outage) return mode === 'weekly' ? '' : '当前网络异常，未覆盖原有测速记录。';
+        if (!outcome.changed) return mode === 'weekly' ? '' : '测速完成，当前选择已经是最快的组合。';
+        const added = outcome.added.map(sourceName).join('、');
+        const removed = outcome.removed.map(sourceName).join('、');
+        if (mode === 'weekly') return `每周测速：${outcome.swaps.map(s => `「${sourceName(s.from)}」${s.reason}，已换成「${sourceName(s.to)}」`).join('；')}。`;
+        const lead = mode === 'first-run' ? '已按你的网络选好最快的资源站' : '已选上最快的资源站';
+        return `${lead}${added ? `：新增 ${added}` : ''}${removed ? `；取消 ${removed}` : ''}。`;
+    }
+
+    function renderBenchmarkNotice(outcome, mode) {
+        const box = document.getElementById('sourceBenchmarkResult');
+        if (!box) return;
+        const store = readJson(BENCHMARK_STORE_KEY, {});
+        const text = summaryText(outcome, mode);
+        const rows = Object.entries(store?.results || {})
+            .filter(([id]) => sites()[id])
+            .sort(([a, ra], [b, rb]) => speedScore(rb) - speedScore(ra) || sourceName(a).localeCompare(sourceName(b)))
+            .map(([id, result]) => {
+                const picked = currentSelected().includes(id);
+                return `<li class="${result.ok ? '' : 'is-failed'}${picked ? ' is-picked' : ''}"><span>${picked ? '✓ ' : ''}${escapeHtmlAttr(sourceName(id))}</span><span>${escapeHtmlAttr(formatSpeed(result))}</span></li>`;
+            }).join('');
+        const when = store?.at ? new Date(store.at).toLocaleString() : '';
+        box.innerHTML = `
+            ${text ? `<p class="source-benchmark-summary">${escapeHtmlAttr(text)}</p>` : ''}
+            ${store?.undo?.selected ? '<button type="button" class="lt-btn lt-btn-sm source-benchmark-undo">撤销这次调整</button>' : ''}
+            ${rows ? `<details class="source-benchmark-details"><summary>各资源站测速结果${when ? `（${escapeHtmlAttr(when)}${store.light ? '，省流模式未测下载速度' : ''}）` : ''}</summary><ul>${rows}</ul></details>` : ''}`;
+        box.hidden = !box.innerHTML.trim();
+        box.querySelector('.source-benchmark-undo')?.addEventListener('click', () => {
+            if (undo()) window.showToast?.('已恢复到调整前的资源站选择', 'info');
+        });
+        if (outcome?.changed && mode !== 'manual') window.showToast?.(text, 'success');
+    }
+
+    async function runBenchmarkFromButton(button) {
+        if (benchmarkRunning) return;
+        const label = button.textContent;
+        button.disabled = true;
+        try {
+            const outcome = await optimize({
+                mode: 'manual',
+                onProgress: ({ done, total }) => { button.textContent = `正在测速 ${done}/${total}…`; }
+            });
+            window.showToast?.(summaryText(outcome, 'manual') || '测速完成', outcome.changed ? 'success' : 'info');
+        } catch (error) {
+            window.showToast?.(`测速失败：${error.message}`, 'error');
+        } finally {
+            button.disabled = false;
+            button.textContent = label;
+        }
+    }
+
+    // ---- 4. Single Startup Scheduler ----
+
+    function scheduleAutomatic() {
+        if (!document.getElementById('apiCheckboxes')) return;
+        setTimeout(() => {
+            if (navigator.onLine === false || isAuthBlocked()) return;
+            const store = readJson(BENCHMARK_STORE_KEY, null);
+            const benchmarkTask = !store?.at
+                ? optimize({ mode: 'first-run' }).catch(error => console.warn('自动优选失败:', error))
+                : Date.now() - store.at > WEEK_MS
+                    ? optimize({ mode: 'weekly' }).catch(error => console.warn('每周测速失败:', error))
+                    : Promise.resolve(null);
+            void benchmarkTask.finally(() => {
+                if (navigator.onLine === false || isAuthBlocked()) return;
+                void runAutopilot().catch(error => console.warn('资源站自动体检失败:', error));
+            });
+        }, FIRST_RUN_DELAY_MS);
+    }
+
+    function start() {
+        renderSourceHealthSummary();
+        const button = document.getElementById('sourceBenchmarkButton');
+        button?.addEventListener('click', () => runBenchmarkFromButton(button));
+        renderHealthDots();
+        renderAutopilotNotice();
+        renderBenchmarkNotice(null);
+        scheduleAutomatic();
+    }
+
+    if (document.readyState === 'loading' || !document.readyState) {
+        document.addEventListener('DOMContentLoaded', start);
+    } else {
+        start();
+    }
+
+    window.SOURCE_HEALTH_STORAGE_KEY = SOURCE_HEALTH_STORAGE_KEY;
+    window.SOURCE_HEALTH_CONCURRENCY = SOURCE_HEALTH_CONCURRENCY;
+    window.loadSourceHealthReport = loadSourceHealthReport;
+    window.saveSourceHealthReport = saveSourceHealthReport;
+    window.getHealthSourceIds = getHealthSourceIds;
+    window.probeSourceHealth = probeSourceHealth;
+    window.runSourceHealthCheck = runSourceHealthCheck;
+    window.renderSourceHealthSummary = renderSourceHealthSummary;
+    window.isPlayableMediaUrl = isPlayableMediaUrl;
+
+    window.SourceHealth = {
+        STORAGE_KEY: SOURCE_HEALTH_STORAGE_KEY,
+        CONCURRENCY: SOURCE_HEALTH_CONCURRENCY,
+        loadReport: loadSourceHealthReport,
+        saveReport: saveSourceHealthReport,
+        getSourceIds: getHealthSourceIds,
+        probe: probeSourceHealth,
+        run: runSourceHealthCheck,
+        renderSummary: renderSourceHealthSummary,
+        isPlayableMediaUrl
+    };
+    window.SourceAutopilot = {
+        run: runAutopilot,
+        rank,
+        score: autopilotScore,
+        renderHealthDots,
+        renderNotice: renderAutopilotNotice,
+        logic: { classify, addEntry, healthScore, decide, dayOf, isOutage }
+    };
+    window.SourceBenchmark = {
+        optimize,
+        undo,
+        speedOf,
+        qualityOf,
+        formatSpeed,
+        logic: { firstEpisodeUrl, speedScore, choose, weeklySwaps, isOutageResults }
+    };
+})();
