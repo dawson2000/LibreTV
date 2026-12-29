@@ -2,7 +2,7 @@
 // 境内外能连上的资源站不同，而且会变：启动后异步探测一遍，之后每半小时更新。
 // 环境变量：API_KEY 必填；HOST 默认 127.0.0.1；PORT 默认 8787。
 import http from 'node:http';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { handleApi } from './api.mjs';
 import { probeSourceTiers, useSources } from './catalog.mjs';
@@ -152,7 +152,15 @@ export async function refreshSources(fetcher = fetchText, signal, onTiers) {
   return found;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+let isMain = false;
+if (process.argv[1]) {
+  try {
+    isMain = import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    isMain = import.meta.url === pathToFileURL(process.argv[1]).href;
+  }
+}
+if (isMain) {
   const { API_KEY = '', HOST = '127.0.0.1', PORT = '8787' } = process.env;
   if (API_KEY.trim().length < 16) {
     console.error('请设置 API_KEY（至少 16 位）');
