@@ -602,9 +602,48 @@ function deleteHistoryItem(encodedUrl) {
     }
 }
 
+// 校验历史记录播放链接：复用 config-manager.js 的 sanitizeHistoryUrl，并在未加载该脚本的页面提供等价兜底
+function getSafeHistoryUrl(rawUrl) {
+    if (typeof window !== 'undefined' && typeof window.sanitizeHistoryUrl === 'function') {
+        return window.sanitizeHistoryUrl(rawUrl);
+    }
+    if (typeof rawUrl !== 'string') return '';
+    const trimmed = rawUrl.trim();
+    if (!trimmed || trimmed.startsWith('//') || /[\u0000-\u001f\u007f]/.test(trimmed) || /^[\\/]\\/.test(trimmed)) {
+        return '';
+    }
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^https?:\/\//i.test(trimmed)) {
+        return '';
+    }
+    const isAbsolute = /^https?:\/\//i.test(trimmed);
+    const hasWindowOrigin = typeof window !== 'undefined' && window.location && /^https?:\/\//i.test(window.location.origin);
+    if (isAbsolute && !hasWindowOrigin) {
+        return '';
+    }
+    const baseOrigin = hasWindowOrigin ? window.location.origin : 'http://localhost';
+    try {
+        const parsed = new URL(trimmed, baseOrigin);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+        if (parsed.origin !== baseOrigin || parsed.username || parsed.password) return '';
+        if (!/^\/(?:player|watch)\.html$/i.test(parsed.pathname)) return '';
+        if (isAbsolute) {
+            return `${parsed.origin}${parsed.pathname}${parsed.search}${parsed.hash}`;
+        }
+        const pathPart = trimmed.startsWith('/') ? parsed.pathname : parsed.pathname.slice(1);
+        return `${pathPart}${parsed.search}${parsed.hash}`;
+    } catch {
+        return '';
+    }
+}
+
 // 从历史记录播放
 async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
     // console.log('[playFromHistory in ui.js] Called with:', { url, title, episodeIndex, playbackPosition }); // Log 1
+    const safeHistoryUrl = getSafeHistoryUrl(url);
+    if (!safeHistoryUrl) {
+        showToast('历史记录链接无效，无法播放', 'error');
+        return;
+    }
     try {
         let episodesList = [];
         let historyItem = null; // To store the full history item
@@ -614,7 +653,7 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
         const historyRaw = localStorage.getItem('viewingHistory');
         if (historyRaw) {
             const history = JSON.parse(historyRaw);
-            historyItem = history.find(item => item.url === url);
+            historyItem = history.find(item => item.url === url || item.url === safeHistoryUrl);
             // console.log('[playFromHistory in ui.js] Found historyItem:', historyItem ? JSON.parse(JSON.stringify(historyItem)) : null); // Log 2 (stringify/parse for deep copy)
             if (historyItem) {
                 // console.log('[playFromHistory in ui.js] historyItem.vod_id:', historyItem.vod_id, 'historyItem.sourceName:', historyItem.sourceName); // Log 3
@@ -633,11 +672,23 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
 
             // console.log(`[playFromHistory in ui.js] Attempting to fetch details for vod_id: ${historyItem.vod_id}, sourceName: ${historyItem.sourceName}`); // Log 4
             try {
-                // Construct the API URL for detail fetching
-                // historyItem.sourceName is used as the sourceCode here
-                // Add a cache buster timestamp
+                // Construct the API URL for detail fetching (include customApi/customDetail for custom_* sources)
                 const timestamp = new Date().getTime();
-                const apiUrl = `/api/detail?id=${encodeURIComponent(historyItem.vod_id)}&source=${encodeURIComponent(historyItem.sourceName)}&_t=${timestamp}`;
+                const sourceName = String(historyItem.sourceName);
+                let detailParams = `&source=${encodeURIComponent(sourceName)}`;
+                if (sourceName.startsWith('custom_')) {
+                    const customApi = typeof window.getCustomApiInfo === 'function'
+                        ? window.getCustomApiInfo(sourceName.slice(7))
+                        : null;
+                    if (!customApi || !/^https?:\/\//i.test(customApi.url || '')) {
+                        throw new Error('自定义API配置无效');
+                    }
+                    detailParams = `&customApi=${encodeURIComponent(customApi.url)}&source=custom`;
+                    if (customApi.detail && /^https?:\/\//i.test(customApi.detail)) {
+                        detailParams += `&customDetail=${encodeURIComponent(customApi.detail)}`;
+                    }
+                }
+                const apiUrl = `/api/detail?id=${encodeURIComponent(historyItem.vod_id)}${detailParams}&_t=${timestamp}`;
 
                 // Add timeout to the fetch request
                 const controller = new AbortController();
@@ -648,6 +699,9 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
                 });
                 clearTimeout(timeoutId);
 
+                if (response.status === 401) {
+                    window.handleAuthExpired?.();
+                }
                 if (!response.ok) {
                     throw new Error(`API request failed with status ${response.status}`);
                 }
@@ -675,7 +729,7 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
                         historyItem.episodes = [...episodesList]; // Deep copy
                         historyItem.lastSyncTime = Date.now(); // Add sync timestamp
                         const history = JSON.parse(historyRaw); // Re-parse to ensure we have the latest version
-                        const idx = history.findIndex(item => item.url === url);
+                        const idx = history.findIndex(item => item.url === url || item.url === safeHistoryUrl);
                         if (idx !== -1) {
                             history[idx] = { ...history[idx], ...historyItem }; // Merge, ensuring other properties are kept
                             localStorage.setItem('viewingHistory', JSON.stringify(history));
@@ -730,17 +784,17 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
 
         // 构造播放器URL
         let playerUrl;
-        const sourceNameForUrl = historyItem ? historyItem.sourceName : (new URLSearchParams(new URL(url, window.location.origin).search)).get('source');
-        const sourceCodeForUrl = historyItem ? historyItem.sourceCode || historyItem.sourceName : (new URLSearchParams(new URL(url, window.location.origin).search)).get('source_code');
+        const parsedHistoryUrl = new URL(safeHistoryUrl, window.location.origin);
+        const sourceNameForUrl = historyItem ? historyItem.sourceName : parsedHistoryUrl.searchParams.get('source');
+        const sourceCodeForUrl = historyItem ? historyItem.sourceCode || historyItem.sourceName : parsedHistoryUrl.searchParams.get('source_code');
         const idForUrl = historyItem ? historyItem.vod_id : '';
 
 
-        if (url.includes('player.html') || url.includes('watch.html')) {
+        if (parsedHistoryUrl.pathname === '/player.html' || parsedHistoryUrl.pathname === '/watch.html') {
             // console.log('检测到嵌套播放链接，解析真实URL');
             try {
-                const nestedUrl = new URL(url, window.location.origin);
-                const nestedParams = nestedUrl.searchParams;
-                const realVideoUrl = nestedParams.get('url') || url;
+                const nestedParams = parsedHistoryUrl.searchParams;
+                const realVideoUrl = nestedParams.get('url') || safeHistoryUrl;
 
                 playerUrl = `player.html?url=${encodeURIComponent(realVideoUrl)}&title=${encodeURIComponent(title)}&index=${episodeIndex}&position=${Math.floor(playbackPosition || 0)}&returnUrl=${encodeURIComponent(currentPath)}`;
                 if (sourceNameForUrl) playerUrl += `&source=${encodeURIComponent(sourceNameForUrl)}`;
@@ -750,24 +804,13 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
 
             } catch (e) {
                 // console.error('解析嵌套URL出错:', e);
-                playerUrl = `player.html?url=${encodeURIComponent(url)}&title=${encodeURIComponent(title)}&index=${episodeIndex}&position=${Math.floor(playbackPosition || 0)}&returnUrl=${encodeURIComponent(currentPath)}`;
+                playerUrl = `player.html?url=${encodeURIComponent(safeHistoryUrl)}&title=${encodeURIComponent(title)}&index=${episodeIndex}&position=${Math.floor(playbackPosition || 0)}&returnUrl=${encodeURIComponent(currentPath)}`;
                 if (sourceNameForUrl) playerUrl += `&source=${encodeURIComponent(sourceNameForUrl)}`;
                 if (sourceCodeForUrl) playerUrl += `&source_code=${encodeURIComponent(sourceCodeForUrl)}`;
                 if (idForUrl) playerUrl += `&id=${encodeURIComponent(idForUrl)}`;
             }
         } else {
-             // This case should ideally not happen if 'url' is always a player.html link from history
-            // console.warn("Playing from history with a non-player.html URL structure. This might be an issue.");
-            const playUrl = new URL(url, window.location.origin);
-            if (!playUrl.searchParams.has('index') && episodeIndex > 0) {
-                playUrl.searchParams.set('index', episodeIndex);
-            }
-            playUrl.searchParams.set('position', Math.floor(playbackPosition || 0).toString());
-            playUrl.searchParams.set('returnUrl', currentPath);
-            if (sourceNameForUrl) playUrl.searchParams.set('source', sourceNameForUrl);
-            if (sourceCodeForUrl) playUrl.searchParams.set('source_code', sourceCodeForUrl);
-            if (idForUrl) playUrl.searchParams.set('id', idForUrl);
-            playerUrl = playUrl.toString();
+            throw new Error('不支持的历史记录链接');
         }
 
         const destination = new URL(playerUrl, location.origin);
@@ -776,12 +819,16 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
                 if (value) destination.searchParams.set(key, value);
             }
         }
+        const safeDestination = getSafeHistoryUrl(destination.toString());
+        if (!safeDestination) {
+            throw new Error('目标播放链接无效');
+        }
         localStorage.setItem('currentEpisodeNames', JSON.stringify(historyItem?.episodeNames || []));
         window.EpisodeContext?.write({source:sourceNameForUrl, id:idForUrl, episodes:episodesList, episodeNames:historyItem?.episodeNames || []});
-        window.location.assign(destination.toString());
+        window.location.assign(safeDestination);
     } catch (e) {
         // console.error('从历史记录播放失败:', e);
-        const simpleUrl = `player.html?url=${encodeURIComponent(url)}&title=${encodeURIComponent(title)}&index=${episodeIndex}`;
+        const simpleUrl = `player.html?url=${encodeURIComponent(safeHistoryUrl)}&title=${encodeURIComponent(title)}&index=${episodeIndex}`;
         showVideoPlayer(simpleUrl);
     }
 }
@@ -923,10 +970,10 @@ function clearLocalStorage() {
         document.body.removeChild(modal);
     }
 
-    // 创建模态框元素
+    // 创建模态框元素（z-[70] 确保清除缓存后的 3 秒刷新提示不会被 z-[65] 密码弹窗遮挡）
     modal = document.createElement('div');
     modal.id = 'messageBoxModal';
-    modal.className = 'fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-40';
+    modal.className = 'fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-[70]';
 
     modal.innerHTML = `
         <div class="bg-[#191919] rounded-lg p-6 max-w-md w-full max-h-[90vh] overflow-y-auto relative">
@@ -947,19 +994,21 @@ function clearLocalStorage() {
     // 添加模态框到页面
     document.body.appendChild(modal);
 
+    const removeModal = () => {
+        if (modal.parentNode) modal.parentNode.removeChild(modal);
+    };
+
     // 添加事件监听器 - 关闭按钮
-    document.getElementById('closeBoxModal').addEventListener('click', function () {
-        document.body.removeChild(modal);
-    });
+    document.getElementById('closeBoxModal').addEventListener('click', removeModal);
 
     // 添加事件监听器 - 确定按钮
     document.getElementById('confirmBoxModal').addEventListener('click', async function () {
-        // 先调用服务端登出接口清除 HttpOnly 会话 Cookie
+        // 先调用服务端登出接口清除 HttpOnly 会话 Cookie（延后弹出密码框，确保 3 秒刷新提示可见）
         try {
             if (typeof window.logoutPassword === 'function') {
-                await window.logoutPassword();
+                await window.logoutPassword({ showModal: false });
             } else if (typeof logoutPassword === 'function') {
-                await logoutPassword();
+                await logoutPassword({ showModal: false });
             }
         } catch (error) {
             console.warn('清除服务端会话失败:', error);
@@ -993,6 +1042,7 @@ function clearLocalStorage() {
         document.getElementById('closeBoxModal')?.addEventListener('click', function () {
             clearInterval(countdownInterval);
             modal.remove();
+            window.showPasswordModal?.();
         });
 
         let countdown = 3;
@@ -1010,14 +1060,12 @@ function clearLocalStorage() {
     });
 
     // 添加事件监听器 - 取消按钮
-    document.getElementById('cancelBoxModal').addEventListener('click', function () {
-        document.body.removeChild(modal);
-    });
+    document.getElementById('cancelBoxModal').addEventListener('click', removeModal);
 
     // 添加事件监听器 - 点击模态框外部关闭
     modal.addEventListener('click', function (e) {
         if (e.target === modal) {
-            document.body.removeChild(modal);
+            removeModal();
         }
     });
 }
