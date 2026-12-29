@@ -119,6 +119,29 @@ function extendAPISites(newSites) {
 }
 
 const PLAYABLE_MEDIA_URL_PATTERN = /^https?:\/\/.+\.(m3u8|mp4|webm|mov|m4v|ts)(\?.*)?$/i;
+const PLAYABLE_IN_TEXT_PATTERN = /https?:\/\/[^#$\s]+?\.(?:m3u8|mp4|webm|mov|m4v)(?:\?[^#$\s]*)?(?=$|[#$\s])/i;
+
+function getDetailApiParamsForSource(sourceCode, customApi, customDetail) {
+    if (!sourceCode) return '';
+
+    if (sourceCode === 'custom' && customApi) {
+        let params = `&customApi=${encodeURIComponent(customApi)}&source=custom`;
+        if (customDetail) params += `&customDetail=${encodeURIComponent(customDetail)}`;
+        return params;
+    }
+
+    if (sourceCode.startsWith('custom_')) {
+        const customIndex = sourceCode.replace('custom_', '');
+        const info = customApi ? { url: customApi, detail: customDetail } : getCustomApiInfo(customIndex);
+        if (!info || !info.url) return '';
+
+        let params = `&customApi=${encodeURIComponent(info.url)}&source=custom`;
+        if (info.detail) params += `&customDetail=${encodeURIComponent(info.detail)}`;
+        return params;
+    }
+
+    return `&source=${encodeURIComponent(sourceCode)}`;
+}
 
 function readJsonStorage(key, fallback) {
     try {
@@ -182,12 +205,15 @@ async function mapWithConcurrency(items, limit, mapper, onResult) {
 }
 
 const SourceUtils = {
+    PLAYABLE_URL_PATTERN: PLAYABLE_MEDIA_URL_PATTERN,
+    PLAYABLE_IN_TEXT_PATTERN,
     readJson: readJsonStorage,
     writeJson: writeJsonStorage,
     getSelectedSourceIds,
     setSelectedSourceIds,
     mapWithConcurrency,
-    isPlayableMediaUrl: url => PLAYABLE_MEDIA_URL_PATTERN.test(String(url || '').trim())
+    isPlayableMediaUrl: url => PLAYABLE_MEDIA_URL_PATTERN.test(String(url || '').trim()),
+    hasPlayableMediaUrl: text => PLAYABLE_IN_TEXT_PATTERN.test(String(text || ''))
 };
 
 // 暴露到全局
@@ -204,6 +230,7 @@ window.normalizeImageUrl = normalizeImageUrl;
 window.setImageProxyFallback = setImageProxyFallback;
 window.setImagePlaceholder = setImagePlaceholder;
 window.getCustomApiInfo = getCustomApiInfo;
+window.getDetailApiParamsForSource = getDetailApiParamsForSource;
 window.SourceUtils = SourceUtils;
 
 

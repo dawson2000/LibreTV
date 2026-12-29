@@ -145,7 +145,17 @@
                 // Douban's generic "no poster yet" picture: show the playable copy's cover instead.
                 else if (available && /doubanio\.com\/f\/|\/pics\/subject\//.test(cover)) {
                     const sourceCover = window.SourceAvailability.coverOf(request);
-                    if (sourceCover) image.src = sourceCover;
+                    if (sourceCover) {
+                        const prevOnError = image.onerror;
+                        image.onerror = () => {
+                            if (typeof prevOnError === 'function') prevOnError();
+                            else {
+                                image.onerror = null;
+                                window.setImagePlaceholder(image, title);
+                            }
+                        };
+                        image.src = sourceCover;
+                    }
                 }
             });
         }
@@ -406,49 +416,57 @@
         const key = [title, source, id, params.get('year'), params.get('kind')].join('|');
         if (!force && key === activeKey && activeRequest) return activeRequest;
         activeKey = key;
-        const signal = AbortSignal.timeout(10000);
+        const requestGuard = window.SourceSpeed.linkSignals(null, 10000);
+        const signal = requestGuard.signal;
         const relatedTarget = document.getElementById('relatedRecommendations');
         const franchiseSection = document.getElementById('franchiseSection');
         const franchiseTarget = document.getElementById('franchiseRecommendations');
-        if (!relatedTarget || !franchiseSection || !franchiseTarget) return;
+        if (!relatedTarget || !franchiseSection || !franchiseTarget) {
+            requestGuard.dispose();
+            return;
+        }
         renderSynopsis({}, title || '当前视频', source);
         setRelatedHeading('相似推荐', '看过的人也喜欢');
         relatedTarget.textContent = '正在查找相似作品…';
         franchiseSection.hidden = true;
         activeRequest = (async () => {
-            await window.waitForPasswordReady?.();
-            let detail = window.QuickPlay?.currentDetail?.();
-            if (!detail && source && id) {
-                try {
-                    const response = await fetch(`/api/detail?id=${encodeURIComponent(id)}${window.getDetailApiParamsForSource(source)}`, {signal});
-                    if (response.status === 401) window.handleAuthExpired?.();
-                    else if (response.ok) detail = await response.json();
-                } catch { /* Direct links still show title and broad recommendations. */ }
+            try {
+                await window.waitForPasswordReady?.();
+                let detail = window.QuickPlay?.currentDetail?.();
+                if (!detail && source && id) {
+                    try {
+                        const response = await fetch(`/api/detail?id=${encodeURIComponent(id)}${window.getDetailApiParamsForSource(source)}`, {signal});
+                        if (response.status === 401) window.handleAuthExpired?.();
+                        else if (response.ok) detail = await response.json();
+                    } catch { /* Direct links still show title and broad recommendations. */ }
+                }
+                const info = detail?.videoInfo || {};
+                const inferred = window.QuickPlay.logic.identity({vod_name:title, vod_year:info.year, type_name:info.type});
+                const current = {
+                    title:title || info.title || '', year:params.get('year') || info.year || '',
+                    kind:params.get('kind') || inferred.kind, type:info.type || '', categoryId:info.categoryId || '',
+                    doubanId:doubanId(info)
+                };
+                const franchiseSearch = findFranchise(current, source, signal);
+                renderSynopsis(info, title || '当前视频', source, {
+                    kind: current.kind,
+                    moreCovers: () => franchiseSearch.then(result => result.covers, () => [])
+                });
+                const franchise = franchiseSearch.then(({ items }) => {
+                    if (activeKey !== key) return;
+                    franchiseSection.hidden = !items.length;
+                    if (items.length) renderCards(franchiseTarget, items, current.kind);
+                }).catch(() => { franchiseSection.hidden = true; });
+                const related = findRelated(current, info, franchiseSearch, signal).then(result => {
+                    if (activeKey !== key) return;
+                    setRelatedHeading(result.title, result.note);
+                    if (result.items.length) renderCards(relatedTarget, result.items, current.kind);
+                    else renderUnavailable(relatedTarget, '暂无相似推荐', () => load(true));
+                }).catch(() => { if (activeKey === key) renderUnavailable(relatedTarget, '推荐暂时无法加载', () => load(true)); });
+                await Promise.allSettled([franchise, related]);
+            } finally {
+                requestGuard.dispose();
             }
-            const info = detail?.videoInfo || {};
-            const inferred = window.QuickPlay.logic.identity({vod_name:title, vod_year:info.year, type_name:info.type});
-            const current = {
-                title:title || info.title || '', year:params.get('year') || info.year || '',
-                kind:params.get('kind') || inferred.kind, type:info.type || '', categoryId:info.categoryId || '',
-                doubanId:doubanId(info)
-            };
-            const franchiseSearch = findFranchise(current, source, signal);
-            renderSynopsis(info, title || '当前视频', source, {
-                kind: current.kind,
-                moreCovers: () => franchiseSearch.then(result => result.covers, () => [])
-            });
-            const franchise = franchiseSearch.then(({ items }) => {
-                if (activeKey !== key) return;
-                franchiseSection.hidden = !items.length;
-                if (items.length) renderCards(franchiseTarget, items, current.kind);
-            }).catch(() => { franchiseSection.hidden = true; });
-            const related = findRelated(current, info, franchiseSearch, signal).then(result => {
-                if (activeKey !== key) return;
-                setRelatedHeading(result.title, result.note);
-                if (result.items.length) renderCards(relatedTarget, result.items, current.kind);
-                else renderUnavailable(relatedTarget, '暂无相似推荐', () => load(true));
-            }).catch(() => { if (activeKey === key) renderUnavailable(relatedTarget, '推荐暂时无法加载', () => load(true)); });
-            await Promise.allSettled([franchise, related]);
         })();
         return activeRequest;
     }
