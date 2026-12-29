@@ -31,6 +31,7 @@
     const MIN_PLAYABLE = 3;
     const FIRST_RUN_DELAY_MS = 8000;
     const BENCHMARK_SEARCH_CONCURRENCY = 4;
+    const BENCHMARK_PROBE_TIMEOUT_MS = 8000;
     const BENCHMARK_PROBE_QUERIES = ['繁花', '狂飙', '流浪地球'];
 
     // ---- Shared helpers (reusing js/config.js SourceUtils) ----
@@ -442,15 +443,23 @@
             .map(item => item.id);
     }
 
-    async function probeAutopilotSource(id) {
+    async function probeAutopilotSource(id, signal) {
         const context = window.getApiSearchContext?.(id);
-        if (!context) return null;
+        if (!context || signal?.aborted) return null;
         const started = performance.now();
         let data = null;
         try {
-            data = await window.fetchVodApiJson(context.apiBaseUrl + API_CONFIG.search.path + encodeURIComponent(PROBE_QUERY));
-            window.SourceHosts?.learnItems(data?.list);
-        } catch { data = null; }
+            data = await window.fetchVodApiJson(
+                context.apiBaseUrl + API_CONFIG.search.path + encodeURIComponent(PROBE_QUERY),
+                API_CONFIG.search.headers,
+                signal
+            );
+            if (!signal?.aborted) window.SourceHosts?.learnItems(data?.list);
+        } catch {
+            if (signal?.aborted) return null;
+            data = null;
+        }
+        if (signal?.aborted) return null;
         return { ...classify(data), latencyMs: Math.round(performance.now() - started) };
     }
 
@@ -550,6 +559,8 @@
         target.hidden = !target.childElementCount;
     }
 
+    let autopilotController = null;
+
     async function runAutopilot({ force = false } = {}) {
         const initialState = readJson(AUTOPILOT_STATE_KEY, {});
         if (!force && Date.now() - (initialState.lastRunAt || 0) < AUTOPILOT_INTERVAL_MS) return null;
@@ -560,49 +571,57 @@
             if (!force && Date.now() - (state.lastRunAt || 0) < AUTOPILOT_INTERVAL_MS) return null;
             if (navigator.onLine === false || isAuthBlocked()) return null;
 
-            const targets = autopilotTargets();
-            const day = dayOf(Date.now());
-            let history = readJson(HISTORY_KEY, {});
-            const results = [];
-            await utils().mapWithConcurrency(targets, AUTOPILOT_CONCURRENCY, async id => {
-                const result = await probeAutopilotSource(id);
-                if (result) results.push([id, result]);
-            });
-            if (!results.length || isOutage(results)) return null;
-            for (const [id, result] of results) history = addEntry(history, id, { day, ...result });
-            for (const id of Object.keys(history)) if (!sites()[id] && !id.startsWith('custom_')) delete history[id];
-            writeJson(HISTORY_KEY, history);
+            const controller = new AbortController();
+            autopilotController = controller;
+            try {
+                const targets = autopilotTargets();
+                const day = dayOf(Date.now());
+                let history = readJson(HISTORY_KEY, {});
+                const results = [];
+                await utils().mapWithConcurrency(targets, AUTOPILOT_CONCURRENCY, async id => {
+                    if (controller.signal.aborted) return;
+                    const result = await probeAutopilotSource(id, controller.signal);
+                    if (controller.signal.aborted) return;
+                    if (result) results.push([id, result]);
+                });
+                if (controller.signal.aborted || !results.length || isOutage(results)) return null;
+                for (const [id, result] of results) history = addEntry(history, id, { day, ...result });
+                for (const id of Object.keys(history)) if (!sites()[id] && !id.startsWith('custom_')) delete history[id];
+                writeJson(HISTORY_KEY, history);
 
-            const fresh = readJson(AUTOPILOT_STATE_KEY, {});
-            const outcome = decide({ history, selected: currentSelected(), siteMap: sites(), state: fresh });
-            fresh.lastRunAt = Date.now();
-            fresh.disabled = fresh.disabled || {};
-            if (outcome.disable.length || outcome.enable.length) {
-                const disabledSet = new Set(outcome.disable.map(item => item.id));
-                const next = currentSelected().filter(id => !disabledSet.has(id));
-                for (const id of outcome.enable) {
-                    if (!next.includes(id)) next.push(id);
+                const fresh = readJson(AUTOPILOT_STATE_KEY, {});
+                const outcome = decide({ history, selected: currentSelected(), siteMap: sites(), state: fresh });
+                fresh.lastRunAt = Date.now();
+                fresh.disabled = fresh.disabled || {};
+                if (outcome.disable.length || outcome.enable.length) {
+                    const disabledSet = new Set(outcome.disable.map(item => item.id));
+                    const next = currentSelected().filter(id => !disabledSet.has(id));
+                    for (const id of outcome.enable) {
+                        if (!next.includes(id)) next.push(id);
+                    }
+                    applySelection(next);
                 }
-                applySelection(next);
-            }
-            for (const item of outcome.disable) {
-                fresh.disabled[item.id] = { at: Date.now(), reason: item.reason, replacement: item.replacement };
-            }
-            const newSuggestions = outcome.suggestions.filter(id => !(fresh.suggestions || []).includes(id));
-            fresh.suggestions = outcome.suggestions;
-            writeJson(AUTOPILOT_STATE_KEY, fresh);
-
-            if (typeof window.showToast === 'function') {
                 for (const item of outcome.disable) {
-                    window.showToast(`已自动停用「${sourceName(item.id)}」：${item.reason}${item.replacement ? `，改用同源的「${sourceName(item.replacement)}」` : ''}`, 'warning');
+                    fresh.disabled[item.id] = { at: Date.now(), reason: item.reason, replacement: item.replacement };
                 }
-                if (newSuggestions.length) {
-                    window.showToast(`发现可用的资源站「${newSuggestions.map(sourceName).join('」「')}」，可在设置中启用`, 'info');
+                const newSuggestions = outcome.suggestions.filter(id => !(fresh.suggestions || []).includes(id));
+                fresh.suggestions = outcome.suggestions;
+                writeJson(AUTOPILOT_STATE_KEY, fresh);
+
+                if (typeof window.showToast === 'function') {
+                    for (const item of outcome.disable) {
+                        window.showToast(`已自动停用「${sourceName(item.id)}」：${item.reason}${item.replacement ? `，改用同源的「${sourceName(item.replacement)}」` : ''}`, 'warning');
+                    }
+                    if (newSuggestions.length) {
+                        window.showToast(`发现可用的资源站「${newSuggestions.map(sourceName).join('」「')}」，可在设置中启用`, 'info');
+                    }
                 }
+                renderHealthDots();
+                renderAutopilotNotice();
+                return { history, ...outcome };
+            } finally {
+                if (autopilotController === controller) autopilotController = null;
             }
-            renderHealthDots();
-            renderAutopilotNotice();
-            return { history, ...outcome };
         });
     }
 
@@ -701,6 +720,24 @@
         return Boolean(connection.saveData) || connection.type === 'cellular';
     }
 
+    function linkBenchmarkSignal(outerSignal, timeoutMs) {
+        if (window.SourceSpeed?.linkSignals) {
+            return window.SourceSpeed.linkSignals(outerSignal, timeoutMs);
+        }
+        const controller = new AbortController();
+        const onAbort = () => controller.abort();
+        outerSignal?.addEventListener('abort', onAbort, { once: true });
+        if (outerSignal?.aborted) controller.abort();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        return {
+            signal: controller.signal,
+            dispose() {
+                clearTimeout(timer);
+                outerSignal?.removeEventListener('abort', onAbort);
+            }
+        };
+    }
+
     async function probeBenchmarkSource(id, { signal, light }) {
         const startedAt = performance.now();
         const context = window.getApiSearchContext?.(id);
@@ -711,8 +748,18 @@
             const queries = sites()[id]?.adult ? [null] : BENCHMARK_PROBE_QUERIES;
             for (const query of queries) {
                 const path = query === null ? '?ac=videolist&pg=1' : API_CONFIG.search.path + encodeURIComponent(query);
-                const data = await window.fetchVodApiJson(context.apiBaseUrl + path, API_CONFIG.search.headers, signal);
+                const linked = linkBenchmarkSignal(signal, BENCHMARK_PROBE_TIMEOUT_MS);
+                let data;
+                try {
+                    data = await window.fetchVodApiJson(context.apiBaseUrl + path, API_CONFIG.search.headers, linked.signal);
+                } finally {
+                    linked.dispose();
+                }
                 searchMs = Math.round(performance.now() - startedAt);
+                if (data === null) {
+                    if (signal?.aborted) throw new Error('aborted');
+                    return { ok: false, reason: UNREACHABLE, at: Date.now() };
+                }
                 window.SourceHosts?.learnItems?.(data?.list);
                 for (const item of Array.isArray(data?.list) ? data.list : []) {
                     episodeUrl = firstEpisodeUrl(item?.vod_play_url);
@@ -740,9 +787,22 @@
         return Object.keys(sites()).filter(id => !sites()[id].adult || adultAllowed);
     }
 
+    let benchmarkRunning = null;
+    let benchmarkProgress = null;
+    let benchmarkButtonAttached = false;
+    const benchmarkProgressListeners = new Set();
+
+    function emitBenchmarkProgress(progress) {
+        benchmarkProgress = progress;
+        for (const listener of benchmarkProgressListeners) {
+            try { listener(progress); } catch { /* ignore listener errors */ }
+        }
+    }
+
     async function benchmark({ ids = benchmarkTargetIds(), onProgress, signal, light = savingData() } = {}) {
         const results = {};
         let done = 0;
+        onProgress?.({ done: 0, total: ids.length });
         await utils().mapWithConcurrency(ids, BENCHMARK_SEARCH_CONCURRENCY, async id => {
             if (signal?.aborted) return;
             try {
@@ -762,39 +822,63 @@
         return `可用 · 搜索 ${(result.searchMs / 1000).toFixed(1)} 秒`;
     }
 
-    let benchmarkRunning = null;
-
     async function optimize({ mode = 'manual', onProgress } = {}) {
-        if (benchmarkRunning) return benchmarkRunning;
-        if (isAuthBlocked()) return { selected: currentSelected(), added: [], removed: [], changed: false, results: {}, light: savingData() };
-        benchmarkRunning = withSharedProbeLock('benchmark', async () => {
-            if (isAuthBlocked()) return { selected: currentSelected(), added: [], removed: [], changed: false, results: {}, light: savingData() };
-            const before = currentSelected();
-            const { results, light } = await benchmark({ onProgress });
-            const siteMap = sites();
-            if (isOutageResults(results, siteMap)) {
-                const outageOutcome = { selected: [...before], added: [], removed: [], changed: false, swaps: [], outage: true };
-                renderBenchmarkNotice(outageOutcome, mode);
-                return { ...outageOutcome, results, light };
+        if (typeof onProgress === 'function') {
+            benchmarkProgressListeners.add(onProgress);
+        }
+        try {
+            if (benchmarkRunning) {
+                if (benchmarkProgress) {
+                    try { onProgress?.(benchmarkProgress); } catch { /* ignore */ }
+                }
+                return await benchmarkRunning;
             }
-            const store = { at: Date.now(), light, results, mode };
-            let outcome;
-            if (mode === 'weekly') {
-                const kept = readJson(AUTOPILOT_STATE_KEY, {})?.kept || {};
-                const { selected, swaps } = weeklySwaps({ results, siteMap, selected: before, kept });
-                outcome = { selected, added: swaps.map(s => s.to), removed: swaps.map(s => s.from), changed: swaps.length > 0, swaps };
-            } else {
-                outcome = choose({ results, siteMap, selected: before });
+            if (isAuthBlocked()) {
+                return { selected: currentSelected(), added: [], removed: [], changed: false, results: {}, light: savingData() };
             }
-            store.undo = outcome.changed
-                ? { selected: before, at: Date.now(), added: outcome.added, removed: outcome.removed }
-                : readJson(BENCHMARK_STORE_KEY, {})?.undo || null;
-            writeJson(BENCHMARK_STORE_KEY, store);
-            if (outcome.changed) applySelection(outcome.selected);
-            renderBenchmarkNotice(outcome, mode);
-            return { ...outcome, results, light };
-        });
-        try { return await benchmarkRunning; } finally { benchmarkRunning = null; }
+            if (mode === 'manual' && autopilotController) {
+                autopilotController.abort();
+            }
+            benchmarkRunning = withSharedProbeLock('benchmark', async () => {
+                if (isAuthBlocked()) {
+                    return { selected: currentSelected(), added: [], removed: [], changed: false, results: {}, light: savingData() };
+                }
+                const before = currentSelected();
+                const { results, light } = await benchmark({ onProgress: emitBenchmarkProgress });
+                const siteMap = sites();
+                if (isOutageResults(results, siteMap)) {
+                    const outageOutcome = { selected: [...before], added: [], removed: [], changed: false, swaps: [], outage: true };
+                    renderBenchmarkNotice(outageOutcome, mode);
+                    return { ...outageOutcome, results, light };
+                }
+                const store = { at: Date.now(), light, results, mode };
+                let outcome;
+                if (mode === 'weekly') {
+                    const kept = readJson(AUTOPILOT_STATE_KEY, {})?.kept || {};
+                    const { selected, swaps } = weeklySwaps({ results, siteMap, selected: before, kept });
+                    outcome = { selected, added: swaps.map(s => s.to), removed: swaps.map(s => s.from), changed: swaps.length > 0, swaps };
+                } else {
+                    outcome = choose({ results, siteMap, selected: before });
+                }
+                store.undo = outcome.changed
+                    ? { selected: before, at: Date.now(), added: outcome.added, removed: outcome.removed }
+                    : readJson(BENCHMARK_STORE_KEY, {})?.undo || null;
+                writeJson(BENCHMARK_STORE_KEY, store);
+                if (outcome.changed) applySelection(outcome.selected);
+                renderBenchmarkNotice(outcome, mode);
+                return { ...outcome, results, light };
+            });
+            try {
+                return await benchmarkRunning;
+            } finally {
+                benchmarkRunning = null;
+                benchmarkProgress = null;
+            }
+        } finally {
+            if (typeof onProgress === 'function') {
+                benchmarkProgressListeners.delete(onProgress);
+            }
+        }
     }
 
     function undo() {
@@ -843,26 +927,38 @@
             ${store?.undo?.selected ? '<button type="button" class="lt-btn lt-btn-sm source-benchmark-undo">撤销这次调整</button>' : ''}
             ${rows ? `<details class="source-benchmark-details"><summary>各资源站测速结果${when ? `（${escapeHtmlAttr(when)}${store.light ? '，省流模式未测下载速度' : ''}）` : ''}</summary><ul>${rows}</ul></details>` : ''}`;
         box.hidden = !box.innerHTML.trim();
-        box.querySelector('.source-benchmark-undo')?.addEventListener('click', () => {
+        box.querySelector('.source-benchmark-undo')?.addEventListener('click', event => {
+            event.stopPropagation();
             if (undo()) window.showToast?.('已恢复到调整前的资源站选择', 'info');
         });
         if (outcome?.changed && mode !== 'manual') window.showToast?.(text, 'success');
     }
 
     async function runBenchmarkFromButton(button) {
-        if (benchmarkRunning) return;
-        const label = button.textContent;
+        if (benchmarkButtonAttached) return;
+        if (isAuthBlocked()) {
+            window.showPasswordModal?.();
+            return;
+        }
+        const label = button.dataset.defaultLabel || button.textContent;
+        button.dataset.defaultLabel = label;
+        const initialProgress = benchmarkProgress || { done: 0, total: benchmarkTargetIds().length };
+        benchmarkButtonAttached = true;
         button.disabled = true;
+        button.setAttribute('aria-busy', 'true');
+        button.textContent = `正在测速 ${initialProgress.done}/${initialProgress.total}…`;
         try {
             const outcome = await optimize({
                 mode: 'manual',
                 onProgress: ({ done, total }) => { button.textContent = `正在测速 ${done}/${total}…`; }
             });
-            window.showToast?.(summaryText(outcome, 'manual') || '测速完成', outcome.changed ? 'success' : 'info');
+            window.showToast?.(summaryText(outcome, 'manual') || '测速完成', outcome?.changed ? 'success' : 'info');
         } catch (error) {
             window.showToast?.(`测速失败：${error.message}`, 'error');
         } finally {
+            benchmarkButtonAttached = false;
             button.disabled = false;
+            button.removeAttribute('aria-busy');
             button.textContent = label;
         }
     }

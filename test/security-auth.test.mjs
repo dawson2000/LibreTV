@@ -81,6 +81,7 @@ function rawHttpStatus(port, rawPath) {
 
 test('server-api/auth.mjs exports exact contract and enforces HMAC session security', async () => {
   assert.deepEqual(Object.keys(auth).sort(), [
+    'ADMIN_SESSION_COOKIE_NAME',
     'SESSION_COOKIE_NAME',
     'SESSION_TTL_MS',
     'buildClearCookieHeader',
@@ -238,7 +239,12 @@ test('Cloudflare Pages middleware, auth endpoint, and proxy enforce session cook
     env: { PASSWORD: pass },
     params: { action: ['status'] }
   });
-  assert.deepEqual(await statusRes.json(), { configured: true, authenticated: true });
+  assert.deepEqual(await statusRes.json(), {
+    configured: true,
+    authenticated: true,
+    adminConfigured: false,
+    adminAuthenticated: false
+  });
 
   const logoutRes = await authOnRequest({
     request: new Request('https://tv.example/api/auth/logout', { method: 'POST' }),
@@ -487,7 +493,12 @@ test('server.mjs enforces static allowlist, HttpOnly session auth, brute-force l
     t.after(() => stopNodeServer(srv.proc));
     const html = await (await fetch(`${srv.base}/`)).text();
     assert.ok(html.includes('window.__ENV__.PASSWORD_PROTECTED = false; window.__ENV__.AUTH_MODE = "session";'));
-    assert.deepEqual(await (await fetch(`${srv.base}/api/auth/status`)).json(), { configured: false, authenticated: false });
+    assert.deepEqual(await (await fetch(`${srv.base}/api/auth/status`)).json(), {
+      configured: false,
+      authenticated: false,
+      adminConfigured: false,
+      adminAuthenticated: false
+    });
     assert.equal((await fetch(`${srv.base}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -634,7 +645,10 @@ test('server.mjs enforces static allowlist, HttpOnly session auth, brute-force l
   assert.match(httpsLogin.headers.get('set-cookie') || '', /; Secure$/);
 
   assert.deepEqual(await (await fetch(`${srv.base}/api/auth/status`, { headers: { Cookie: cookie } })).json(), {
-    configured: true, authenticated: true
+    configured: true,
+    authenticated: true,
+    adminConfigured: false,
+    adminAuthenticated: false
   });
 
   // Legacy ?auth= rejected on /proxy/

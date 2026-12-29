@@ -25,6 +25,7 @@ import {
 } from './server-api/proxy-headers.mjs';
 import {
   SESSION_COOKIE_NAME,
+  ADMIN_SESSION_COOKIE_NAME,
   SESSION_TTL_MS,
   resolvePasswordHash,
   parseCookies,
@@ -146,6 +147,8 @@ const config = {
   port: parseNonNegativeInt(process.env.PORT, 8080),
   password: process.env.PASSWORD || '',
   passwordHash: process.env.PASSWORD_HASH || '',
+  adminPassword: process.env.ADMINPASSWORD || '',
+  adminPasswordHash: process.env.ADMINPASSWORD_HASH || '',
   sessionSecret: (process.env.SESSION_SECRET || '').trim(),
   corsOrigin: (process.env.CORS_ORIGIN || '').trim(),
   timeout: parsePositiveInt(process.env.REQUEST_TIMEOUT, 5000),
@@ -185,6 +188,11 @@ const STEALTH_ROOT_FILES = new Set([
 const canonicalHash = await resolvePasswordHash({
   password: config.password,
   passwordHash: config.passwordHash
+});
+
+const adminCanonicalHash = await resolvePasswordHash({
+  password: config.adminPassword,
+  passwordHash: config.adminPasswordHash
 });
 
 function errorText(defaultMessage, neutralMessage) {
@@ -288,7 +296,15 @@ async function hasValidSession(req) {
   const cookies = parseCookies(req.headers.cookie || '');
   const token = cookies[SESSION_COOKIE_NAME];
   if (!token) return false;
-  return verifySessionToken(token, canonicalHash, Date.now(), config.sessionSecret);
+  return verifySessionToken(token, canonicalHash, Date.now(), config.sessionSecret, 'session');
+}
+
+async function hasValidAdminSession(req) {
+  if (!adminCanonicalHash) return false;
+  const cookies = parseCookies(req.headers.cookie || '');
+  const token = cookies[ADMIN_SESSION_COOKIE_NAME];
+  if (!token) return false;
+  return verifySessionToken(token, adminCanonicalHash, Date.now(), config.sessionSecret, 'admin');
 }
 
 function applySecurityHeaders(req, res) {
@@ -372,7 +388,10 @@ function isNotModified(req, etag, mtimeMs) {
 
 function renderPage(filePath) {
   const content = fs.readFileSync(filePath, 'utf8');
-  return renderEnvInjection(content, { passwordConfigured: Boolean(canonicalHash) });
+  return renderEnvInjection(content, {
+    passwordConfigured: Boolean(canonicalHash),
+    adminPasswordConfigured: Boolean(adminCanonicalHash)
+  });
 }
 
 // 启动时一次性预渲染入口 HTML，避免每次请求重复读盘与正则替换
@@ -384,7 +403,7 @@ for (const pageName of ['index.html', 'player.html', 'diagnostics.html']) {
     const buffer = Buffer.from(renderPage(filePath), 'utf8');
     PRE_RENDERED_PAGES.set(pageName, {
       buffer,
-      etag: buildWeakEtag(buffer.length, stat.mtimeMs, canonicalHash ? '1' : '0'),
+      etag: buildWeakEtag(buffer.length, stat.mtimeMs, `${canonicalHash ? '1' : '0'}${adminCanonicalHash ? '1' : '0'}`),
       lastModified: stat.mtime.toUTCString(),
       mtimeMs: stat.mtimeMs
     });
@@ -1359,7 +1378,15 @@ async function handleRequest(req, res) {
     }
     const configured = Boolean(canonicalHash);
     const authenticated = configured ? await hasValidSession(req) : false;
-    sendJson(req, res, 200, { configured, authenticated }, { 'Cache-Control': 'no-store' });
+    const adminConfigured = Boolean(adminCanonicalHash);
+    const adminAuthenticated = Boolean(adminConfigured && authenticated && await hasValidAdminSession(req));
+    const exposedAdminConfigured = config.stealthMode && !authenticated ? false : adminConfigured;
+    sendJson(req, res, 200, {
+      configured,
+      authenticated,
+      adminConfigured: exposedAdminConfigured,
+      adminAuthenticated
+    }, { 'Cache-Control': 'no-store' });
     return;
   }
 
@@ -1450,6 +1477,104 @@ async function handleRequest(req, res) {
     return;
   }
 
+  if (rawPathname === '/api/auth/admin-login') {
+    if (req.method !== 'POST') {
+      sendJson(req, res, 405, { ok: false, error: errorText('不支持的请求方法', 'Method Not Allowed') }, { 'Cache-Control': 'no-store', Allow: 'POST' });
+      return;
+    }
+    if (!(await hasValidSession(req))) {
+      sendJson(req, res, 401, {
+        ok: false,
+        code: 'session_required',
+        error: errorText('请先完成访问验证', 'Unauthorized')
+      }, { 'Cache-Control': 'no-store' });
+      return;
+    }
+    if (!adminCanonicalHash) {
+      sendJson(req, res, 503, { ok: false, error: errorText('未配置设置密码', 'Service Unavailable') }, { 'Cache-Control': 'no-store' });
+      return;
+    }
+
+    const clientIp = getClientIp(req);
+    const limitKey = `admin:${clientIp}`;
+    const limitState = loginFailureLimiter.check(limitKey);
+    if (limitState.blocked) {
+      sendJson(req, res, 429, { ok: false, error: errorText('设置密码尝试过于频繁，请稍后再试', 'Too Many Requests') }, {
+        'Cache-Control': 'no-store',
+        'Retry-After': String(limitState.retryAfter)
+      });
+      return;
+    }
+
+    const activeLogins = inFlightLogins.get(limitKey) || 0;
+    if (activeLogins >= MAX_CONCURRENT_LOGINS_PER_IP) {
+      sendJson(req, res, 429, { ok: false, error: errorText('验证请求过于频繁，请稍后再试', 'Too Many Requests') }, {
+        'Cache-Control': 'no-store',
+        'Retry-After': '1'
+      });
+      return;
+    }
+
+    if (!isJsonContentType(req.headers['content-type'])) {
+      sendJson(req, res, 415, { ok: false, error: errorText('不支持的 Content-Type，请使用 application/json', 'Unsupported Media Type') }, {
+        'Cache-Control': 'no-store'
+      });
+      return;
+    }
+
+    inFlightLogins.set(limitKey, activeLogins + 1);
+    try {
+      let body;
+      try {
+        body = await readJsonBody(req, AUTH_BODY_LIMIT_BYTES, AUTH_BODY_TIMEOUT_MS);
+      } catch (error) {
+        const status = error?.httpStatus === 413 ? 413 : (error?.httpStatus === 408 ? 408 : 400);
+        const message = status === 413
+          ? errorText('请求体过大', 'Payload Too Large')
+          : (status === 408 ? errorText('请求超时', 'Request Timeout') : errorText('无效的请求体', 'Bad Request'));
+        sendJson(req, res, status, { ok: false, error: message }, {
+          'Cache-Control': 'no-store',
+          ...(status === 413 || status === 408 ? { Connection: 'close' } : {})
+        });
+        return;
+      }
+
+      const recheckState = loginFailureLimiter.check(limitKey);
+      if (recheckState.blocked) {
+        sendJson(req, res, 429, { ok: false, error: errorText('设置密码尝试过于频繁，请稍后再试', 'Too Many Requests') }, {
+          'Cache-Control': 'no-store',
+          'Retry-After': String(recheckState.retryAfter)
+        });
+        return;
+      }
+
+      const password = typeof body.password === 'string' ? body.password : '';
+      const hash = typeof body.hash === 'string' ? body.hash : '';
+
+      const valid = await verifyPasswordInput({ password, hash }, adminCanonicalHash);
+      if (!valid) {
+        loginFailureLimiter.record(limitKey);
+        sendJson(req, res, 401, { ok: false, error: errorText('设置密码错误', 'Unauthorized') }, { 'Cache-Control': 'no-store' });
+        return;
+      }
+
+      loginFailureLimiter.reset(limitKey);
+      const token = await createSessionToken(adminCanonicalHash, Date.now(), SESSION_TTL_MS, config.sessionSecret, 'admin');
+      sendJson(req, res, 200, { ok: true }, {
+        'Cache-Control': 'no-store',
+        'Set-Cookie': buildSetCookieHeader(token, {
+          secure: shouldSetSecureCookie(req),
+          cookieName: ADMIN_SESSION_COOKIE_NAME
+        })
+      });
+    } finally {
+      const remaining = (inFlightLogins.get(limitKey) || 1) - 1;
+      if (remaining <= 0) inFlightLogins.delete(limitKey);
+      else inFlightLogins.set(limitKey, remaining);
+    }
+    return;
+  }
+
   if (rawPathname === '/api/auth/logout') {
     if (req.method !== 'POST') {
       sendJson(req, res, 405, { ok: false, error: errorText('不支持的请求方法', 'Method Not Allowed') }, { 'Cache-Control': 'no-store', Allow: 'POST' });
@@ -1463,9 +1588,13 @@ async function handleRequest(req, res) {
       sendJson(req, res, 403, { ok: false, error: errorText('拒绝跨站退出登录请求', 'Forbidden') }, { 'Cache-Control': 'no-store' });
       return;
     }
+    const secure = shouldSetSecureCookie(req);
     sendJson(req, res, 200, { ok: true }, {
       'Cache-Control': 'no-store',
-      'Set-Cookie': buildClearCookieHeader({ secure: shouldSetSecureCookie(req) })
+      'Set-Cookie': [
+        buildClearCookieHeader({ secure }),
+        buildClearCookieHeader({ secure, cookieName: ADMIN_SESSION_COOKIE_NAME })
+      ]
     });
     return;
   }
@@ -1534,6 +1663,9 @@ server.listen(config.port, config.host, () => {
   console.log(`服务器运行在 http://${config.host}:${listeningPort}`);
   if (canonicalHash) {
     console.log('用户登录密码已设置');
+    if (adminCanonicalHash) {
+      console.log('设置面板独立密码已设置');
+    }
     if (!config.sessionSecret) {
       console.warn('警告: 已启用密码保护但未设置 SESSION_SECRET，建议配置至少 32 位随机 SESSION_SECRET 以增强会话签名安全性');
     }
@@ -1546,6 +1678,8 @@ server.listen(config.port, config.host, () => {
       ...config,
       password: config.password ? '******' : '',
       passwordHash: config.passwordHash ? '******' : '',
+      adminPassword: config.adminPassword ? '******' : '',
+      adminPasswordHash: config.adminPasswordHash ? '******' : '',
       sessionSecret: config.sessionSecret ? '******' : ''
     });
   }

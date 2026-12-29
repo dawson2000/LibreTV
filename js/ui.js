@@ -21,7 +21,23 @@ function toggleSettings(e) {
     e && e.stopPropagation();
     const panel = document.getElementById('settingsPanel');
     if (!panel) return;
-    panel.classList.toggle('show');
+    if (panel.classList.contains('show')) {
+        panel.classList.remove('show');
+        return;
+    }
+
+    if (window.isAdminPasswordProtected?.() && !window.isAdminPasswordVerified?.()) {
+        window.showAdminPasswordModal?.(() => {
+            panel.classList.add('show');
+            const historyPanel = document.getElementById('historyPanel');
+            if (historyPanel && historyPanel.classList.contains('show')) {
+                historyPanel.classList.remove('show');
+            }
+        });
+        return;
+    }
+
+    panel.classList.add('show');
 
     // 如果历史记录面板是打开的，则关闭它
     const historyPanel = document.getElementById('historyPanel');

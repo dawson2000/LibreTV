@@ -2,6 +2,14 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.9.1 - 2026-12-30
+
+### 修复与恢复
+
+- **一键优选响应性修复**：`js/source-health.js` 点击「一键优选」后立即禁用按钮、标记 `aria-busy="true"` 并切换为 `正在测速 0/N…`；后台首次/每周测速已在运行时不再静默吞掉点击，而是直接附着显示实时进度并在完成时提示；后台每日体检占锁时手动点击会立即中止体检优先让路（被中止的体检不写回历史或状态）；测速单个源不可达（返回 `null`）时立刻快速失败并加 8s 单次超时，不再串行空等 3 轮关键词；撤销按钮补齐 `stopPropagation()` 避免误关设置面板；`css/theme.css` 为 `.lt-btn:disabled` 与 `[aria-busy="true"]` 补齐灰显禁用态并屏蔽 hover 位移/发光。
+- **恢复可选的独立设置密码（`ADMINPASSWORD` / `ADMINPASSWORD_HASH`）**：`server-api/auth.mjs` 新增独立 Cookie `libretv_admin_session` 与域分离 HMAC 签名（`purpose = 'admin'`），避免站内会话令牌跨用途重放，HTML 仅注入布尔值 `window.__ENV__.ADMIN_PASSWORD_PROTECTED`；Node `server.mjs` 与 Cloudflare Pages `functions/api/auth/[[action]].js` 同步新增 `POST /api/auth/admin-login`（要求已登录站内会话、独立 IP 滑窗限流、4 KiB 限制）、在 `/api/auth/status` 返回 `adminConfigured`/`adminAuthenticated`（`STEALTH_MODE=1` 未登录时隐藏 `adminConfigured`）并在 `/api/auth/logout` 同时清除两个 Cookie；`js/password.js`、`js/ui.js` 与 `js/tv-mode.js` 支持设置面板独立验证弹窗（保留取消按钮、支持遥控返回键与 ESC、不隐藏豆瓣区域、关闭设置面板不弹密码框）；未配置 `ADMINPASSWORD` 时行为与之前一致。
+- 同步更新 `.env.example`、`docker-compose.yml`、`README.md` 与 `test/v191-fixes.test.mjs` 回归测试。
+
 ## 1.9.0 - 2026-12-30
 
 ### 架构精简与模块整合
