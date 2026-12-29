@@ -6,8 +6,13 @@ import net from 'node:net';
 import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { handleApi } from './server-api/api.mjs';
-import { isPrivateAddress, isValidPublicUrl } from './server-api/ssrf.mjs';
+import { isPrivateAddress, isValidPublicUrl, stripUrlCredentialsAndHash } from './server-api/ssrf.mjs';
 import { publicLookup, combineSignal, buildDecoderChain } from './server-api/node-fetch.mjs';
+import {
+  DROPPED_PROXY_HEADERS,
+  PROXY_CONTENT_SECURITY_POLICY,
+  isActiveContentMediaType
+} from './server-api/proxy-headers.mjs';
 import {
   SESSION_COOKIE_NAME,
   SESSION_TTL_MS,
@@ -134,10 +139,12 @@ const config = {
   sessionSecret: (process.env.SESSION_SECRET || '').trim(),
   corsOrigin: (process.env.CORS_ORIGIN || '').trim(),
   timeout: parsePositiveInt(process.env.REQUEST_TIMEOUT, 5000),
+  proxyIdleTimeout: parsePositiveInt(process.env.PROXY_IDLE_TIMEOUT, 60_000),
   maxRetries: parseNonNegativeInt(process.env.MAX_RETRIES, 2),
   cacheMaxAge: process.env.CACHE_MAX_AGE || '1d',
   proxyRateLimit: parsePositiveInt(process.env.PROXY_RATE_LIMIT, 300),
   proxyMaxBytes: parsePositiveInt(process.env.PROXY_MAX_BYTES, 50 * 1024 * 1024),
+  apiV1MaxConcurrent: parsePositiveInt(process.env.API_V1_MAX_CONCURRENT, 64),
   trustProxy: parseTrustProxySetting(process.env.TRUST_PROXY),
   cookieSecure: parseCookieSecureSetting(process.env.COOKIE_SECURE),
   stealthMode: parseBooleanEnv(process.env.STEALTH_MODE),
@@ -157,7 +164,15 @@ const FORBIDDEN_FETCH_METHODS = new Set(['TRACE', 'CONNECT', 'TRACK']);
 const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const SENSITIVE_QUERY_PARAM_RE = /^(?:x[-_]?)?(?:api[-_]?key|key|token|access[-_]?token|auth|authorization|secret|password|passwd|sig|signature)$/i;
 const HTML_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; media-src 'self' blob: https: http:; connect-src 'self' https: http: blob: data:; worker-src 'self' blob:; frame-ancestors 'self'; base-uri 'self'; object-src 'none'";
-const STEALTH_ROOT_FILES = new Set(['VERSION.txt', 'about.html']);
+const STEALTH_ROOT_FILES = new Set([
+  'VERSION.txt',
+  'about.html',
+  'manifest.json',
+  'cast.html',
+  'watch.html',
+  'offline.html',
+  'service-worker.js'
+]);
 
 const canonicalHash = await resolvePasswordHash({
   password: config.password,
@@ -284,6 +299,7 @@ const proxyRateLimiter = createRateLimiter({
 });
 
 const inFlightLogins = new Map();
+let activeApiV1Requests = 0;
 
 // 仅在显式开启 TRUST_PROXY 或来自本机回环反代连接时信任转发头，避免公网直连伪造
 function isTrustedProxy(req) {
@@ -546,8 +562,7 @@ function isValidUrl(urlString) {
   const blockedIpPrefixes = parseCsvList(process.env.BLOCKED_IP_PREFIXES, '');
   return isValidPublicUrl(urlString, {
     blockedHosts,
-    blockedIpPrefixes,
-    allowProxychainsDns: Boolean(process.env.PROXY_URL)
+    blockedIpPrefixes
   });
 }
 
@@ -564,9 +579,17 @@ function shouldBypassProxy(hostname) {
   if (!raw) return false;
   const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   for (const entry of raw.split(',')) {
-    const item = entry.trim().toLowerCase().replace(/\.+$/, '');
+    let item = entry.trim().toLowerCase();
     if (!item) continue;
     if (item === '*') return true;
+    if (item.startsWith('[')) {
+      const end = item.indexOf(']');
+      if (end !== -1) item = item.slice(1, end);
+    } else if ((item.match(/:/g) || []).length === 1) {
+      item = item.slice(0, item.indexOf(':'));
+    }
+    item = item.replace(/\.+$/, '');
+    if (!item) continue;
     const normalized = item.startsWith('.') ? item.slice(1) : item;
     if (host === normalized || host.endsWith(`.${normalized}`)) return true;
   }
@@ -625,15 +648,21 @@ class TunnelHttpsAgent extends https.Agent {
 
 function openSingleUpstreamRequest(targetUrl, { method = 'GET', headers, timeout, signal, registerCleanup }) {
   return new Promise((resolve, reject) => {
-    const rawHost = targetUrl.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-    if (!isValidUrl(targetUrl.href) || isPrivateAddress(rawHost, { allowProxychainsDns: Boolean(process.env.PROXY_URL) })) {
+    let cleanUrl;
+    try {
+      cleanUrl = stripUrlCredentialsAndHash(targetUrl);
+    } catch {
+      return reject(createSsrfError('无效的 URL'));
+    }
+    const rawHost = cleanUrl.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+    if (!isValidUrl(cleanUrl.href) || isPrivateAddress(rawHost)) {
       return reject(createSsrfError('不允许的地址'));
     }
     if (signal?.aborted) {
       return reject(Object.assign(new Error('请求已取消'), { name: 'AbortError', code: 'ERR_CANCELED' }));
     }
 
-    const proxyUrl = getEnvProxyUrl(targetUrl);
+    const proxyUrl = getEnvProxyUrl(cleanUrl);
     let settled = false;
     let activeReq = null;
     let tunnelReq = null;
@@ -641,7 +670,34 @@ function openSingleUpstreamRequest(targetUrl, { method = 'GET', headers, timeout
     let tunnelTlsSocket = null;
     let tunnelAgent = null;
 
+    const onHeaderTimeout = () => {
+      if (activeReq && !activeReq.destroyed) {
+        activeReq.destroy(Object.assign(new Error(`timeout of ${timeout}ms exceeded`), { code: 'ETIMEDOUT' }));
+      }
+    };
+
+    const onTunnelTimeout = () => {
+      if (tunnelReq && !tunnelReq.destroyed) {
+        tunnelReq.destroy(Object.assign(new Error(`timeout of ${timeout}ms exceeded`), { code: 'ETIMEDOUT' }));
+      }
+    };
+
+    const clearHeaderTimeouts = () => {
+      if (activeReq) {
+        activeReq.removeListener('timeout', onHeaderTimeout);
+        activeReq.setTimeout(0);
+        activeReq.socket?.setTimeout?.(0);
+      }
+      if (tunnelReq) {
+        tunnelReq.removeListener('timeout', onTunnelTimeout);
+        tunnelReq.setTimeout(0);
+      }
+      tunnelSocket?.setTimeout?.(0);
+      tunnelTlsSocket?.setTimeout?.(0);
+    };
+
     const destroyTransport = () => {
+      clearHeaderTimeouts();
       if (activeReq && !activeReq.destroyed) activeReq.destroy();
       if (tunnelReq && !tunnelReq.destroyed) tunnelReq.destroy();
       if (tunnelTlsSocket && !tunnelTlsSocket.destroyed) tunnelTlsSocket.destroy();
@@ -678,13 +734,13 @@ function openSingleUpstreamRequest(targetUrl, { method = 'GET', headers, timeout
       if (typeof registerCleanup === 'function') {
         registerCleanup(destroyTransport);
       }
-      req.setTimeout(timeout, () => {
-        req.destroy(Object.assign(new Error(`timeout of ${timeout}ms exceeded`), { code: 'ETIMEDOUT' }));
-      });
+      req.setTimeout(timeout, onHeaderTimeout);
       req.on('error', fail);
     };
 
     const handleResponse = response => {
+      // 上游响应头到达后立即撤除收头阶段超时，后续由流式空闲超时接管（背压暂停时不会误杀流）
+      clearHeaderTimeouts();
       finish(() => resolve({ request: activeReq, response, destroyTransport }));
     };
 
@@ -695,15 +751,15 @@ function openSingleUpstreamRequest(targetUrl, { method = 'GET', headers, timeout
       const proxyPort = Number(proxyUrl.port) || (proxyUrl.protocol === 'https:' ? 443 : 80);
       const proxyHost = proxyUrl.hostname.replace(/^\[|\]$/g, '');
 
-      if (targetUrl.protocol === 'http:') {
-        const reqHeaders = { ...headers, Host: targetUrl.host };
+      if (cleanUrl.protocol === 'http:') {
+        const reqHeaders = { ...headers, Host: cleanUrl.host };
         if (proxyAuth) reqHeaders['Proxy-Authorization'] = proxyAuth;
         const req = proxyTransport.request({
           protocol: proxyUrl.protocol,
           hostname: proxyHost,
           port: proxyPort,
           method,
-          path: targetUrl.href,
+          path: cleanUrl.href,
           headers: reqHeaders
         }, handleResponse);
         attachRequestHandlers(req);
@@ -712,8 +768,8 @@ function openSingleUpstreamRequest(targetUrl, { method = 'GET', headers, timeout
       }
 
       // HTTPS 目标经 HTTP(S) 代理走 CONNECT 隧道
-      const connectPort = Number(targetUrl.port) || 443;
-      const connectAuthority = `${targetUrl.hostname}:${connectPort}`;
+      const connectPort = Number(cleanUrl.port) || 443;
+      const connectAuthority = `${cleanUrl.hostname}:${connectPort}`;
       const connectHeaders = { Host: connectAuthority };
       if (proxyAuth) connectHeaders['Proxy-Authorization'] = proxyAuth;
 
@@ -728,12 +784,13 @@ function openSingleUpstreamRequest(targetUrl, { method = 'GET', headers, timeout
       if (typeof registerCleanup === 'function') {
         registerCleanup(destroyTransport);
       }
-      tunnelReq.setTimeout(timeout, () => {
-        tunnelReq.destroy(Object.assign(new Error(`timeout of ${timeout}ms exceeded`), { code: 'ETIMEDOUT' }));
-      });
+      tunnelReq.setTimeout(timeout, onTunnelTimeout);
       tunnelReq.on('error', fail);
       tunnelReq.on('connect', (connectRes, socket, head) => {
+        tunnelReq.removeListener('timeout', onTunnelTimeout);
+        tunnelReq.setTimeout(0);
         tunnelSocket = socket;
+        socket.setTimeout?.(0);
         socket.on('error', fail);
         if (settled || signal?.aborted) {
           socket.destroy();
@@ -746,7 +803,7 @@ function openSingleUpstreamRequest(targetUrl, { method = 'GET', headers, timeout
         if (head && head.length > 0) {
           socket.unshift(head);
         }
-        const targetHost = targetUrl.hostname.replace(/^\[|\]$/g, '');
+        const targetHost = cleanUrl.hostname.replace(/^\[|\]$/g, '');
         tunnelAgent = new TunnelHttpsAgent(socket, targetHost, tlsSocket => {
           tunnelTlsSocket = tlsSocket;
           tlsSocket.on('error', fail);
@@ -755,8 +812,8 @@ function openSingleUpstreamRequest(targetUrl, { method = 'GET', headers, timeout
           hostname: targetHost,
           port: connectPort,
           method,
-          path: `${targetUrl.pathname}${targetUrl.search}`,
-          headers: { ...headers, Host: targetUrl.host },
+          path: `${cleanUrl.pathname}${cleanUrl.search}`,
+          headers: { ...headers, Host: cleanUrl.host },
           agent: tunnelAgent
         }, handleResponse);
         attachRequestHandlers(req);
@@ -766,8 +823,8 @@ function openSingleUpstreamRequest(targetUrl, { method = 'GET', headers, timeout
       return;
     }
 
-    const transport = targetUrl.protocol === 'https:' ? https : http;
-    const req = transport.request(targetUrl, {
+    const transport = cleanUrl.protocol === 'https:' ? https : http;
+    const req = transport.request(cleanUrl, {
       method,
       headers,
       lookup: publicLookup
@@ -780,7 +837,7 @@ function openSingleUpstreamRequest(targetUrl, { method = 'GET', headers, timeout
 async function fetchUpstreamWithRedirects(initialUrl, { method = 'GET', headersBuilder, timeout, signal, registerCleanup }) {
   let currentUrl;
   try {
-    currentUrl = new URL(initialUrl);
+    currentUrl = stripUrlCredentialsAndHash(initialUrl);
   } catch {
     throw createSsrfError('无效的 URL');
   }
@@ -814,7 +871,7 @@ async function fetchUpstreamWithRedirects(initialUrl, { method = 'GET', headersB
       const location = Array.isArray(rawLocation) ? rawLocation[0] : rawLocation;
       let nextUrl;
       try {
-        nextUrl = new URL(location, currentUrl);
+        nextUrl = stripUrlCredentialsAndHash(new URL(location, currentUrl));
       } catch {
         throw new Error('无效的重定向地址');
       }
@@ -830,16 +887,6 @@ async function fetchUpstreamWithRedirects(initialUrl, { method = 'GET', headersB
 
   throw new Error('跳转次数过多');
 }
-
-// 代理返回的内容出现在本站域名下：上游网页或脚本不能在这里运行，也不能写 Cookie、注册
-// Service Worker；认证代理响应绝不透传 public 缓存指令。
-const DROPPED_PROXY_HEADERS = new Set([
-  'set-cookie', 'service-worker-allowed', 'clear-site-data', 'refresh', 'link',
-  'content-security-policy', 'x-frame-options', 'access-control-allow-origin',
-  'access-control-allow-credentials', 'cache-control', 'pragma', 'expires',
-  // 上游压缩过的内容已被解压、改成分块传输，原来的长度与编码不再适用（未压缩 206 按需保留 content-length）
-  'content-length', 'content-encoding', 'transfer-encoding', 'connection', 'keep-alive'
-]);
 
 function isLikelyApiUrl(urlString) {
   try {
@@ -904,7 +951,7 @@ function proxyResponseHeaders(upstreamHeaders, { statusCode = 200, isCompressed 
 
   const rawContentType = String(headers['content-type'] || '');
   const mediaType = rawContentType.split(';')[0].trim().toLowerCase();
-  if (/(?:html|xml|javascript|ecmascript)/i.test(mediaType) && mediaType !== 'image/svg+xml') {
+  if (isActiveContentMediaType(rawContentType)) {
     headers['content-type'] = 'text/plain; charset=utf-8';
   }
 
@@ -919,7 +966,7 @@ function proxyResponseHeaders(upstreamHeaders, { statusCode = 200, isCompressed 
     finalUrl
   });
   headers['x-content-type-options'] = 'nosniff';
-  headers['content-security-policy'] = "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'";
+  headers['content-security-policy'] = PROXY_CONTENT_SECURITY_POLICY;
   if (config.corsOrigin) {
     headers['access-control-allow-origin'] = config.corsOrigin;
     if (config.corsOrigin !== '*') {
@@ -952,8 +999,18 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
   let headersWritten = false;
   let exceeded = false;
   let streamedBytes = 0;
+  let pausedForBackpressure = false;
+  let idleTimer = null;
+
+  const clearIdleTimer = () => {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  };
 
   const destroyAll = () => {
+    clearIdleTimer();
     for (const decoder of decoders) {
       if (!decoder.destroyed) decoder.destroy();
     }
@@ -1006,6 +1063,8 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
     for (const [key, value] of Object.entries(headers)) {
       res.setHeader(key, value);
     }
+    // 写入上游净化后的响应头后再重申本站安全头，杜绝上游覆写 HSTS/Referrer/Permissions/XFO
+    applySecurityHeaders(req, res);
     res.writeHead(statusCode || 500);
   };
 
@@ -1036,6 +1095,18 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
     }
   };
 
+  const armIdleTimer = () => {
+    clearIdleTimer();
+    if (finished || exceeded || pausedForBackpressure || isDisconnected() || controller.signal.aborted) {
+      return;
+    }
+    idleTimer = setTimeout(() => {
+      if (finished || exceeded || pausedForBackpressure) return;
+      handleStreamError();
+    }, config.proxyIdleTimeout);
+    idleTimer.unref?.();
+  };
+
   upstreamRes.on('error', handleStreamError);
   for (const decoder of decoders) {
     decoder.on('error', handleStreamError);
@@ -1058,10 +1129,22 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
   }
 
   const onDrain = () => {
-    if (!finished && !isDisconnected()) {
+    pausedForBackpressure = false;
+    if (!finished && !exceeded && !isDisconnected() && !controller.signal.aborted) {
+      armIdleTimer();
       activeStream.resume();
     }
   };
+
+  if (activeStream !== upstreamRes) {
+    upstreamRes.on('data', () => {
+      if (!pausedForBackpressure) {
+        armIdleTimer();
+      }
+    });
+  }
+
+  armIdleTimer();
 
   activeStream.on('data', chunk => {
     if (finished || isDisconnected() || controller.signal.aborted) {
@@ -1075,8 +1158,12 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
     }
     writeResponseHeaders();
     if (!res.write(chunk)) {
+      pausedForBackpressure = true;
+      clearIdleTimer();
       activeStream.pause();
       res.once('drain', onDrain);
+    } else {
+      armIdleTimer();
     }
   });
 
@@ -1501,14 +1588,15 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
       return;
     }
 
-    log(`代理请求: ${sanitizeUrlForLog(targetUrl)}`);
+    const sanitizedTargetUrl = stripUrlCredentialsAndHash(targetUrl).href;
+    log(`代理请求: ${sanitizeUrlForLog(sanitizedTargetUrl)}`);
 
     const maxRetries = config.maxRetries;
     let retries = 0;
 
     const executeRequest = async () => {
       try {
-        const upstream = await fetchUpstreamWithRedirects(targetUrl, {
+        const upstream = await fetchUpstreamWithRedirects(sanitizedTargetUrl, {
           method: req.method,
           headersBuilder: currentUrl => {
             const headers = {
@@ -1573,6 +1661,12 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
 }
 
 async function handleApiV1Route(req, res, rawTarget) {
+  const configuredApiKey = String(process.env.API_KEY || '').trim();
+  if (config.stealthMode && configuredApiKey.length < 16) {
+    sendNotFound(req, res, { 'Cache-Control': 'no-store' });
+    return;
+  }
+
   const origin = config.corsOrigin || '*';
   const corsHeaders = {
     'Access-Control-Allow-Origin': origin,
@@ -1605,6 +1699,17 @@ async function handleApiV1Route(req, res, rawTarget) {
     return;
   }
 
+  if (activeApiV1Requests >= config.apiV1MaxConcurrent) {
+    sendJson(req, res, 503, {
+      error: { code: 'busy', message: errorText('服务繁忙，请稍后重试', 'Service Unavailable') }
+    }, {
+      ...corsHeaders,
+      'Cache-Control': 'no-store'
+    });
+    return;
+  }
+
+  activeApiV1Requests++;
   const controller = new AbortController();
   const onAbort = () => {
     if (!res.writableEnded) controller.abort();
@@ -1634,7 +1739,12 @@ async function handleApiV1Route(req, res, rawTarget) {
       return;
     }
 
-    const response = await handleApi(request, { apiKey: process.env.API_KEY, fetchText });
+    const response = await handleApi(request, {
+      apiKey: configuredApiKey,
+      fetchText,
+      signal: controller.signal,
+      stealthMode: config.stealthMode
+    });
     const responseHeaders = {};
     response.headers.forEach((value, key) => {
       responseHeaders[key] = value;
@@ -1648,6 +1758,7 @@ async function handleApiV1Route(req, res, rawTarget) {
   } finally {
     req.removeListener('aborted', onAbort);
     res.removeListener('close', onAbort);
+    activeApiV1Requests--;
   }
 }
 
@@ -1677,7 +1788,8 @@ async function handleRequest(req, res) {
     (rawPathname.startsWith('/s=') && rawPathname.length > 3 && !rawPathname.slice(3).includes('/'))
   )) {
     const isDiagnostics = rawPathname === '/diagnostics.html';
-    const stealthProtected = config.stealthMode && isDiagnostics;
+    const isSearchShortcut = rawPathname.startsWith('/s=');
+    const stealthProtected = config.stealthMode && (isDiagnostics || isSearchShortcut);
     if (stealthProtected && !(await hasValidSession(req))) {
       sendNotFound(req, res, { 'Cache-Control': 'no-store' });
       return;
@@ -1870,6 +1982,10 @@ server.on('connect', (_req, socket) => {
   socket.end('HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD, POST, OPTIONS\r\nConnection: close\r\n\r\n');
 });
 
+server.requestTimeout = 30_000;
+server.headersTimeout = 10_000;
+server.keepAliveTimeout = 5_000;
+
 let shuttingDown = false;
 function gracefulShutdown(signal) {
   if (shuttingDown) return;
@@ -1896,6 +2012,9 @@ server.listen(config.port, config.host, () => {
   console.log(`服务器运行在 http://${config.host}:${listeningPort}`);
   if (canonicalHash) {
     console.log('用户登录密码已设置');
+    if (!config.sessionSecret) {
+      console.warn('警告: 已启用密码保护但未设置 SESSION_SECRET，建议配置至少 32 位随机 SESSION_SECRET 以增强会话签名安全性');
+    }
   } else {
     console.log('警告: 未设置 PASSWORD 或 PASSWORD_HASH 环境变量，用户将被要求设置密码');
   }

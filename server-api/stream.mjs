@@ -2,7 +2,34 @@
 import { HlsAdFilter } from './shared.mjs';
 
 const TIMEOUT = 4000;
+const ALLOWED_URI_PROTOCOLS = new Set(['http:', 'https:']);
 const isUri = line => line && !line.startsWith('#');
+
+function hasDisallowedScheme(uri) {
+  const cleaned = String(uri || '').replace(/[\u0000-\u0020]+/g, '');
+  const match = /^([a-z][a-z0-9+.-]*):/i.exec(cleaned);
+  if (!match) return false;
+  return !ALLOWED_URI_PROTOCOLS.has(`${match[1].toLowerCase()}:`);
+}
+
+function resolveHttpUrl(uri, baseUrl) {
+  if (hasDisallowedScheme(uri)) {
+    return { href: null, disallowed: true };
+  }
+  try {
+    const parsed = new URL(uri, baseUrl);
+    if (!ALLOWED_URI_PROTOCOLS.has(parsed.protocol)) {
+      return { href: null, disallowed: true };
+    }
+    return { href: parsed.href, disallowed: false };
+  } catch {
+    return { href: null, disallowed: false };
+  }
+}
+
+function tryResolveUrl(uri, baseUrl) {
+  return resolveHttpUrl(uri, baseUrl).href;
+}
 
 function variantsOf(body, baseUrl) {
   const lines = body.split(/\r?\n/).map(line => line.trim());
@@ -11,12 +38,8 @@ function variantsOf(body, baseUrl) {
     if (!line.startsWith('#EXT-X-STREAM-INF')) return;
     const uri = lines.slice(i + 1).find(isUri);
     if (!uri) return;
-    let url;
-    try {
-      url = new URL(uri, baseUrl).href;
-    } catch {
-      return;
-    }
+    const url = tryResolveUrl(uri, baseUrl);
+    if (!url) return;
     variants.push({
       url,
       height: Number(/RESOLUTION=\d+x(\d+)/i.exec(line)?.[1]) || null,
@@ -33,25 +56,41 @@ export function pickVariant(variants, maxHeight) {
   return best.find(variant => !variant.height || variant.height <= maxHeight) || best.at(-1);
 }
 
-function tryResolveUrl(uri, baseUrl) {
-  try {
-    return new URL(uri, baseUrl).href;
-  } catch {
-    return null;
-  }
-}
-
 export function absolutize(body, baseUrl) {
-  return body.split(/\r?\n/).map(raw => {
+  const output = [];
+  for (const raw of body.split(/\r?\n/)) {
     const line = raw.trim();
-    if (!line) return line;
-    if (isUri(line)) return tryResolveUrl(line, baseUrl) ?? line;
-    return line.replace(/URI="([^"]+)"/gi, (all, uri) => {
-      if (/^data:/i.test(uri.trim())) return all;
-      const resolved = tryResolveUrl(uri, baseUrl);
-      return resolved ? `URI="${resolved}"` : all;
+    if (!line) {
+      output.push(line);
+      continue;
+    }
+    if (isUri(line)) {
+      const resolved = resolveHttpUrl(line, baseUrl);
+      if (resolved.disallowed) {
+        while (output.length && /^#(?:EXTINF|EXT-X-BYTERANGE|EXT-X-STREAM-INF)\b/i.test(output[output.length - 1])) {
+          output.pop();
+        }
+        continue;
+      }
+      output.push(resolved.href ?? line);
+      continue;
+    }
+    let dropLine = false;
+    const rewritten = line.replace(/URI="([^"]+)"/gi, (all, uri) => {
+      const compact = uri.replace(/[\u0000-\u0020]+/g, '');
+      if (/^data:/i.test(compact)) return all;
+      const resolved = resolveHttpUrl(uri, baseUrl);
+      if (resolved.disallowed) {
+        dropLine = true;
+        return '';
+      }
+      return resolved.href ? `URI="${resolved.href}"` : all;
     });
-  }).join('\n');
+    if (!dropLine) {
+      output.push(rewritten);
+    }
+  }
+  return output.join('\n');
 }
 
 export async function loadPlaylist(url, maxHeight, fetchText, signal) {
@@ -74,7 +113,8 @@ export async function loadPlaylist(url, maxHeight, fetchText, signal) {
     current = await get(variant.url);
   }
   const filtered = HlsAdFilter.filterPlaylist(current.body, current.url);
-  const seconds = [...filtered.content.matchAll(/#EXTINF:([\d.]+)/g)].reduce((sum, match) => sum + Number(match[1]), 0);
+  const content = absolutize(filtered.content, current.url);
+  const seconds = [...content.matchAll(/#EXTINF:([\d.]+)/g)].reduce((sum, match) => sum + Number(match[1]), 0);
   if (!(seconds > 0)) throw new Error('播放列表里没有视频');
-  return { content: absolutize(filtered.content, current.url), height, seconds: Math.round(seconds), adSeconds: Math.round(filtered.removedSeconds) };
+  return { content, height, seconds: Math.round(seconds), adSeconds: Math.round(filtered.removedSeconds) };
 }

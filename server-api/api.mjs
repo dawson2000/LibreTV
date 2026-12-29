@@ -470,38 +470,56 @@ async function digest(value) {
   return new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)));
 }
 
-async function authorize(request, url, apiKey) {
+async function authorize(request, url, apiKey, stealthMode = false) {
   if (apiKey.length < MIN_KEY_LENGTH) {
     throw new ApiError(503, 'api_disabled', 'API 没有开启', `在服务器上把环境变量 API_KEY 设为至少 ${MIN_KEY_LENGTH} 位的随机字符串`);
   }
   // 网址会留在日志和历史记录里：key 出现在网址里就拒绝，即使请求头也是对的
   for (const [name, value] of url.searchParams) {
     if (KEY_PARAMS.test(name) || name.includes(apiKey) || value.includes(apiKey)) {
+      if (stealthMode) {
+        throw new ApiError(401, 'unauthorized', 'Unauthorized');
+      }
       throw new ApiError(401, 'key_in_url', 'key 不能写在网址里', '放进请求头：Authorization: Bearer <key>。写进过网址的 key 建议更换');
     }
   }
   const given = request.headers.get('x-api-key') || /^Bearer\s+(.+)$/i.exec(request.headers.get('authorization') || '')?.[1] || '';
   const [a, b] = await Promise.all([digest(given.trim()), digest(apiKey)]);
   if (a.reduce((diff, byte, i) => diff | (byte ^ b[i]), 0) !== 0) {
+    if (stealthMode) {
+      throw new ApiError(401, 'unauthorized', 'Unauthorized');
+    }
     throw new ApiError(401, 'unauthorized', given ? 'key 不正确' : '请求头里没有 key', '请求头加上 Authorization: Bearer <key>（或 X-API-Key: <key>）');
   }
 }
 
-export async function handleApi(request, { apiKey = '', fetchText, signal } = {}) {
+export async function handleApi(request, { apiKey = '', fetchText, signal, stealthMode = false } = {}) {
   const reqSignal = signal ?? request.signal;
   const trimmedKey = String(apiKey).trim();
+  if (stealthMode && trimmedKey.length < MIN_KEY_LENGTH) {
+    return new Response('Not Found', {
+      status: 404,
+      headers: {
+        'content-type': 'text/plain; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff'
+      }
+    });
+  }
   let response;
   try {
     const url = new URL(request.url);
-    await authorize(request, url, trimmedKey);
-    if (request.method !== 'GET') throw new ApiError(405, 'method_not_allowed', 'API 只读，只接受 GET');
+    await authorize(request, url, trimmedKey, stealthMode);
+    if (request.method !== 'GET') {
+      throw new ApiError(405, 'method_not_allowed', stealthMode ? 'Method Not Allowed' : 'API 只读，只接受 GET');
+    }
     const path = url.pathname.replace(/^\/api\/v1(?=\/|$)/, '').replace(/\/+$/, '') || '/';
     if (!Object.hasOwn(ROUTES, path)) throw new ApiError(404, 'unknown_endpoint', '没有这个接口', '接口清单见 /api/v1，用法见 /api/v1/guide');
     const result = await ROUTES[path].run(readParams(ROUTES[path], url.searchParams, trimmedKey), { fetchText, signal: reqSignal });
     response = result instanceof Response ? result : Response.json(result);
   } catch (error) {
     if (!(error instanceof ApiError) && !reqSignal?.aborted) console.error('点播 API 出错:', error);
-    const known = error instanceof ApiError ? error : new ApiError(500, 'internal_error', '服务器内部错误');
+    const known = error instanceof ApiError ? error : new ApiError(500, 'internal_error', stealthMode ? 'Internal Server Error' : '服务器内部错误');
     response = Response.json({ error: { code: known.code, message: known.message, ...(known.hint ? { hint: known.hint } : {}), ...known.extra } }, { status: known.status });
     if (known.status === 405) response.headers.set('allow', 'GET');
     if (known.status === 401) response.headers.set('www-authenticate', 'Bearer');

@@ -22,10 +22,10 @@ function bytesToHex(bytes) {
 
 function normalizeSessionSecret(sessionSecret) {
   if (typeof sessionSecret === 'string') {
-    return sessionSecret;
+    return sessionSecret.trim();
   }
   if (sessionSecret && typeof sessionSecret === 'object' && typeof sessionSecret.sessionSecret === 'string') {
-    return sessionSecret.sessionSecret;
+    return sessionSecret.sessionSecret.trim();
   }
   return '';
 }
