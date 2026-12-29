@@ -313,10 +313,18 @@ function initVersionCheck() {
             await window.waitForPasswordReady();
         }
         if (shouldSkipRemoteVersionCheck()) {
-            document.addEventListener('passwordVerified', addVersionInfoToFooter, { once: true });
-            document.addEventListener('authReady', event => {
-                if (event?.detail?.allowed) addVersionInfoToFooter();
-            }, { once: true });
+            const onVerified = () => {
+                document.removeEventListener('passwordVerified', onVerified);
+                document.removeEventListener('authReady', onAuthReady);
+                addVersionInfoToFooter();
+            };
+            const onAuthReady = event => {
+                if (event?.detail?.allowed) {
+                    onVerified();
+                }
+            };
+            document.addEventListener('passwordVerified', onVerified);
+            document.addEventListener('authReady', onAuthReady);
             return;
         }
         addVersionInfoToFooter();

@@ -81,10 +81,18 @@ document.addEventListener('DOMContentLoaded', () => {
             await window.waitForPasswordReady();
         }
         if (isOnboardingAuthBlocked()) {
-            document.addEventListener('passwordVerified', scheduleFirstRunGuide, { once: true });
-            document.addEventListener('authReady', event => {
-                if (event?.detail?.allowed) scheduleFirstRunGuide();
-            }, { once: true });
+            const onVerified = () => {
+                document.removeEventListener('passwordVerified', onVerified);
+                document.removeEventListener('authReady', onAuthReady);
+                scheduleFirstRunGuide();
+            };
+            const onAuthReady = event => {
+                if (event?.detail?.allowed) {
+                    onVerified();
+                }
+            };
+            document.addEventListener('passwordVerified', onVerified);
+            document.addEventListener('authReady', onAuthReady);
             return;
         }
         scheduleFirstRunGuide();

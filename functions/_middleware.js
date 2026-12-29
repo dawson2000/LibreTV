@@ -152,7 +152,7 @@ export async function onRequest(context) {
     nextRequest = new Request(request, { headers: reqHeaders });
   }
 
-  const response = await next(nextRequest);
+  const response = await (nextRequest !== request ? next(nextRequest) : next());
   const contentType = response.headers.get('content-type') || '';
   const mediaType = contentType.split(';', 1)[0].trim().toLowerCase();
 

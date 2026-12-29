@@ -609,7 +609,7 @@ function getSafeHistoryUrl(rawUrl) {
     }
     if (typeof rawUrl !== 'string') return '';
     const trimmed = rawUrl.trim();
-    if (!trimmed || trimmed.startsWith('//') || /[\u0000-\u001f\u007f]/.test(trimmed) || /^[\\/]\\/.test(trimmed)) {
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('\\') || /[\u0000-\u001f\u007f]/.test(trimmed) || /^[\\/]\\/.test(trimmed)) {
         return '';
     }
     if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^https?:\/\//i.test(trimmed)) {
@@ -790,7 +790,8 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
         const idForUrl = historyItem ? historyItem.vod_id : '';
 
 
-        if (parsedHistoryUrl.pathname === '/player.html' || parsedHistoryUrl.pathname === '/watch.html') {
+        const normalizedHistoryPath = parsedHistoryUrl.pathname.toLowerCase();
+        if (normalizedHistoryPath === '/player.html' || normalizedHistoryPath === '/watch.html') {
             // console.log('检测到嵌套播放链接，解析真实URL');
             try {
                 const nestedParams = parsedHistoryUrl.searchParams;

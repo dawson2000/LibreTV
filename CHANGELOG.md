@@ -2,6 +2,21 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.8.2 - 2026-12-29
+
+### 安全加固（Node 与 Cloudflare Pages）
+
+- **Cloudflare Pages 边缘防护**：`functions/_middleware.js` 跳过 `/proxy/*` 与 `/api/*`、按 Web 运行时白名单拦截非公开源码与路径穿越（`/server.mjs`、`package.json`、`android/`、`scripts/` 等返回 `404`）、按精确媒体类型判断 `text/html`（防止 `image/svg+xml; note=text/html` 覆写 `sandbox` CSP）、在 HTML 路由剥离 `If-None-Match`/`If-Modified-Since` 并输出 `no-store` 与基线安全头、修复 `isHttpsRequest` `||` 逻辑。
+- **代理响应头与流边界**：新增跨运行时 `server-api/proxy-headers.mjs`，Node `server.mjs` 与 CF `functions/proxy/[[path]].js` 统一剥离 `Strict-Transport-Security`/`WWW-Authenticate`/`NEL`/`Report-To`/`Reporting-Endpoints`/`Referrer-Policy`/`Permissions-Policy`/`Cross-Origin-*` 及 hop-by-hop 头并在写入上游头后重申本站安全头；CF `/proxy/*` 增加 2 MiB 流式文本/KV 限长（`413`）、跳过 `no-store`/`private` 写入 KV、收头即撤 15s 超时避免误杀长流、支持 `onRequestOptions`（`204`）、`HEAD` 透传与非 GET/HEAD/OPTIONS 返回 `405`；CF `/api/v1` 补齐 `isValidPublicUrl`、手动跳转校验与 `CORS_ORIGIN`/`OPTIONS`；CF `/api/auth` 对齐 `SESSION_SECRET.trim()` 与空体 `400`。
+- **Node 服务端与 SSRF/隐身模式**：修复 `server-api/node-fetch.mjs` 超限压缩流与取消挂起并增加 `Content-Length` 预检；`server-api/stream.mjs` 在分片与 `#EXT-X-KEY`/`#EXT-X-MAP` `URI` 中剔除 `file://`/`ftp://`/`gopher://` 等非 HTTP(S) 协议（保留 `URI="data:..."`）；`server-api/ssrf.mjs` 封禁 Teredo（`2001:0000::/32`）与 `192.88.99.0/24`、`allowProxychainsDns` 仅限非 IP 域名、`publicLookup` 校验 `BLOCKED_IP_PREFIXES`，双端统一剥离上游 URL 凭据与 `#hash`；`server.mjs` 拆分收头/流式空闲超时（背压暂停不误断）、配置 `headersTimeout`/`requestTimeout`/`keepAliveTimeout` 与 `/api/v1` 并发帽、`STEALTH_MODE=1` 隐藏 `/manifest.json`/`/service-worker.js`/`/cast|watch|offline.html`/`/s=*` 及未配置 `API_KEY` 的 `/api/v1`，并在缺少 `SESSION_SECRET` 时输出启动告警；`server-api/standalone.mjs` 增加 `CORS_ORIGIN`/`OPTIONS` 与 `CONNECT` 套接字错误保护。
+
+### 播放器、选源与网页端核心修复
+
+- **播放与下载稳定性**：`js/player.js` 切集不再误删目标集进度、`errorCount` 仅计启动阶段致命错误、网络错误改为指数退避并在 `401` 时隐藏 `#player-loading`、清理静音提示与旋转计时器并规范化跨源集名匹配；`js/player-download.js` 校验 Range `206` 与 `Content-Range`、`401`/`403`/`404` 停止重试且 `401` 触发 `handleAuthExpired`、强制校验 `#EXT-X-KEY`/`#EXT-X-MAP` `URI`、fMP4 强制保存 `.mp4` 并在无文件选择器时对直链 MP4 走浏览器直下；修复 `js/video-enhance.js`（WebGL 上下文丢失重建与 `texSubImage2D`）、`js/quick-play.js`、`js/danmaku.js`（芒果分片防毒化与 `HH:MM:SS` 解析）、`js/player-enhancements.js`（保留 `/proxy/` 前缀与 10 MiB 预加载上限）、`js/hls-ad-filter.js`（`locate` 解包 `/proxy/`）及 `js/mobile-fullscreen.js`（`touchcancel` 不误 seek）。
+- **源测速与自动运维**：`js/source-benchmark.js` 与 `js/source-autopilot.js` 增加断网守卫避免清零历史测速、通过共享锁串行化测速与自动巡检、`weeklySwaps` 尊重用户 `kept` 保留列表、决策前重读最新状态；`js/source-speed.js` 避免二次包 `/proxy/` 并嗅探 `#EXTM3U`；`js/source-health.js` 补全 `body.cancel()`、`401` 回调与存储异常兜底。
+- **网页端安全与体验**：`js/config-manager.js` 与 `js/ui.js` 新增 `sanitizeHistoryUrl` 严格过滤历史记录播放链接（阻断 `javascript:`/`data:`/`blob:`/`//` 注入），修复自定义源历史详情请求与 `401` 处理；`js/password.js` 登出清理敏感视图、区分网络错误重试按钮、保留密码原始空白并规范 `authReady` 时序；`js/version-check.js` 移出 `player.html` `<head>` 并在未登录/隐身模式下跳过 GitHub 远端检测；同步修复 `service-worker.js`（纯 `cacheFirst` + 核心预缓存 `addAll`）、`js/onboarding.js`、`js/app.js`、`js/douban.js`、`js/diagnostics.js`、`js/tv-mode.js` 并重新构建 `css/tailwind.css`。
+- 同步更新 `VERSION.txt`、`package.json`、`package-lock.json`、`js/config.js` 与 `service-worker.js` 至 `1.8.2` / `202612291544`，并新增 `test/v182-hardening.test.mjs` 回归测试。
+
 ## 1.8.1 - 2026-12-29
 
 ### Android

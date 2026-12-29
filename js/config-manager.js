@@ -32,7 +32,7 @@ const CONFIG_STORAGE_KEYS = [
 function sanitizeHistoryUrl(rawUrl) {
     if (typeof rawUrl !== 'string') return '';
     const trimmed = rawUrl.trim();
-    if (!trimmed || trimmed.startsWith('//') || /[\u0000-\u001f\u007f]/.test(trimmed) || /^[\\/]\\/.test(trimmed)) {
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('\\') || /[\u0000-\u001f\u007f]/.test(trimmed) || /^[\\/]\\/.test(trimmed)) {
         return '';
     }
     if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^https?:\/\//i.test(trimmed)) {
@@ -179,10 +179,12 @@ async function validateAndMigrateConfig(config) {
                         dropped += 1;
                     }
                 });
-                if (dropped > 0) {
-                    migrationMessages.push(`已过滤 ${dropped} 条无效的 viewingHistory 链接`);
-                }
-                if (sanitized.length > 0 || parsed.length === 0) {
+                if (parsed.length > 0 && sanitized.length === 0) {
+                    migrationMessages.push('已跳过格式不正确的 viewingHistory');
+                } else {
+                    if (dropped > 0) {
+                        migrationMessages.push(`已过滤 ${dropped} 条无效的 viewingHistory 链接`);
+                    }
                     data[key] = JSON.stringify(sanitized);
                 }
             } catch {

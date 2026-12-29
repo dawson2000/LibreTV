@@ -1,5 +1,5 @@
 import { handleApi } from '../../../server-api/api.mjs';
-import { isValidPublicUrl } from '../../../server-api/ssrf.mjs';
+import { isValidPublicUrl, stripUrlCredentialsAndHash } from '../../../server-api/ssrf.mjs';
 
 const MAX_BYTES = 12 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
@@ -76,7 +76,12 @@ async function readTextWithLimit(response, maxBytes) {
 async function fetchText(url, { timeout, accept = '*/*', referer, signal: outerSignal } = {}) {
   const { signal, cleanup } = combineSignal(timeout, outerSignal);
   try {
-    let currentUrl = String(url || '');
+    let currentUrl;
+    try {
+      currentUrl = stripUrlCredentialsAndHash(String(url || '')).href;
+    } catch {
+      throw new Error('禁止访问私有或本地网络地址');
+    }
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
       if (!isValidPublicUrl(currentUrl)) {
         throw new Error('禁止访问私有或本地网络地址');
@@ -101,7 +106,7 @@ async function fetchText(url, { timeout, accept = '*/*', referer, signal: outerS
         }
         let nextUrl;
         try {
-          nextUrl = new URL(location, currentUrl).toString();
+          nextUrl = stripUrlCredentialsAndHash(new URL(location, currentUrl)).href;
         } catch {
           throw new Error('无效的重定向地址');
         }

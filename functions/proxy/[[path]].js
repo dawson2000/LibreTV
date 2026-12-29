@@ -6,7 +6,7 @@ import {
     sha256Hex,
     verifySessionToken
 } from '../../server-api/auth.mjs';
-import { isValidPublicUrl } from '../../server-api/ssrf.mjs';
+import { isValidPublicUrl, stripUrlCredentialsAndHash } from '../../server-api/ssrf.mjs';
 
 // --- 配置 (从 Cloudflare 环境变量读取) ---
 // CACHE_TTL (例如 86400，最小值 60)
@@ -63,6 +63,7 @@ const DROPPED_HEADERS = [
     'cross-origin-resource-policy',
     'upgrade',
     'te',
+    'trailer',
     'trailers',
     'proxy-authenticate',
     'proxy-authorization',
@@ -378,7 +379,7 @@ export async function onRequest(context) {
                     return null;
                 }
             }
-            return decodedUrl;
+            return stripUrlCredentialsAndHash(decodedUrl).href;
         } catch (e) {
             logDebug(`解码目标URL时出错: ${encodedUrl} - ${e.message}`);
             return null;
@@ -467,7 +468,14 @@ export async function onRequest(context) {
     }
 
     async function safeFetch(initialUrl, headers, method = 'GET') {
-        let currentUrl = initialUrl;
+        let currentUrl;
+        try {
+            currentUrl = stripUrlCredentialsAndHash(initialUrl).href;
+        } catch {
+            const err = new Error('无效的目标 URL');
+            err.status = 400;
+            throw err;
+        }
         for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
             if (isBlockedTargetUrl(currentUrl)) {
                 const err = new Error('禁止访问私有或本地网络地址');
@@ -503,7 +511,7 @@ export async function onRequest(context) {
                 }
                 let nextUrl;
                 try {
-                    nextUrl = new URL(location, currentUrl).toString();
+                    nextUrl = stripUrlCredentialsAndHash(new URL(location, currentUrl)).href;
                 } catch {
                     await response.body?.cancel().catch(() => {});
                     const err = new Error('无效的重定向地址');

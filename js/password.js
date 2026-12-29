@@ -157,7 +157,7 @@ function ensurePasswordProtection() {
 /**
  * 通过后端会话接口验证密码（不保存密码或哈希）
  */
-async function verifyPassword(password) {
+async function verifyPassword(password, { emitEvent = true } = {}) {
     try {
         const response = await fetch('/api/auth/login', {
             method: 'POST',
@@ -170,7 +170,7 @@ async function verifyPassword(password) {
         if (response.ok) {
             authStatusCheckFailed = false;
             markSessionVerified();
-            emitAuthReady();
+            if (emitEvent) emitAuthReady();
             return true;
         }
         clearSessionVerified();
@@ -422,8 +422,9 @@ function hidePasswordError() {
 async function handlePasswordSubmit() {
     const passwordInput = document.getElementById('passwordInput');
     const password = passwordInput ? passwordInput.value : '';
-    if (await verifyPassword(password)) {
+    if (await verifyPassword(password, { emitEvent: false })) {
         hidePasswordModal();
+        emitAuthReady();
         document.dispatchEvent(new CustomEvent('passwordVerified'));
     } else {
         showPasswordError();
