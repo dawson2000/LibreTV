@@ -231,7 +231,9 @@ document.addEventListener('DOMContentLoaded', function () {
 
 // 监听密码验证成功事件
 document.addEventListener('passwordVerified', () => {
-    document.getElementById('player-loading').style.display = 'block';
+    if (pageInitialized) return;
+    const loadingEl = document.getElementById('player-loading');
+    if (loadingEl) loadingEl.style.display = 'block';
 
     initializePageContent();
 });
@@ -2142,16 +2144,19 @@ async function initializePageContent() {
 
     // 设置自动连播开关状态
     autoplayEnabled = localStorage.getItem('autoplayEnabled') !== 'false'; // 默认为true
-    document.getElementById('autoplayToggle').checked = autoplayEnabled;
+    const autoplayToggle = document.getElementById('autoplayToggle');
+    if (autoplayToggle) autoplayToggle.checked = autoplayEnabled;
 
     // 获取广告过滤设置
     adFilteringEnabled = localStorage.getItem(PLAYER_CONFIG.adFilteringStorage) !== 'false'; // 默认为true
 
-    // 监听自动连播开关变化
-    document.getElementById('autoplayToggle').addEventListener('change', function (e) {
-        autoplayEnabled = e.target.checked;
-        localStorage.setItem('autoplayEnabled', autoplayEnabled);
-    });
+    // 监听自动连播开关变化（使用 onchange 避免重试初始化时重复绑定）
+    if (autoplayToggle) {
+        autoplayToggle.onchange = function (e) {
+            autoplayEnabled = e.target.checked;
+            localStorage.setItem('autoplayEnabled', autoplayEnabled);
+        };
+    }
 
     // A shared localStorage episode list can belong to another browser tab.
     // Accept only the list for this tab and exact source/video/URL.
@@ -2173,6 +2178,8 @@ async function initializePageContent() {
                 const params = getDetailApiParamsForSource(sourceCode);
                 const response = await fetch(`/api/detail?id=${encodeURIComponent(videoId)}${params}`, {signal:AbortSignal.timeout(6500)});
                 if (response.status === 401) {
+                    const loadingEl = document.getElementById('player-loading');
+                    if (loadingEl) loadingEl.style.display = 'none';
                     window.handleAuthExpired?.();
                     pageInitialized = false;
                     return;
