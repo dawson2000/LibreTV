@@ -11,8 +11,14 @@ function variantsOf(body, baseUrl) {
     if (!line.startsWith('#EXT-X-STREAM-INF')) return;
     const uri = lines.slice(i + 1).find(isUri);
     if (!uri) return;
+    let url;
+    try {
+      url = new URL(uri, baseUrl).href;
+    } catch {
+      return;
+    }
     variants.push({
-      url: new URL(uri, baseUrl).href,
+      url,
       height: Number(/RESOLUTION=\d+x(\d+)/i.exec(line)?.[1]) || null,
       bandwidth: Number(/[:,]BANDWIDTH=(\d+)/i.exec(line)?.[1]) || 0
     });
@@ -27,12 +33,24 @@ export function pickVariant(variants, maxHeight) {
   return best.find(variant => !variant.height || variant.height <= maxHeight) || best.at(-1);
 }
 
+function tryResolveUrl(uri, baseUrl) {
+  try {
+    return new URL(uri, baseUrl).href;
+  } catch {
+    return null;
+  }
+}
+
 export function absolutize(body, baseUrl) {
   return body.split(/\r?\n/).map(raw => {
     const line = raw.trim();
     if (!line) return line;
-    if (isUri(line)) return new URL(line, baseUrl).href;
-    return line.replace(/URI="([^"]+)"/g, (all, uri) => /^data:/i.test(uri) ? all : `URI="${new URL(uri, baseUrl).href}"`);
+    if (isUri(line)) return tryResolveUrl(line, baseUrl) ?? line;
+    return line.replace(/URI="([^"]+)"/gi, (all, uri) => {
+      if (/^data:/i.test(uri.trim())) return all;
+      const resolved = tryResolveUrl(uri, baseUrl);
+      return resolved ? `URI="${resolved}"` : all;
+    });
   }).join('\n');
 }
 

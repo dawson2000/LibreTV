@@ -15,7 +15,7 @@ export const FALLBACK_SOURCES = (() => {
   });
 })();
 
-// 实际使用的资源站：独立部署时换成探测到的那些（见 probeSources）
+// 实际使用的资源站：独立部署时换成探测到的那些（见 probeSourceTiers）
 let sources = { first: DEFAULT_SOURCES, then: FALLBACK_SOURCES };
 export const useSources = (first, then = []) => { sources = { first, then }; };
 
@@ -23,6 +23,7 @@ const SOURCE_TIMEOUT = 6000;
 const GRACE = 1500; // 已经有源找到完全同名的片后，最多再等其他源这么久
 const CACHE_TTL = 5 * 60 * 1000;
 const CACHE_LIMIT = 60;
+const CACHE_MAX_BYTES = 16 * 1024 * 1024;
 // 与网页的成人内容过滤一致（js/app.js 的 YELLOW_* 关键词，有测试保证同步）
 export const BLOCKED_CATEGORIES = [
     '伦理', '福利', '里番', '写真', '情色', '成人', '色情', '同性', '国产传媒', '网红主播', '美女主播',
@@ -101,31 +102,151 @@ const blocked = item => {
 };
 const notFeature = item => /解说|预告|花絮/.test(item.type_name || '');
 
-const cache = new Map();
-export const clearCache = () => cache.clear();
+function buildByteLimitedCache({ maxEntries, maxBytes, ttlMs }) {
+  const entries = new Map();
+  let totalBytes = 0;
+
+  const remove = key => {
+    const entry = entries.get(key);
+    if (!entry) return;
+    entries.delete(key);
+    totalBytes = Math.max(0, totalBytes - entry.bytes);
+  };
+
+  const pruneExpired = now => {
+    for (const [key, entry] of entries) {
+      if (entry.expires <= now) remove(key);
+    }
+  };
+
+  return {
+    get(key) {
+      const entry = entries.get(key);
+      if (!entry) return null;
+      if (entry.expires <= Date.now()) {
+        remove(key);
+        return null;
+      }
+      entries.delete(key);
+      entries.set(key, entry);
+      return entry.value;
+    },
+    set(key, value, bytes) {
+      if (!Number.isFinite(bytes) || bytes < 0 || bytes > maxBytes) return;
+      const now = Date.now();
+      pruneExpired(now);
+      remove(key);
+      while (entries.size >= maxEntries || (entries.size > 0 && totalBytes + bytes > maxBytes)) {
+        remove(entries.keys().next().value);
+      }
+      if (totalBytes + bytes > maxBytes) return;
+      entries.set(key, { value, bytes, expires: now + ttlMs });
+      totalBytes += bytes;
+    },
+    clear() {
+      entries.clear();
+      totalBytes = 0;
+    }
+  };
+}
+
+const cache = buildByteLimitedCache({ maxEntries: CACHE_LIMIT, maxBytes: CACHE_MAX_BYTES, ttlMs: CACHE_TTL });
+let inFlightByFetcher = new WeakMap();
+export const clearCache = () => {
+  cache.clear();
+  inFlightByFetcher = new WeakMap();
+};
+
+function getInFlightMap(fetchText) {
+  let map = inFlightByFetcher.get(fetchText);
+  if (!map) {
+    map = new Map();
+    inFlightByFetcher.set(fetchText, map);
+  }
+  return map;
+}
+
+function awaitWithSignal(entry, url, inFlight, signal) {
+  entry.waiters++;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    entry.waiters--;
+    if (entry.waiters <= 0 && !entry.settled) {
+      entry.controller.abort();
+      if (inFlight.get(url) === entry) inFlight.delete(url);
+    }
+  };
+  if (!signal) {
+    return entry.promise.finally(release);
+  }
+  if (signal.aborted) {
+    release();
+    return Promise.reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      release();
+      reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    entry.promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort);
+        release();
+        resolve(value);
+      },
+      err => {
+        signal.removeEventListener('abort', onAbort);
+        release();
+        reject(err);
+      }
+    );
+  });
+}
 
 async function querySource(source, params, fetchText, signal) {
   const url = `${SITES[source].api}?${new URLSearchParams({ ac: 'videolist', ...params })}`;
   const hit = cache.get(url);
-  if (hit && hit.expires > Date.now()) return hit.list;
-  const { body } = await fetchText(url, { timeout: SOURCE_TIMEOUT, accept: 'application/json', ...(signal ? { signal } : {}) });
-  const data = JSON.parse(body);
-  if (!Array.isArray(data?.list)) throw new Error('资源站返回的数据格式无效');
-  const list = data.list.filter(item => item?.vod_id && !blocked(item)).map(item => ({ ...item, source }));
-  cache.delete(url);
-  if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value);
-  cache.set(url, { list, expires: Date.now() + CACHE_TTL });
-  return list;
+  if (hit) return hit;
+
+  const inFlight = getInFlightMap(fetchText);
+  let entry = inFlight.get(url);
+  if (!entry) {
+    const controller = new AbortController();
+    entry = { controller, waiters: 0, settled: false, promise: null };
+    entry.promise = (async () => {
+      const { body } = await fetchText(url, { timeout: SOURCE_TIMEOUT, accept: 'application/json', signal: controller.signal });
+      const data = JSON.parse(body);
+      if (!Array.isArray(data?.list)) throw new Error('资源站返回的数据格式无效');
+      const list = data.list.filter(item => item?.vod_id && !blocked(item)).map(item => ({ ...item, source }));
+      // 不缓存空结果 []，避免上游瞬时抖动把「暂无结果」缓存 5 分钟
+      if (list.length > 0) {
+        const estimatedBytes = typeof body === 'string' ? body.length * 2 : 0;
+        cache.set(url, list, estimatedBytes);
+      }
+      return list;
+    })().finally(() => {
+      entry.settled = true;
+      if (inFlight.get(url) === entry) inFlight.delete(url);
+    });
+    // 若所有等待者提前取消，仍需吞掉共享 Promise 随后可能触发的 rejection，避免 Node 报 unhandledRejection
+    entry.promise.catch(() => {});
+    inFlight.set(url, entry);
+  }
+  return awaitWithSignal(entry, url, inFlight, signal);
 }
 
 // 哪些资源站能连上，取决于服务器在哪里。按实测耗时从快到慢排，
 // 每一家先放最快的一个进 first，同一家的其余镜像放进 then 当备用线路。
-export async function probeSourceTiers(fetchText) {
+export async function probeSourceTiers(fetchText, signal) {
   const usable = [];
   await Promise.all(Object.keys(SITES).map(async source => {
+    if (signal?.aborted) return;
     const started = performance.now();
     try {
-      if ((await querySource(source, { wd: '庆余年' }, fetchText)).length) {
+      if ((await querySource(source, { wd: '庆余年' }, fetchText, signal)).length) {
         usable.push({ source, ms: performance.now() - started });
       }
     } catch { /* 连不上就不用 */ }
@@ -146,23 +267,23 @@ export async function probeSourceTiers(fetchText) {
   return { first, then };
 }
 
-export async function probeSources(fetchText) {
-  const { first, then } = await probeSourceTiers(fetchText);
-  return [...first, ...then];
-}
-
-export async function getItem(id, fetchText) {
+export async function getItem(id, fetchText, signal) {
   const { source, vodId } = parseId(id);
-  const list = await querySource(source, { ids: vodId }, fetchText);
+  const list = await querySource(source, { ids: vodId }, fetchText, signal);
   return list.find(item => String(item.vod_id) === vodId) || null;
 }
 
 // 去掉「第X季」再搜：资源站的写法是「庆余年第二季」还是「庆余年 第二季」不一定
 const searchTerm = title => String(title).normalize('NFKC').replace(/\s*第\s*[\d零一二三四五六七八九十]+\s*[季部].*$/, '').trim() || String(title).trim();
 
-async function queryAll(codes, title, fetchText) {
+async function queryAll(codes, title, fetchText, outerSignal) {
   const wanted = normalizeTitle(title);
   const controller = new AbortController();
+  const onOuterAbort = () => controller.abort(outerSignal.reason);
+  if (outerSignal) {
+    if (outerSignal.aborted) onOuterAbort();
+    else outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+  }
   const items = [];
   let failed = 0;
   let finish;
@@ -172,7 +293,7 @@ async function queryAll(codes, title, fetchText) {
     try {
       const list = (await querySource(source, { wd: searchTerm(title) }, fetchText, controller.signal)).filter(item => !notFeature(item));
       if (!controller.signal.aborted) items.push(...list);
-      if (!timer && list.some(item => normalizeTitle(item.vod_name) === wanted)) {
+      if (!timer && !controller.signal.aborted && list.some(item => normalizeTitle(item.vod_name) === wanted)) {
         timer = setTimeout(() => {
           controller.abort();
           finish();
@@ -187,26 +308,28 @@ async function queryAll(codes, title, fetchText) {
   } finally {
     clearTimeout(timer);
     controller.abort();
+    outerSignal?.removeEventListener('abort', onOuterAbort);
   }
   return { items: [...items], failed };
 }
 
 // 返回合并后的片目。所有源都连不上时抛错，和「没有这部片」区分开
-export async function searchTitles(title, fetchText) {
+export async function searchTitles(title, fetchText, signal) {
+  const snapshot = { first: [...sources.first], then: [...sources.then] };
   const relevant = items => {
     const query = normalizeTitle(title);
     return items.filter(item => [item.vod_name, item.vod_sub].some(name => normalizeTitle(name).includes(query)));
   };
-  let { items, failed } = await queryAll(sources.first, title, fetchText);
+  let { items, failed } = await queryAll(snapshot.first, title, fetchText, signal);
   let found = relevant(items);
-  if (!found.length) {
-    const more = await queryAll(sources.then, title, fetchText);
+  if (!found.length && !signal?.aborted) {
+    const more = await queryAll(snapshot.then, title, fetchText, signal);
     found = relevant(more.items);
-    if (!found.length && failed + more.failed === sources.first.length + sources.then.length) {
+    if (!found.length && failed + more.failed === snapshot.first.length + snapshot.then.length) {
       throw Object.assign(new Error('所有资源站都没有响应'), { code: 'upstream_unavailable' });
     }
   }
-  return SearchFilter.apply(groupItems(found), title).map(entry => entry.group);
+  return SearchFilter.apply(groupItems(found, snapshot), title).map(entry => entry.group);
 }
 
 const kindFamily = item => {
@@ -222,9 +345,9 @@ function sameTitle(a, b) {
   return !kinds[0] || !kinds[1] || kinds[0] === kinds[1];
 }
 
-export function groupItems(items) {
+export function groupItems(items, sourceOrder = sources) {
   const groups = [];
-  const all = [...sources.first, ...sources.then];
+  const all = [...sourceOrder.first, ...sourceOrder.then];
   const rank = item => { const i = all.indexOf(item.source); return i < 0 ? all.length : i; };
   // 信息全的排前面做代表，避免缺年份的条目把两部不同的片粘在一起
   const score = item => (SearchFilter.yearOf(item) ? 0 : 2) + (kindFamily(item) ? 0 : 1);
