@@ -10,13 +10,20 @@
 
     const referrer = document.referrer;
     const explicitReturn = (currentParams.get('returnUrl') || '').trim() || (currentParams.get('back') || '').trim();
+    // 统一规范化为 returnUrl，避免向下游透传冗余或未校验的 back 参数
+    playerUrlObj.searchParams.delete('back');
 
     // 确定返回URL优先级：1. 指定的returnUrl/back参数 2. referrer 3. 首页
     let returnUrl = '';
     if (explicitReturn) {
-        try {
-            returnUrl = decodeURIComponent(explicitReturn);
-        } catch {
+        // URLSearchParams.get() 已解码一次，仅对双编码前缀做兼容解码（与 player.js 一致）
+        if (/^(https?%3A|%2F)/i.test(explicitReturn)) {
+            try {
+                returnUrl = decodeURIComponent(explicitReturn);
+            } catch {
+                returnUrl = '/';
+            }
+        } else {
             returnUrl = explicitReturn;
         }
     } else if (referrer && referrer.trim() !== '') {

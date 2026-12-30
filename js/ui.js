@@ -143,11 +143,14 @@ function toggleSettings(e) {
     openSettingsPanel();
 }
 
-// 改进的Toast显示函数 - 支持队列显示多个Toast
+// 改进的Toast显示函数 - 支持去重与限长队列
 const toastQueue = [];
+const MAX_TOAST_QUEUE = 3;
 let isShowingToast = false;
+let activeToastMessage = null;
 
 function showToast(message, type = 'error') {
+    const text = String(message ?? '');
     // 首先确保toast元素存在
     let toast = document.getElementById('toast');
     let toastMessage = document.getElementById('toastMessage');
@@ -165,8 +168,18 @@ function showToast(message, type = 'error') {
         document.body.appendChild(toast);
     }
 
+    // 按文案去重（正在显示或已在队列中则忽略）
+    if ((isShowingToast && activeToastMessage === text) || toastQueue.some(item => item.message === text)) {
+        return;
+    }
+
+    // 超限时丢弃最旧的积压提示，保留最新内容
+    while (toastQueue.length >= MAX_TOAST_QUEUE) {
+        toastQueue.shift();
+    }
+
     // 将新的toast添加到队列
-    toastQueue.push({ message, type });
+    toastQueue.push({ message: text, type });
 
     // 如果当前没有显示中的toast，则开始显示
     if (!isShowingToast) {
@@ -177,14 +190,21 @@ function showToast(message, type = 'error') {
 function showNextToast() {
     if (toastQueue.length === 0) {
         isShowingToast = false;
+        activeToastMessage = null;
         return;
     }
 
     isShowingToast = true;
     const { message, type } = toastQueue.shift();
+    activeToastMessage = message;
 
     const toast = document.getElementById('toast');
     const toastMessage = document.getElementById('toastMessage');
+    if (!toast || !toastMessage) {
+        isShowingToast = false;
+        activeToastMessage = null;
+        return;
+    }
 
     const bgColors = {
         'error': 'bg-red-500',
@@ -717,35 +737,24 @@ function deleteHistoryItem(encodedUrl) {
     }
 }
 
-// 校验历史记录播放链接：复用 config-manager.js 的 sanitizeHistoryUrl，并在未加载该脚本的页面提供等价兜底
+// 校验历史记录播放链接：优先复用 config-manager.js 的 sanitizeHistoryUrl；未加载该脚本的页面使用精简回退
 function getSafeHistoryUrl(rawUrl) {
     if (typeof window !== 'undefined' && typeof window.sanitizeHistoryUrl === 'function') {
         return window.sanitizeHistoryUrl(rawUrl);
     }
-    if (typeof rawUrl !== 'string') return '';
-    const trimmed = rawUrl.trim();
-    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('\\') || /[\u0000-\u001f\u007f]/.test(trimmed) || /^[\\/]\\/.test(trimmed)) {
-        return '';
-    }
-    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^https?:\/\//i.test(trimmed)) {
-        return '';
-    }
+    const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+    if (!trimmed || /^[\\/]{2}|^\\|^\/\\|[\u0000-\u001f\u007f]/.test(trimmed)) return '';
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^https?:\/\//i.test(trimmed)) return '';
     const isAbsolute = /^https?:\/\//i.test(trimmed);
-    const hasWindowOrigin = typeof window !== 'undefined' && window.location && /^https?:\/\//i.test(window.location.origin);
-    if (isAbsolute && !hasWindowOrigin) {
-        return '';
-    }
-    const baseOrigin = hasWindowOrigin ? window.location.origin : 'http://localhost';
+    const origin = typeof window !== 'undefined' && /^https?:\/\//i.test(window.location?.origin || '') ? window.location.origin : '';
+    if (isAbsolute && !origin) return '';
     try {
-        const parsed = new URL(trimmed, baseOrigin);
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
-        if (parsed.origin !== baseOrigin || parsed.username || parsed.password) return '';
+        const base = origin || 'http://localhost';
+        const parsed = new URL(trimmed, base);
+        if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin !== base || parsed.username || parsed.password) return '';
         if (!/^\/(?:player|watch)\.html$/i.test(parsed.pathname)) return '';
-        if (isAbsolute) {
-            return `${parsed.origin}${parsed.pathname}${parsed.search}${parsed.hash}`;
-        }
-        const pathPart = trimmed.startsWith('/') ? parsed.pathname : parsed.pathname.slice(1);
-        return `${pathPart}${parsed.search}${parsed.hash}`;
+        const path = isAbsolute ? `${parsed.origin}${parsed.pathname}` : (trimmed.startsWith('/') ? parsed.pathname : parsed.pathname.slice(1));
+        return `${path}${parsed.search}${parsed.hash}`;
     } catch {
         return '';
     }
@@ -983,9 +992,8 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
         window.location.assign(safeDestination);
     } catch (e) {
         if (seq !== playFromHistorySeq) return;
-        // console.error('从历史记录播放失败:', e);
-        const simpleUrl = `player.html?url=${encodeURIComponent(safeHistoryUrl)}&title=${encodeURIComponent(title)}&index=${episodeIndex}`;
-        showVideoPlayer(simpleUrl);
+        console.error('从历史记录播放失败:', e);
+        showToast('打开播放页失败，请重试', 'error');
     } finally {
         if (playFromHistoryController === controller) {
             playFromHistoryController = null;
@@ -1241,10 +1249,10 @@ function showImportBox(fun) {
                         </svg>
                     </div>
                     <div class="grid gap-2">
-                        <h4 class="text-center text-white-900 text-sm font-medium leading-snug">将配置文件拖到此处，或手动选择文件</h4>
+                        <h4 class="text-center text-white text-sm font-medium leading-snug">将配置文件拖到此处，或手动选择文件</h4>
                     <div class="flex items-center justify-center gap-2">
                         <label>
-                            <input type="file" id="ChooseFile" hidden />
+                            <input type="file" id="ChooseFile" accept=".json,application/json" hidden />
                             <div class="flex w-28 h-9 px-2 flex-col bg-pink-600 rounded-full shadow text-white text-xs font-semibold leading-4 items-center justify-center cursor-pointer focus:outline-none">选择文件</div>
                         </label>
                         <button onclick="importConfigFromUrl()" class="flex w-28 h-9 px-2 flex-col bg-blue-600 rounded-full shadow text-white text-xs font-semibold leading-4 items-center justify-center cursor-pointer focus:outline-none">从URL导入</button>
@@ -1257,21 +1265,35 @@ function showImportBox(fun) {
     // 添加模态框到页面
     document.body.appendChild(modal);
 
+    const removeModal = () => {
+        if (modal.parentNode) modal.parentNode.removeChild(modal);
+    };
+
     // 添加事件监听器 - 关闭按钮
-    document.getElementById('closeBoxModal').addEventListener('click', function () {
-        document.body.removeChild(modal);
-    });
+    document.getElementById('closeBoxModal').addEventListener('click', removeModal);
 
     // 添加事件监听器 - 点击模态框外部关闭
     modal.addEventListener('click', function (e) {
         if (e.target === modal) {
-            document.body.removeChild(modal);
+            removeModal();
         }
     });
 
     // 添加事件监听器 - 拖拽文件
     const dropZone = document.getElementById('dropZone');
     const fileInput = document.getElementById('ChooseFile');
+
+    const handleFile = async (file) => {
+        if (!file) return;
+        try {
+            const ok = await fun(file);
+            if (ok === true) {
+                removeModal();
+            }
+        } catch (err) {
+            console.error('导入文件处理失败:', err);
+        }
+    };
 
     dropZone.addEventListener('dragover', (e) => {
         e.preventDefault();
@@ -1284,10 +1306,16 @@ function showImportBox(fun) {
 
     dropZone.addEventListener('drop', (e) => {
         e.preventDefault();
-        fun(e.dataTransfer.files[0]);
+        dropZone.classList.remove('border-blue-500');
+        const file = e.dataTransfer?.files?.[0];
+        if (!file) return;
+        void handleFile(file);
     });
 
-    fileInput.addEventListener('change', (e) => {
-        fun(fileInput.files[0]);
+    fileInput.addEventListener('change', () => {
+        const file = fileInput.files?.[0];
+        fileInput.value = '';
+        if (!file) return;
+        void handleFile(file);
     });
 }

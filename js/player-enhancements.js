@@ -13,6 +13,9 @@
     }
 
     function parseProxyUrl(url) {
+        if (typeof window !== 'undefined' && typeof window.SourceUtils?.parseProxyUrl === 'function') {
+            return window.SourceUtils.parseProxyUrl(url);
+        }
         const raw = String(url || '').trim();
         if (!raw) return null;
         const base = getBaseOrigin();
@@ -32,6 +35,7 @@
         } catch {
             return null;
         }
+        if (!targetUrl) return null;
         return {
             proxyUrl: parsed.href,
             targetUrl,

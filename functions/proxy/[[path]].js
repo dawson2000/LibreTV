@@ -7,7 +7,8 @@ import {
     verifySessionToken
 } from '../../server-api/auth.mjs';
 import {
-    combineSignal,
+    appendVaryValue,
+    buildProxyCorsHeaders,
     isHttpsWebRequest,
     readResponseTextWithLimit
 } from '../../server-api/http-utils.mjs';
@@ -22,6 +23,7 @@ import {
     isActiveContentMediaType,
     isLikelyApiUrl,
     isNoStoreContentType,
+    isNullBodyStatus,
     isUpstreamAuthStatus,
     parseMaxAgeSeconds,
     resolveKvCacheTtl
@@ -41,6 +43,11 @@ import {
     toProxyUrl
 } from '../../server-api/hls-rewrite.mjs';
 import { isValidPublicUrl, stripUrlCredentialsAndHash } from '../../server-api/ssrf.mjs';
+import {
+    DEFAULT_MAX_REDIRECTS,
+    DEFAULT_WEB_USER_AGENT,
+    fetchWithSsrfRedirects
+} from '../../server-api/web-fetch.mjs';
 
 // --- 配置 (从 Cloudflare 环境变量读取) ---
 // CACHE_TTL (例如 86400，最小值 60)
@@ -59,8 +66,6 @@ const MEDIA_FILE_EXTENSIONS = [
 ];
 const MEDIA_CONTENT_TYPES = ['video/', 'audio/', 'image/', 'application/octet-stream'];
 const FETCH_TIMEOUT_MS = 15000;
-const MAX_REDIRECTS = 5;
-const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const PROBE_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_KV_BYTES = 2 * 1024 * 1024;
@@ -75,6 +80,17 @@ function applyProxySecurityHeaders(headers, request) {
     headers.set('Content-Security-Policy', PROXY_CONTENT_SECURITY_POLICY);
     if (isHttpsWebRequest(request)) {
         headers.set('Strict-Transport-Security', HSTS_HEADER);
+    }
+}
+
+function applyProxyCorsHeaders(headers, corsOrigin, { preflight = false } = {}) {
+    const cors = buildProxyCorsHeaders(corsOrigin, { preflight });
+    for (const [key, value] of Object.entries(cors)) {
+        if (key.toLowerCase() === 'vary') {
+            headers.set('Vary', appendVaryValue(headers.get('Vary'), value));
+        } else {
+            headers.set(key, value);
+        }
     }
 }
 
@@ -176,12 +192,14 @@ async function validateAuth(request, env) {
 }
 
 export async function onRequestOptions(context) {
+    const corsOrigin = typeof context?.env?.CORS_ORIGIN === 'string' ? context.env.CORS_ORIGIN.trim() : '';
     const headers = new Headers({
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
         'Referrer-Policy': 'no-referrer',
         'Permissions-Policy': PERMISSIONS_POLICY
     });
+    applyProxyCorsHeaders(headers, corsOrigin, { preflight: true });
     if (isHttpsWebRequest(context?.request)) {
         headers.set('Strict-Transport-Security', HSTS_HEADER);
     }
@@ -196,6 +214,7 @@ export async function onRequest(context) {
     const { request, env = {}, waitUntil } = context;
     const url = new URL(request.url);
     const isHead = request.method === 'HEAD';
+    const corsOrigin = typeof env.CORS_ORIGIN === 'string' ? env.CORS_ORIGIN.trim() : '';
 
     if (request.method === 'OPTIONS') {
         return onRequestOptions(context);
@@ -206,6 +225,7 @@ export async function onRequest(context) {
             'Cache-Control': 'no-store',
             'Allow': 'GET, HEAD, OPTIONS'
         });
+        applyProxyCorsHeaders(headers, corsOrigin);
         applyProxySecurityHeaders(headers, request);
         return new Response('Method Not Allowed', { status: 405, headers });
     }
@@ -217,6 +237,7 @@ export async function onRequest(context) {
             'Content-Type': 'application/json',
             'Cache-Control': 'no-store'
         });
+        applyProxyCorsHeaders(headers, corsOrigin);
         applyProxySecurityHeaders(headers, request);
         return new Response(isHead ? null : JSON.stringify({
             success: false,
@@ -233,9 +254,7 @@ export async function onRequest(context) {
     const M3U8_CACHE_TTL = Math.min(CACHE_TTL, M3U8_MAX_CACHE_TTL);
     const rawMaxRecursion = parseInt(env.MAX_RECURSION || '5', 10);
     const MAX_RECURSION = Number.isFinite(rawMaxRecursion) && rawMaxRecursion >= 0 ? rawMaxRecursion : 5;
-    let USER_AGENTS = [
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-    ];
+    let USER_AGENTS = [DEFAULT_WEB_USER_AGENT];
     try {
         const agentsJson = env.USER_AGENTS_JSON;
         if (agentsJson) {
@@ -288,7 +307,7 @@ export async function onRequest(context) {
         for (const name of DROPPED_PROXY_HEADERS) {
             headers.delete(name);
         }
-        if (incomingContentLength !== null) {
+        if (incomingContentLength !== null && status !== 204 && status !== 205) {
             headers.set('content-length', incomingContentLength);
         }
         if (isActiveContentMediaType(rawContentType)) {
@@ -303,6 +322,7 @@ export async function onRequest(context) {
             fallback: isM3u8 ? `private, max-age=${M3U8_CACHE_TTL}` : 'private, no-cache',
             maxAgeCap: isM3u8 ? M3U8_CACHE_TTL : CACHE_TTL
         }));
+        applyProxyCorsHeaders(headers, corsOrigin);
         applyProxySecurityHeaders(headers, request);
         return headers;
     }
@@ -319,7 +339,7 @@ export async function onRequest(context) {
             return new Response(isHead ? null : '上游资源请求失败', { status: 502, headers: safeHeaders });
         }
         const responseHeaders = hardenProxyHeaders(new Headers(headers), status, options);
-        if (isHead) {
+        if (isHead || isNullBodyStatus(status)) {
             if (body && typeof body.cancel === 'function') {
                 body.cancel().catch(() => {});
             }
@@ -343,66 +363,17 @@ export async function onRequest(context) {
     }
 
     async function safeFetch(initialUrl, headers, method = 'GET') {
-        let currentUrl;
-        try {
-            currentUrl = stripUrlCredentialsAndHash(initialUrl).href;
-        } catch {
-            const err = new Error('无效的目标 URL');
-            err.status = 400;
-            throw err;
-        }
-        for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-            if (isBlockedTargetUrl(currentUrl)) {
-                const err = new Error('禁止访问私有或本地网络地址');
-                err.status = 403;
-                throw err;
-            }
-            const { signal, clearHeaderTimeout, cleanup } = combineSignal(FETCH_TIMEOUT_MS, request.signal);
-            let response;
-            try {
-                response = await fetch(currentUrl, {
-                    method,
-                    headers,
-                    redirect: 'manual',
-                    signal
-                });
-                // Clear header timeout immediately once response headers arrive so active media streams never get killed at 15s.
-                clearHeaderTimeout();
-            } catch (error) {
-                cleanup();
-                throw error;
-            }
-            if (REDIRECT_STATUSES.has(response.status)) {
-                const location = response.headers.get('Location');
-                if (!location) {
-                    return { response, finalUrl: currentUrl, cleanup };
-                }
-                cleanup();
-                if (hop === MAX_REDIRECTS) {
-                    await response.body?.cancel().catch(() => {});
-                    const err = new Error('重定向次数过多');
-                    err.status = 502;
-                    throw err;
-                }
-                let nextUrl;
-                try {
-                    nextUrl = stripUrlCredentialsAndHash(new URL(location, currentUrl)).href;
-                } catch {
-                    await response.body?.cancel().catch(() => {});
-                    const err = new Error('无效的重定向地址');
-                    err.status = 502;
-                    throw err;
-                }
-                await response.body?.cancel().catch(() => {});
-                currentUrl = nextUrl;
+        return fetchWithSsrfRedirects(initialUrl, {
+            method,
+            headersBuilder: currentUrl => {
                 headers.set('Referer', getTargetReferer(currentUrl));
-                continue;
-            }
-            return { response, finalUrl: currentUrl, cleanup };
-        }
-        const err = new Error('重定向次数过多');
-        err.status = 502;
-        throw err;
+                return headers;
+            },
+            timeout: FETCH_TIMEOUT_MS,
+            signal: request.signal,
+            maxRedirects: DEFAULT_MAX_REDIRECTS,
+            clearTimeoutOnHeaders: true
+        });
     }
 
     async function fetchContentWithType(targetUrl, rangeHeader = '', method = 'GET') {
@@ -420,9 +391,17 @@ export async function onRequest(context) {
             logDebug(`开始直接请求: ${targetUrl}`);
             const { response, finalUrl, cleanup } = await safeFetch(targetUrl, headers, method);
 
+            if (isNullBodyStatus(response.status)) {
+                cleanup();
+                await response.body?.cancel?.().catch(() => {});
+                const contentType = response.headers.get('Content-Type') || '';
+                logDebug(`空体状态码响应: ${response.status} - ${finalUrl}`);
+                return { content: null, contentType, responseHeaders: response.headers, isBinary: false, streamDirectly: true, status: response.status, finalUrl };
+            }
+
             if (!response.ok) {
                 cleanup();
-                await response.body?.cancel().catch(() => {});
+                await response.body?.cancel?.().catch(() => {});
                 logDebug(`请求失败: ${response.status} ${response.statusText} - ${finalUrl}`);
                 const err = new Error(`上游返回 HTTP ${response.status}`);
                 err.status = 502;
@@ -432,7 +411,7 @@ export async function onRequest(context) {
             const contentType = response.headers.get('Content-Type') || '';
             if (method === 'HEAD') {
                 cleanup();
-                await response.body?.cancel().catch(() => {});
+                await response.body?.cancel?.().catch(() => {});
                 logDebug(`HEAD 请求成功: ${finalUrl}, Content-Type: ${contentType}`);
                 return { content: null, contentType, responseHeaders: response.headers, isBinary: true, streamDirectly: true, status: response.status, finalUrl };
             }
@@ -649,7 +628,7 @@ export async function onRequest(context) {
             });
             const contentRange = upstream.headers.get('Content-Range');
             if (contentRange) responseHeaders.set('Content-Range', contentRange);
-            if (isHead) {
+            if (isHead || isNullBodyStatus(upstream.status)) {
                 cleanup();
                 await upstream.body?.cancel?.().catch(() => {});
                 return createResponse(null, upstream.status, responseHeaders, { probe: true });
@@ -752,7 +731,7 @@ export async function onRequest(context) {
         const finalHeaders = new Headers(responseHeaders);
         const hasEncoding = finalHeaders.has('content-encoding');
         finalHeaders.delete('Content-Encoding');
-        if (!streamDirectly || hasEncoding) {
+        if (!streamDirectly || hasEncoding || isNullBodyStatus(status)) {
             finalHeaders.delete('Content-Length');
         }
         return createResponse(content, status, finalHeaders, { finalUrl, range: Boolean(rangeHeader) });

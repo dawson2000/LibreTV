@@ -2,6 +2,15 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.9.5 - 2026-12-30
+
+### 变更与修复
+
+- **后端共享适配、CORS/204/探测修正、压缩协商与 CF 304**：新增 `server-api/node-api-adapter.mjs` 与零 `node:*` 依赖的 `server-api/web-fetch.mjs` 统一 Node 与独立 API 的 `/api/v1` 适配及 Web `fetch` 语义（`clearTimeoutOnHeaders` 保护长流与整包超时），`functions/_middleware.js` 与 `functions/api/auth/[[action]].js` 复用共享头/限长读取助手；`functions/proxy/[[path]].js` 对 `204`/`205`/`304` 主动取消上游流并传空体；`server-api/catalog.mjs` 为 `querySource` 增加 `bypassCache` 并在测速/刷新路径跳过缓存；Node 与 CF 代理共享 `buildProxyCorsHeaders`/`appendVaryValue` 完整支持 `CORS_ORIGIN` 预检与响应头；`server.mjs` 升级默认 UA 至 `Chrome/122.0.0.0`、调整重试退避并为 `>=1024B` 文本资产启用 `br`/`gzip`、区分编码 ETag、`304` 与无体 `HEAD`，CF 中间件恢复纯静态 HTML（`about`/`watch`/`cast`/`offline`）的 `304` 与短期缓存（新增 `test/v195-backend-simplify.test.mjs`）。
+- **前端首页、配置校验、跨标签同步与样式瘦身**：`js/config-manager.js` 补齐 `CONFIG_STORAGE_KEYS` 全部 25 键的结构校验并默认 fail-closed；`js/password.js` 与 `index.html` 监听 `storage` 同步跨标签 `settingsPasswordV1` 变更、拆分加密与存储异常报错、增加防连点与忘记密码重置提示并移除 `#siteStatus`；`js/app.js` 兼容 `.JSON` 导入、仅成功时关闭导入窗、补全 `popstate` 历史导航并移除损坏的 `showVideoPlayer`/`closeVideoPlayer`；`js/ui.js` 修复导入判空与样式、为 Toast 增加去重与队列上限；`js/api.js` 合并特殊源详情请求逻辑；清理 `js/douban.js`、`css/modals.css`、`css/styles.css`、`css/theme.css`（含 `.player-loading-container` 与 `.controls-locked`）死代码/冗余毛玻璃并重新构建 `css/tailwind.css`（新增 `test/v195-web-simplify.test.mjs`）。
+- **播放器、选源与 Service Worker 精简**：`service-worker.js` 将 `APP_SHELL_ASSETS` 精简为 6 项、`install` 改用 `Promise.allSettled` 容忍单文件瞬时失败，并避免版本化 JS/CSS/页面在网络异常时跨版本回退；`js/watch.js` 仅对双编码前缀解码并去除冗余 `back` 参数；`player.html`、`js/player.js`、`css/player.css` 移除失效锁屏/未用状态与死规则；`js/video-enhance.js` 在 DPR=1 掉帧时直接关闭增强；`window.SourceUtils` 统一导出 `parseProxyUrl` 与 `linkSignals` 供 `source-health.js`、`source-speed.js`、`hls-ad-filter.js`、`player-enhancements.js`、`player-recommendations.js` 复用并强化 `probePlayableUrl` 校验（新增 `test/v195-player-sw.test.mjs`）。
+- **CI、脚本与测试基础设施卫生**：`.github/workflows/ci.yml` 补充 Android `tvDebug` 单测/lint/构建、按 PR/push 基线对比 `git diff --check` 并将 `npm audit --audit-level=high` 覆盖 devDependencies；`scripts/evaluate-sources.mjs` 新增并导出 `stripBom`/`firstPlaylistUri` 修复空播放列表与 BOM 边界并加 `isMain` 保护；`scripts/install-api.sh` 自检循环显式等待 `401`/`200`；新增共享 `test/helpers/server.mjs` 并重构 5 个既有测试文件复用（新增 `test/v195-ops-scripts.test.mjs`）。
+
 ## 1.9.4 - 2026-12-30
 
 ### 变更与修复

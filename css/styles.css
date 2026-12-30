@@ -579,21 +579,6 @@ body.tv-mode .touch-visible-action:focus-visible {
     transform: translateX(-50%) translateY(0);
 }
 
-/* 锁定控制时屏蔽交互 */
-.player-container.controls-locked .art-controls,
-.player-container.controls-locked .art-mask,
-.player-container.controls-locked .art-bottom,
-.player-container.controls-locked .art-progress,
-.player-container.controls-locked .shortcut-hint {
-    opacity: 0 !important;
-    pointer-events: none !important;
-}
-/* 保留锁按钮可见可点 */
-.player-container.controls-locked #lockToggle {
-    opacity: 1 !important;
-    pointer-events: auto !important;
-}
-
 /* 播放器顶部header移动端优化 */
 .player-header {
     gap: 0.5rem;

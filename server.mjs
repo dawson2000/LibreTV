@@ -2,10 +2,15 @@ import http from 'node:http';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { handleApi } from './server-api/api.mjs';
+import zlib from 'node:zlib';
 import { stripUrlCredentialsAndHash } from './server-api/ssrf.mjs';
-import { buildApiCorsHeaders, isAllowedLogoutOrigin } from './server-api/http-utils.mjs';
+import {
+  appendVaryValue,
+  buildProxyCorsHeaders,
+  isAllowedLogoutOrigin
+} from './server-api/http-utils.mjs';
 import { createRateLimiter } from './server-api/rate-limit.mjs';
 import {
   buildDecoderChain,
@@ -18,6 +23,7 @@ import {
 import {
   DROPPED_PROXY_HEADERS,
   HSTS_HEADER,
+  HTML_CSP,
   PERMISSIONS_POLICY,
   PROXY_CONTENT_SECURITY_POLICY,
   buildProxyCacheControl,
@@ -25,6 +31,10 @@ import {
   isActiveContentMediaType,
   isUpstreamAuthStatus
 } from './server-api/proxy-headers.mjs';
+import {
+  attachConnectRejector,
+  createNodeApiV1Handler
+} from './server-api/node-api-adapter.mjs';
 import {
   M3U8_CONTENT_TYPE,
   M3U8_MAX_BYTES,
@@ -231,7 +241,7 @@ const config = {
   passwordHash: process.env.PASSWORD_HASH || '',
   sessionSecret: (process.env.SESSION_SECRET || '').trim(),
   corsOrigin: (process.env.CORS_ORIGIN || '').trim(),
-  timeout: parsePositiveInt(process.env.REQUEST_TIMEOUT, 5000),
+  timeout: parsePositiveInt(process.env.REQUEST_TIMEOUT, 8000),
   proxyIdleTimeout: parsePositiveInt(process.env.PROXY_IDLE_TIMEOUT, 60_000),
   maxRetries: parseNonNegativeInt(process.env.MAX_RETRIES, 2),
   cacheMaxAge: process.env.CACHE_MAX_AGE || '1d',
@@ -241,7 +251,7 @@ const config = {
   trustProxy: parseTrustProxySetting(process.env.TRUST_PROXY),
   cookieSecure: parseCookieSecureSetting(process.env.COOKIE_SECURE),
   stealthMode: parseBooleanEnv(process.env.STEALTH_MODE),
-  userAgent: process.env.USER_AGENT || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+  userAgent: process.env.USER_AGENT || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
   debug: process.env.DEBUG === 'true'
 };
 
@@ -251,10 +261,15 @@ const AUTH_BODY_TIMEOUT_MS = 5000;
 const MAX_CONCURRENT_LOGINS_PER_IP = 2;
 const PROBE_MAX_BYTES = 2 * 1024 * 1024;
 const API_FETCH_MAX_BYTES = 12 * 1024 * 1024;
-const FORBIDDEN_FETCH_METHODS = new Set(['TRACE', 'CONNECT', 'TRACK']);
+const RETRY_BACKOFF_MIN_MS = 150;
+const RETRY_BACKOFF_MAX_MS = 300;
+const STATIC_COMPRESS_MIN_BYTES = 1024;
+const STATIC_COMPRESS_CACHE_MAX_FILE_BYTES = 2 * 1024 * 1024;
+const STATIC_COMPRESS_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+const STATIC_COMPRESS_CACHE_MAX_ENTRIES = 64;
+const COMPRESSIBLE_STATIC_EXTS = new Set(['.js', '.mjs', '.css', '.html', '.json', '.map', '.svg', '.xml', '.txt']);
 const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const SENSITIVE_QUERY_PARAM_RE = /^(?:x[-_]?)?(?:api[-_]?key|key|token|access[-_]?token|auth|authorization|secret|password|passwd|sig|signature)$/i;
-const HTML_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; media-src 'self' blob: https: http:; connect-src 'self' https: http: blob: data:; worker-src 'self' blob:; frame-ancestors 'self'; base-uri 'self'; object-src 'none'";
 const STEALTH_ROOT_FILES = new Set([
   'VERSION.txt',
   'about.html',
@@ -264,6 +279,124 @@ const STEALTH_ROOT_FILES = new Set([
   'offline.html',
   'service-worker.js'
 ]);
+
+const brotliCompressAsync = promisify(zlib.brotliCompress);
+const gzipAsync = promisify(zlib.gzip);
+const proxyCorsHeaders = buildProxyCorsHeaders(config.corsOrigin);
+const proxyPreflightCorsHeaders = buildProxyCorsHeaders(config.corsOrigin, { preflight: true });
+
+function withProxyCors(headers = {}) {
+  if (!config.corsOrigin) return headers;
+  const out = { ...headers };
+  for (const [key, value] of Object.entries(proxyCorsHeaders)) {
+    if (key.toLowerCase() === 'vary') {
+      const existingKey = Object.keys(out).find(k => k.toLowerCase() === 'vary');
+      const targetKey = existingKey || 'Vary';
+      out[targetKey] = appendVaryValue(out[targetKey], value);
+    } else {
+      const existingKey = Object.keys(out).find(k => k.toLowerCase() === key.toLowerCase());
+      if (existingKey && existingKey !== key) delete out[existingKey];
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+function waitRetryBackoff(signal, minMs = RETRY_BACKOFF_MIN_MS, maxMs = RETRY_BACKOFF_MAX_MS) {
+  if (signal?.aborted) {
+    return Promise.reject(Object.assign(new Error('请求已取消'), { name: 'AbortError', code: 'ERR_CANCELED' }));
+  }
+  const span = Math.max(0, maxMs - minMs);
+  const delayMs = minMs + Math.floor(Math.random() * (span + 1));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(Object.assign(new Error('请求已取消'), { name: 'AbortError', code: 'ERR_CANCELED' }));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function negotiateStaticEncoding(acceptEncodingHeader) {
+  if (typeof acceptEncodingHeader !== 'string' || !acceptEncodingHeader.trim()) {
+    return null;
+  }
+  let brQ = null;
+  let gzipQ = null;
+  let starQ = null;
+  for (const rawPart of acceptEncodingHeader.split(',')) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const [rawCoding, ...params] = part.split(';');
+    const coding = rawCoding.trim().toLowerCase();
+    let q = 1;
+    for (const param of params) {
+      const [k, v] = param.split('=');
+      if (k && k.trim().toLowerCase() === 'q') {
+        const parsed = Number(v?.trim());
+        q = Number.isFinite(parsed) && parsed >= 0 && parsed <= 1 ? parsed : 0;
+      }
+    }
+    if (coding === 'br') brQ = q;
+    else if (coding === 'gzip' || coding === 'x-gzip') gzipQ = gzipQ === null ? q : Math.max(gzipQ, q);
+    else if (coding === '*') starQ = q;
+  }
+  const effectiveBr = brQ !== null ? brQ : (starQ ?? 0);
+  const effectiveGzip = gzipQ !== null ? gzipQ : (starQ ?? 0);
+  if (effectiveBr <= 0 && effectiveGzip <= 0) return null;
+  return effectiveBr >= effectiveGzip ? 'br' : 'gzip';
+}
+
+function compressBuffer(buffer, encoding) {
+  if (encoding === 'br') {
+    return brotliCompressAsync(buffer, {
+      params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 }
+    });
+  }
+  return gzipAsync(buffer, { level: 6 });
+}
+
+const staticCompressionCache = new Map();
+let staticCompressionCacheBytes = 0;
+
+function setStaticCompressionCache(key, buffer) {
+  if (buffer.length > STATIC_COMPRESS_CACHE_MAX_BYTES) return;
+  const existing = staticCompressionCache.get(key);
+  if (existing) {
+    staticCompressionCache.delete(key);
+    staticCompressionCacheBytes = Math.max(0, staticCompressionCacheBytes - existing.length);
+  }
+  while (
+    staticCompressionCache.size >= STATIC_COMPRESS_CACHE_MAX_ENTRIES ||
+    (staticCompressionCache.size > 0 && staticCompressionCacheBytes + buffer.length > STATIC_COMPRESS_CACHE_MAX_BYTES)
+  ) {
+    const oldestKey = staticCompressionCache.keys().next().value;
+    const oldestBuf = staticCompressionCache.get(oldestKey);
+    staticCompressionCache.delete(oldestKey);
+    staticCompressionCacheBytes = Math.max(0, staticCompressionCacheBytes - (oldestBuf?.length || 0));
+  }
+  staticCompressionCache.set(key, buffer);
+  staticCompressionCacheBytes += buffer.length;
+}
+
+async function getCompressedStaticFile(realFile, stat, encoding) {
+  const cacheKey = `${realFile}:${stat.size}:${Math.floor(stat.mtimeMs)}:${encoding}`;
+  const hit = staticCompressionCache.get(cacheKey);
+  if (hit) {
+    staticCompressionCache.delete(cacheKey);
+    staticCompressionCache.set(cacheKey, hit);
+    return hit;
+  }
+  const rawBuffer = await fs.promises.readFile(realFile);
+  const compressed = await compressBuffer(rawBuffer, encoding);
+  setStaticCompressionCache(cacheKey, compressed);
+  return compressed;
+}
 
 const canonicalHash = await resolvePasswordHash({
   password: config.password,
@@ -307,7 +440,6 @@ const proxyRateLimiter = createRateLimiter({
 });
 
 const inFlightLogins = new Map();
-let activeApiV1Requests = 0;
 
 // 仅在显式开启 TRUST_PROXY（1/true/private/IP 或 CIDR 列表）或来自本机回环反代连接时信任转发头，避免公网直连伪造
 function isTrustedProxyAddress(remoteAddress, setting = config.trustProxy) {
@@ -487,11 +619,14 @@ for (const pageName of ['index.html', 'player.html', 'diagnostics.html']) {
   try {
     const stat = fs.statSync(filePath);
     const buffer = Buffer.from(renderPage(filePath), 'utf8');
+    const etagBaseSuffix = canonicalHash ? '1' : '0';
     PRE_RENDERED_PAGES.set(pageName, {
       buffer,
-      etag: buildWeakEtag(buffer.length, stat.mtimeMs, canonicalHash ? '1' : '0'),
+      etagBaseSuffix,
+      etag: buildWeakEtag(buffer.length, stat.mtimeMs, etagBaseSuffix),
       lastModified: stat.mtime.toUTCString(),
-      mtimeMs: stat.mtimeMs
+      mtimeMs: stat.mtimeMs,
+      compressed: Object.create(null)
     });
   } catch (error) {
     console.warn(`预渲染页面失败 (${pageName}):`, error?.message || 'Unknown error');
@@ -641,13 +776,7 @@ function proxyResponseHeaders(upstreamHeaders, {
   });
   headers['x-content-type-options'] = 'nosniff';
   headers['content-security-policy'] = PROXY_CONTENT_SECURITY_POLICY;
-  if (config.corsOrigin) {
-    headers['access-control-allow-origin'] = config.corsOrigin;
-    if (config.corsOrigin !== '*') {
-      headers['vary'] = headers['vary'] ? `${headers['vary']}, Origin` : 'Origin';
-    }
-  }
-  return headers;
+  return withProxyCors(headers);
 }
 
 function readSniffSample(chunks, limit = M3U8_SNIFF_LIMIT) {
@@ -739,7 +868,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     controller.abort();
     destroyAll();
     if (!res.headersSent) {
-      sendText(req, res, 502, errorText('上游资源鉴权失败', 'Bad Gateway'), { 'Cache-Control': 'no-store' });
+      sendText(req, res, 502, errorText('上游资源鉴权失败', 'Bad Gateway'), withProxyCors({ 'Cache-Control': 'no-store' }));
     } else if (!res.destroyed) {
       res.destroy();
     }
@@ -752,7 +881,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     controller.abort();
     destroyAll();
     if (!res.headersSent) {
-      sendText(req, res, 502, errorText('上游响应流中断', 'Bad Gateway'), { 'Cache-Control': 'no-store' });
+      sendText(req, res, 502, errorText('上游响应流中断', 'Bad Gateway'), withProxyCors({ 'Cache-Control': 'no-store' }));
     } else if (!res.destroyed) {
       res.destroy();
     }
@@ -772,7 +901,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     controller.abort();
     destroyAll();
     if (!res.headersSent) {
-      sendText(req, res, 502, errorText('不支持的内容编码', 'Bad Gateway'), { 'Cache-Control': 'no-store' });
+      sendText(req, res, 502, errorText('不支持的内容编码', 'Bad Gateway'), withProxyCors({ 'Cache-Control': 'no-store' }));
     } else if (!res.destroyed) {
       res.destroy();
     }
@@ -786,7 +915,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     controller.abort();
     destroyAll();
     if (!res.headersSent) {
-      sendText(req, res, 413, errorText('响应内容超过大小限制', 'Payload Too Large'), { 'Cache-Control': 'no-store' });
+      sendText(req, res, 413, errorText('响应内容超过大小限制', 'Payload Too Large'), withProxyCors({ 'Cache-Control': 'no-store' }));
     } else if (!res.destroyed) {
       res.destroy();
     }
@@ -867,7 +996,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     destroyAll();
     // 首包即超限时尚未写头，确保完整返回 413 且后续上游 error 事件不会中途销毁连接
     if (!res.headersSent) {
-      sendText(req, res, 413, errorText('响应内容超过大小限制', 'Payload Too Large'), { 'Cache-Control': 'no-store' });
+      sendText(req, res, 413, errorText('响应内容超过大小限制', 'Payload Too Large'), withProxyCors({ 'Cache-Control': 'no-store' }));
     } else if (!res.destroyed) {
       res.destroy();
     }
@@ -880,7 +1009,7 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, range =
     destroyAll();
     if (isDisconnected()) return;
     if (!res.headersSent) {
-      sendText(req, res, 502, errorText('上游响应流中断', 'Bad Gateway'), { 'Cache-Control': 'no-store' });
+      sendText(req, res, 502, errorText('上游响应流中断', 'Bad Gateway'), withProxyCors({ 'Cache-Control': 'no-store' }));
     } else if (!res.destroyed) {
       res.destroy();
     }
@@ -1127,7 +1256,8 @@ const MIME_TYPES = {
   '.txt': 'text/plain; charset=utf-8',
   '.webp': 'image/webp',
   '.woff': 'font/woff',
-  '.woff2': 'font/woff2'
+  '.woff2': 'font/woff2',
+  '.xml': 'application/xml; charset=utf-8'
 };
 
 function getContentType(filePath) {
@@ -1143,7 +1273,7 @@ for (const dir of ALLOWED_STATIC_DIRS) {
   }
 }
 
-function serveStaticFile(req, res, realFile, cacheControl) {
+async function serveStaticFile(req, res, realFile, cacheControl) {
   let stat;
   try {
     stat = fs.statSync(realFile);
@@ -1156,13 +1286,19 @@ function serveStaticFile(req, res, realFile, cacheControl) {
     return;
   }
 
-  const etag = buildWeakEtag(stat.size, stat.mtimeMs);
+  const ext = path.extname(realFile).toLowerCase();
+  const isHtml = ext === '.html';
+  const compressible = COMPRESSIBLE_STATIC_EXTS.has(ext) && stat.size >= STATIC_COMPRESS_MIN_BYTES;
+  const encoding = compressible ? negotiateStaticEncoding(req.headers['accept-encoding']) : null;
+  const etag = buildWeakEtag(stat.size, stat.mtimeMs, encoding || '');
   const lastModified = stat.mtime.toUTCString();
-  const isHtml = path.extname(realFile).toLowerCase() === '.html';
 
   res.setHeader('Cache-Control', cacheControl);
   res.setHeader('ETag', etag);
   res.setHeader('Last-Modified', lastModified);
+  if (compressible) {
+    res.setHeader('Vary', 'Accept-Encoding');
+  }
   if (isHtml) {
     res.setHeader('Content-Security-Policy', HTML_CSP);
   }
@@ -1174,6 +1310,57 @@ function serveStaticFile(req, res, realFile, cacheControl) {
   }
 
   res.setHeader('Content-Type', getContentType(realFile));
+
+  if (encoding) {
+    res.setHeader('Content-Encoding', encoding);
+    if (stat.size <= STATIC_COMPRESS_CACHE_MAX_FILE_BYTES) {
+      let compressed;
+      try {
+        compressed = await getCompressedStaticFile(realFile, stat, encoding);
+      } catch {
+        if (!res.headersSent) sendNotFound(req, res);
+        else if (!res.destroyed) res.destroy();
+        return;
+      }
+      if (res.writableEnded || res.destroyed) return;
+      res.setHeader('Content-Length', String(compressed.length));
+      res.statusCode = 200;
+      if (req.method === 'HEAD') {
+        res.end();
+      } else {
+        res.end(compressed);
+      }
+      return;
+    }
+
+    res.statusCode = 200;
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    const stream = fs.createReadStream(realFile);
+    const compressor = encoding === 'br'
+      ? zlib.createBrotliCompress({ params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } })
+      : zlib.createGzip({ level: 6 });
+    const destroyStreams = () => {
+      if (!stream.destroyed) stream.destroy();
+      if (!compressor.destroyed) compressor.destroy();
+    };
+    res.on('close', destroyStreams);
+    const onStreamError = () => {
+      destroyStreams();
+      if (!res.headersSent) {
+        sendNotFound(req, res);
+      } else if (!res.destroyed) {
+        res.destroy();
+      }
+    };
+    stream.on('error', onStreamError);
+    compressor.on('error', onStreamError);
+    stream.pipe(compressor).pipe(res);
+    return;
+  }
+
   res.setHeader('Content-Length', String(stat.size));
   res.statusCode = 200;
 
@@ -1256,7 +1443,7 @@ async function tryServeAllowlistedStatic(req, res, rawPathname) {
       sendNotFound(req, res);
       return true;
     }
-    serveStaticFile(req, res, realFile, stealthProtected ? 'private, no-store' : 'no-cache');
+    await serveStaticFile(req, res, realFile, stealthProtected ? 'private, no-store' : 'no-cache');
     return true;
   }
 
@@ -1305,7 +1492,7 @@ async function tryServeAllowlistedStatic(req, res, rawPathname) {
     const cacheControl = stealthProtected
       ? 'private, no-store'
       : (LONG_CACHE_DIRS.has(topDir) ? `public, max-age=${CACHE_MAX_AGE_SECONDS}` : 'no-cache');
-    serveStaticFile(req, res, realFile, cacheControl);
+    await serveStaticFile(req, res, realFile, cacheControl);
     return true;
   }
 
@@ -1313,8 +1500,27 @@ async function tryServeAllowlistedStatic(req, res, rawPathname) {
 }
 
 async function handleProxyRoute(req, res, rawPathname, searchParams) {
+  if (req.method === 'OPTIONS') {
+    const preflightHeaders = {
+      ...proxyPreflightCorsHeaders,
+      'Cache-Control': 'no-store'
+    };
+    for (const [key, value] of Object.entries(preflightHeaders)) {
+      res.setHeader(key, value);
+    }
+    res.statusCode = 204;
+    res.end();
+    return;
+  }
+
   if (req.method !== 'GET' && req.method !== 'HEAD') {
-    sendText(req, res, 405, errorText('不支持的请求方法', 'Method Not Allowed'), { Allow: 'GET, HEAD' });
+    sendText(
+      req,
+      res,
+      405,
+      errorText('不支持的请求方法', 'Method Not Allowed'),
+      withProxyCors({ Allow: 'GET, HEAD, OPTIONS', 'Cache-Control': 'no-store' })
+    );
     return;
   }
 
@@ -1356,7 +1562,7 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
       sendJson(req, res, 401, {
         success: false,
         error: errorText('代理访问未授权：请先登录', 'Unauthorized')
-      }, { 'Cache-Control': 'no-store' });
+      }, withProxyCors({ 'Cache-Control': 'no-store' }));
       return;
     }
 
@@ -1367,16 +1573,16 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
       sendJson(req, res, 429, {
         success: false,
         error: errorText('代理请求过于频繁，请稍后再试', 'Too Many Requests')
-      }, {
+      }, withProxyCors({
         'Cache-Control': 'no-store',
         'Retry-After': String(rateState.retryAfter)
-      });
+      }));
       return;
     }
 
     const encodedUrl = rawPathname.slice('/proxy/'.length);
     if (!encodedUrl || encodedUrl.includes('/')) {
-      sendNotFound(req, res);
+      sendNotFound(req, res, withProxyCors({ 'Cache-Control': 'no-store' }));
       return;
     }
 
@@ -1384,7 +1590,7 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
     try {
       targetUrl = decodeURIComponent(encodedUrl);
     } catch {
-      sendText(req, res, 400, errorText('无效的 URL', 'Bad Request'), { 'Cache-Control': 'no-store' });
+      sendText(req, res, 400, errorText('无效的 URL', 'Bad Request'), withProxyCors({ 'Cache-Control': 'no-store' }));
       return;
     }
 
@@ -1394,13 +1600,13 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
     if (probe) {
       const rangeEnd = /^bytes=0-(\d+)$/.exec(range);
       if (!rangeEnd || Number(rangeEnd[1]) > PROBE_MAX_BYTES - 1) {
-        sendText(req, res, 400, errorText('无效的测速范围', 'Bad Request'), { 'Cache-Control': 'no-store' });
+        sendText(req, res, 400, errorText('无效的测速范围', 'Bad Request'), withProxyCors({ 'Cache-Control': 'no-store' }));
         return;
       }
     }
 
     if (!isAllowedTargetUrl(targetUrl)) {
-      sendText(req, res, 400, errorText('无效的 URL', 'Bad Request'), { 'Cache-Control': 'no-store' });
+      sendText(req, res, 400, errorText('无效的 URL', 'Bad Request'), withProxyCors({ 'Cache-Control': 'no-store' }));
       return;
     }
 
@@ -1461,6 +1667,7 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
         if (result?.retry) {
           retries++;
           log(`重试请求 (${retries}/${maxRetries}): ${sanitizeUrlForLog(targetUrl)}`);
+          await waitRetryBackoff(controller.signal);
           return executeRequest();
         }
         return result;
@@ -1468,6 +1675,7 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
         if (retries < maxRetries && shouldRetryProxyError(error, 0, controller.signal)) {
           retries++;
           log(`重试请求 (${retries}/${maxRetries}): ${sanitizeUrlForLog(targetUrl)}`);
+          await waitRetryBackoff(controller.signal);
           return executeRequest();
         }
         throw error;
@@ -1480,109 +1688,26 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
       return;
     }
     if (isSsrfError(error)) {
-      sendText(req, res, 400, errorText('无效的 URL', 'Bad Request'), { 'Cache-Control': 'no-store' });
+      sendText(req, res, 400, errorText('无效的 URL', 'Bad Request'), withProxyCors({ 'Cache-Control': 'no-store' }));
       return;
     }
     console.error('代理请求错误:', error?.message || 'Unknown error');
     if (!res.headersSent) {
-      sendText(req, res, 502, errorText('代理请求失败', 'Bad Gateway'), { 'Cache-Control': 'no-store' });
+      sendText(req, res, 502, errorText('代理请求失败', 'Bad Gateway'), withProxyCors({ 'Cache-Control': 'no-store' }));
     }
   }
 }
 
-async function handleApiV1Route(req, res, rawTarget) {
-  const configuredApiKey = String(process.env.API_KEY || '').trim();
-  if (config.stealthMode && configuredApiKey.length < 16) {
-    sendNotFound(req, res, { 'Cache-Control': 'no-store' });
-    return;
-  }
-
-  const corsHeaders = buildApiCorsHeaders(config.corsOrigin);
-
-  for (const [key, value] of Object.entries(corsHeaders)) {
-    res.setHeader(key, value);
-  }
-
-  if (req.method === 'OPTIONS') {
-    res.statusCode = 204;
-    res.end();
-    return;
-  }
-
-  const method = String(req.method || '').toUpperCase();
-  if (FORBIDDEN_FETCH_METHODS.has(method)) {
-    sendJson(req, res, 405, {
-      error: { code: 'method_not_allowed', message: errorText('API 只读，只接受 GET', 'Method Not Allowed') }
-    }, {
-      ...corsHeaders,
-      Allow: 'GET',
-      'Cache-Control': 'no-store'
-    });
-    return;
-  }
-
-  if (activeApiV1Requests >= config.apiV1MaxConcurrent) {
-    sendJson(req, res, 503, {
-      error: { code: 'busy', message: errorText('服务繁忙，请稍后重试', 'Service Unavailable') }
-    }, {
-      ...corsHeaders,
-      'Cache-Control': 'no-store'
-    });
-    return;
-  }
-
-  activeApiV1Requests++;
-  const controller = new AbortController();
-  const onAbort = () => {
-    if (!res.writableEnded) controller.abort();
-  };
-  req.on('aborted', onAbort);
-  res.on('close', onAbort);
-
-  try {
-    let request;
-    try {
-      request = new Request(new URL(rawTarget, 'http://localhost'), {
-        method,
-        signal: controller.signal,
-        headers: {
-          authorization: req.headers.authorization || '',
-          'x-api-key': String(req.headers['x-api-key'] || '')
-        }
-      });
-    } catch {
-      sendJson(req, res, 405, {
-        error: { code: 'method_not_allowed', message: errorText('API 只读，只接受 GET', 'Method Not Allowed') }
-      }, {
-        ...corsHeaders,
-        Allow: 'GET',
-        'Cache-Control': 'no-store'
-      });
-      return;
-    }
-
-    const response = await handleApi(request, {
-      apiKey: configuredApiKey,
-      fetchText,
-      signal: controller.signal,
-      stealthMode: config.stealthMode
-    });
-    const responseHeaders = {};
-    response.headers.forEach((value, key) => {
-      responseHeaders[key] = value;
-    });
-    // 以服务端配置的 CORS_ORIGIN 为准覆盖响应头
-    for (const [key, value] of Object.entries(corsHeaders)) {
-      responseHeaders[key] = value;
-    }
-    const body = Buffer.from(await response.arrayBuffer());
-    sendBody(req, res, response.status, body, responseHeaders);
-  } finally {
-    req.removeListener('aborted', onAbort);
-    res.removeListener('close', onAbort);
-    activeApiV1Requests--;
-  }
-}
+const handleApiV1Route = createNodeApiV1Handler({
+  getApiKey: () => process.env.API_KEY || '',
+  fetchText,
+  corsOrigin: config.corsOrigin,
+  maxConcurrent: config.apiV1MaxConcurrent,
+  stealthMode: config.stealthMode,
+  methodNotAllowedMessage: errorText('API 只读，只接受 GET', 'Method Not Allowed'),
+  busyMessage: errorText('服务繁忙，请稍后重试', 'Service Unavailable'),
+  onStealthHidden: (req, res) => sendNotFound(req, res, { 'Cache-Control': 'no-store' })
+});
 
 async function handleRequest(req, res) {
   applySecurityHeaders(req, res);
@@ -1633,20 +1758,40 @@ async function handleRequest(req, res) {
     const cacheControl = stealthProtected ? 'private, no-store' : 'no-cache';
     const cached = PRE_RENDERED_PAGES.get(pageName);
     if (cached) {
+      const compressible = cached.buffer.length >= STATIC_COMPRESS_MIN_BYTES;
+      const encoding = compressible ? negotiateStaticEncoding(req.headers['accept-encoding']) : null;
+      const etagSuffix = encoding ? `${cached.etagBaseSuffix}-${encoding}` : cached.etagBaseSuffix;
+      const etag = buildWeakEtag(cached.buffer.length, cached.mtimeMs, etagSuffix);
+
       res.setHeader('Cache-Control', cacheControl);
-      res.setHeader('ETag', cached.etag);
+      res.setHeader('ETag', etag);
       res.setHeader('Last-Modified', cached.lastModified);
       res.setHeader('Content-Security-Policy', HTML_CSP);
-      if (!stealthProtected && isNotModified(req, cached.etag, cached.mtimeMs)) {
+      if (compressible) {
+        res.setHeader('Vary', 'Accept-Encoding');
+      }
+      if (!stealthProtected && isNotModified(req, etag, cached.mtimeMs)) {
         res.statusCode = 304;
         res.end();
         return;
       }
-      sendHtml(req, res, 200, cached.buffer, {
+
+      let payload = cached.buffer;
+      const extraHeaders = {
         'Cache-Control': cacheControl,
-        ETag: cached.etag,
-        'Last-Modified': cached.lastModified
-      });
+        ETag: etag,
+        'Last-Modified': cached.lastModified,
+        ...(compressible ? { Vary: 'Accept-Encoding' } : {})
+      };
+      if (encoding) {
+        if (!cached.compressed[encoding]) {
+          cached.compressed[encoding] = await compressBuffer(cached.buffer, encoding);
+        }
+        if (res.writableEnded || res.destroyed) return;
+        payload = cached.compressed[encoding];
+        extraHeaders['Content-Encoding'] = encoding;
+      }
+      sendHtml(req, res, 200, payload, extraHeaders);
       return;
     }
 
@@ -1810,9 +1955,9 @@ const server = http.createServer((req, res) => {
 });
 
 // 显式拒绝 HTTP CONNECT，避免异常断开或误暴露隧道语义
-server.on('connect', (_req, socket) => {
-  socket.on('error', () => {});
-  socket.end('HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD, POST, OPTIONS\r\nConnection: close\r\n\r\n');
+attachConnectRejector(server, {
+  allow: 'GET, HEAD, POST, OPTIONS',
+  message: errorText('不支持 CONNECT 方法', 'Method Not Allowed')
 });
 
 server.requestTimeout = 30_000;

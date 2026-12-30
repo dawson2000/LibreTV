@@ -1,4 +1,4 @@
-const APP_VERSION = '202612301845';
+const APP_VERSION = '202612301910';
 const APP_SHELL_CACHE = `libretv-shell-${APP_VERSION}`;
 const OFFLINE_URL = '/offline.html';
 
@@ -10,61 +10,41 @@ const DYNAMIC_HTML_PATHS = new Set([
 ]);
 
 const APP_SHELL_ASSETS = [
+  OFFLINE_URL,
+  '/manifest.json',
+  '/image/logo.png',
+  '/image/logo-black.png',
+  '/image/icon-192.png',
+  '/image/icon-512-maskable.png'
+];
+
+// Known versioned app routes/scripts/styles are excluded from install precaching and
+// never fall back to stale cross-version caches on transient network errors.
+const VERSIONED_APP_ASSETS = new Set([
   '/cast.html',
   '/watch.html',
   '/about.html',
-  OFFLINE_URL,
-  '/manifest.json',
-  '/css/modals.css',
-  '/css/styles.css',
-  '/css/player.css',
-  '/css/watch.css',
-  '/css/theme.css',
+  '/diagnostics.html',
   '/css/tailwind.css',
-  '/js/config.js',
+  '/css/theme.css',
   '/js/source-speed.js',
-  '/js/quick-play.js',
   '/js/source-availability.js',
   '/js/source-hosts.js',
-  '/js/experience.js',
   '/js/player-recommendations.js',
   '/js/mobile-fullscreen.js',
-  '/js/modal-accessibility.js',
-  '/js/customer_site.js',
-  '/js/ui.js',
-  '/js/api.js',
-  '/js/douban-filter.js',
-  '/js/douban.js',
-  '/js/password.js',
-  '/js/search.js',
-  '/js/search-filter.js',
   '/js/config-manager.js',
   '/js/source-health.js',
-  '/js/onboarding.js',
-  '/js/app.js',
   '/js/hls-ad-filter.js',
   '/js/player-enhancements.js',
   '/js/player-stats.js',
   '/js/player-download.js',
   '/js/video-enhance.js',
   '/js/danmaku.js',
-  '/js/danmaku-panel.js',
-  '/js/player.js',
   '/js/cast-receiver.js',
   '/js/diagnostics.js',
-  '/js/watch.js',
-  '/js/index-page.js',
-  '/js/version-check.js',
-  '/js/pwa-register.js',
-  '/js/ios-install.js',
   '/js/app-cast.js',
-  '/js/tv-mode.js',
-  '/js/android-app.js',
-  '/image/logo.png',
-  '/image/logo-black.png',
-  '/image/icon-192.png',
-  '/image/icon-512-maskable.png'
-];
+  '/js/douban-filter.js'
+]);
 
 function isNetworkOnlyRequest(request) {
   const url = new URL(request.url);
@@ -92,10 +72,20 @@ function isDynamicEnvRequest(request) {
   return DYNAMIC_HTML_PATHS.has(pathname) || pathname.startsWith('/s=');
 }
 
-// Static HTML pages are cached under their path alone without query strings so parameters are
-// not recorded in cache keys. Dynamic __ENV__ HTML routes (/, /index.html, /player.html,
-// /diagnostics.html, /s=*) are always network-first with offline.html fallback so injected
-// runtime flags are never served stale.
+// Versioned app scripts, styles, and pages must not silently fall back to cached copies
+// from an older release when a single request hits a transient network error.
+function isVersionedAppAsset(request) {
+  const pathname = new URL(request.url).pathname.toLowerCase();
+  return (
+    pathname.startsWith('/js/') ||
+    pathname.startsWith('/css/') ||
+    VERSIONED_APP_ASSETS.has(pathname)
+  );
+}
+
+// Static non-versioned files (e.g. manifest.json) are cached in APP_SHELL_CACHE.
+// Dynamic __ENV__ HTML routes and versioned app assets are always fetched fresh from network
+// with offline.html fallback for navigations so releases are never mixed across versions.
 function cacheKeyFor(request) {
   if (request.mode !== 'navigate') return request;
   const url = new URL(request.url);
@@ -105,7 +95,7 @@ function cacheKeyFor(request) {
 async function networkFirst(request) {
   const cache = await caches.open(APP_SHELL_CACHE);
   const key = cacheKeyFor(request);
-  const skipCache = isDynamicEnvRequest(request);
+  const skipCache = isDynamicEnvRequest(request) || isVersionedAppAsset(request);
 
   try {
     const response = await fetch(request);
@@ -153,10 +143,19 @@ async function cacheFirst(request) {
   }
 }
 
+async function precacheAppShell() {
+  const cache = await caches.open(APP_SHELL_CACHE);
+  try {
+    await cache.addAll(APP_SHELL_ASSETS);
+  } catch {
+    // A single missing or transiently failing static asset must not block SW installation.
+    await Promise.allSettled(APP_SHELL_ASSETS.map(asset => cache.add(asset)));
+  }
+}
+
 self.addEventListener('install', event => {
   event.waitUntil(
-    caches.open(APP_SHELL_CACHE)
-      .then(cache => cache.addAll(APP_SHELL_ASSETS))
+    precacheAppShell()
       .then(() => self.skipWaiting())
   );
 });

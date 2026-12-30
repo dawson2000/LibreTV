@@ -1,24 +1,39 @@
 import { resolvePasswordHash, renderEnvInjection } from '../server-api/auth.mjs';
+import { isHttpsWebRequest } from '../server-api/http-utils.mjs';
+import {
+  HTML_CSP,
+  HSTS_HEADER,
+  PERMISSIONS_POLICY,
+  isNullBodyStatus
+} from '../server-api/proxy-headers.mjs';
 
-const HTML_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; media-src 'self' blob: https: http:; connect-src 'self' https: http: blob: data:; worker-src 'self' blob:; frame-ancestors 'self'; base-uri 'self'; object-src 'none'";
-const HSTS_HEADER = 'max-age=31536000; includeSubDomains';
-const PERMISSIONS_POLICY = 'camera=(), microphone=(), geolocation=()';
+const STATIC_HTML_CACHE_CONTROL = 'public, max-age=300';
 
-const ALLOWED_HTML_PATHS = new Set([
+// 含 window.__ENV__.PASSWORD = "{{PASSWORD}}" 注入的入口 HTML（需剥离条件请求头并强 no-store）
+const ENV_INJECTED_HTML_PATHS = new Set([
   '/',
   '/index.html',
   '/player.html',
-  '/watch.html',
-  '/cast.html',
-  '/diagnostics.html',
-  '/about.html',
-  '/offline.html',
   '/player',
-  '/watch',
-  '/cast',
-  '/diagnostics',
+  '/diagnostics.html',
+  '/diagnostics'
+]);
+
+// 不含 {{PASSWORD}} 注入的纯静态 HTML（允许 304 协商复用与短缓存，同时保留全套安全头）
+const STATIC_HTML_PATHS = new Set([
+  '/about.html',
   '/about',
+  '/watch.html',
+  '/watch',
+  '/cast.html',
+  '/cast',
+  '/offline.html',
   '/offline'
+]);
+
+const ALLOWED_HTML_PATHS = new Set([
+  ...ENV_INJECTED_HTML_PATHS,
+  ...STATIC_HTML_PATHS
 ]);
 
 const ALLOWED_STATIC_PATHS = new Set([
@@ -31,32 +46,22 @@ const ALLOWED_STATIC_PATHS = new Set([
 
 const ALLOWED_PREFIXES = ['/js/', '/css/', '/libs/', '/image/', '/download/'];
 
-function isHttpsRequest(request) {
-  if (!request) return false;
-  let isHttpsUrl = false;
-  try {
-    isHttpsUrl = new URL(request.url).protocol === 'https:';
-  } catch {}
-  const forwardedProto = (request.headers?.get('X-Forwarded-Proto') || '').split(',').at(-1).trim().toLowerCase();
-  return isHttpsUrl || forwardedProto === 'https';
-}
-
-function applyBaselineSecurityHeaders(headers, request) {
+function applyBaselineSecurityHeaders(headers, request, parsedUrl = null) {
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('X-Frame-Options', 'SAMEORIGIN');
   headers.set('Referrer-Policy', 'no-referrer');
   headers.set('Permissions-Policy', PERMISSIONS_POLICY);
-  if (isHttpsRequest(request)) {
+  if (isHttpsWebRequest(request, parsedUrl)) {
     headers.set('Strict-Transport-Security', HSTS_HEADER);
   }
 }
 
-function notFoundResponse(request) {
+function notFoundResponse(request, parsedUrl = null) {
   const headers = new Headers({
     'Content-Type': 'text/plain; charset=utf-8',
     'Cache-Control': 'no-store'
   });
-  applyBaselineSecurityHeaders(headers, request);
+  applyBaselineSecurityHeaders(headers, request, parsedUrl);
   return new Response('Not Found', { status: 404, headers });
 }
 
@@ -84,8 +89,8 @@ function isSearchRoute(pathname, decodedPath) {
   );
 }
 
-function isHtmlPagePath(pathname, decodedPath) {
-  return ALLOWED_HTML_PATHS.has(pathname) || isSearchRoute(pathname, decodedPath);
+function isEnvInjectedHtmlPath(pathname, decodedPath) {
+  return ENV_INJECTED_HTML_PATHS.has(pathname) || isSearchRoute(pathname, decodedPath);
 }
 
 function isAllowedApiPath(pathname, decodedPath) {
@@ -120,11 +125,13 @@ function isAllowedRuntimePath(pathname, decodedPath) {
 export async function onRequest(context) {
   const { request, env = {}, next } = context;
 
+  let parsedUrl = null;
   let pathname = null;
   let decodedPath = null;
   if (request) {
     try {
-      pathname = new URL(request.url).pathname;
+      parsedUrl = new URL(request.url);
+      pathname = parsedUrl.pathname;
     } catch {
       return notFoundResponse(request);
     }
@@ -138,10 +145,10 @@ export async function onRequest(context) {
       try {
         apiDecoded = decodeURIComponent(pathname);
       } catch {
-        return notFoundResponse(request);
+        return notFoundResponse(request, parsedUrl);
       }
       if (!isAllowedApiPath(pathname, apiDecoded)) {
-        return notFoundResponse(request);
+        return notFoundResponse(request, parsedUrl);
       }
       return next();
     }
@@ -149,16 +156,19 @@ export async function onRequest(context) {
     try {
       decodedPath = decodeURIComponent(pathname);
     } catch {
-      return notFoundResponse(request);
+      return notFoundResponse(request, parsedUrl);
     }
 
     if (!isAllowedRuntimePath(pathname, decodedPath)) {
-      return notFoundResponse(request);
+      return notFoundResponse(request, parsedUrl);
     }
   }
 
+  const needsEnvInjection = pathname === null || isEnvInjectedHtmlPath(pathname, decodedPath);
+  const isPureStaticHtml = pathname !== null && STATIC_HTML_PATHS.has(pathname);
+
   let nextRequest = request;
-  if (request && pathname !== null && isHtmlPagePath(pathname, decodedPath)) {
+  if (request && pathname !== null && needsEnvInjection) {
     const reqHeaders = new Headers(request.headers);
     reqHeaders.delete('if-none-match');
     reqHeaders.delete('if-modified-since');
@@ -168,8 +178,9 @@ export async function onRequest(context) {
   const response = await (nextRequest !== request ? next(nextRequest) : next());
   const contentType = response.headers.get('content-type') || '';
   const mediaType = contentType.split(';', 1)[0].trim().toLowerCase();
+  const emptyStatus = isNullBodyStatus(response.status);
 
-  if (mediaType === 'text/html' && response.status !== 204 && response.status !== 304) {
+  if (needsEnvInjection && mediaType === 'text/html' && !emptyStatus) {
     const html = await response.text();
     const canonicalHash = await resolvePasswordHash({
       password: env.PASSWORD || '',
@@ -186,7 +197,7 @@ export async function onRequest(context) {
     headers.delete('last-modified');
     headers.set('Cache-Control', 'no-store');
     headers.set('Content-Security-Policy', HTML_CSP);
-    applyBaselineSecurityHeaders(headers, request);
+    applyBaselineSecurityHeaders(headers, request, parsedUrl);
     return new Response(request?.method === 'HEAD' ? null : rendered, {
       headers,
       status: response.status,
@@ -195,9 +206,26 @@ export async function onRequest(context) {
   }
 
   const headers = new Headers(response.headers);
-  applyBaselineSecurityHeaders(headers, request);
-  const emptyStatus = response.status === 204 || response.status === 304 || response.status === 205;
-  return new Response(emptyStatus || request?.method === 'HEAD' ? null : response.body, {
+  if (isPureStaticHtml) {
+    if (response.status === 200 || response.status === 304) {
+      headers.set('Cache-Control', STATIC_HTML_CACHE_CONTROL);
+    } else if (response.status >= 400) {
+      headers.set('Cache-Control', 'no-store');
+    }
+    if (mediaType === 'text/html' || response.status === 304) {
+      headers.set('Content-Security-Policy', HTML_CSP);
+    }
+  }
+  applyBaselineSecurityHeaders(headers, request, parsedUrl);
+  if (emptyStatus || request?.method === 'HEAD') {
+    await response.body?.cancel?.().catch(() => {});
+    return new Response(null, {
+      headers,
+      status: response.status,
+      statusText: response.statusText
+    });
+  }
+  return new Response(response.body, {
     headers,
     status: response.status,
     statusText: response.statusText

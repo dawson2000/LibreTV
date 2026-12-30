@@ -12,7 +12,8 @@ import {
 } from '../../../server-api/auth.mjs';
 import {
   isAllowedLogoutOrigin,
-  isHttpsWebRequest
+  isHttpsWebRequest,
+  readBodyTextWithLimit
 } from '../../../server-api/http-utils.mjs';
 import {
   HSTS_HEADER,
@@ -106,40 +107,6 @@ function getAction(params, pathname) {
   return pathname.replace(/^\/api\/auth\/?/, '');
 }
 
-async function readBodyWithLimit(request, maxBytes) {
-  const declaredLength = Number(request.headers.get('Content-Length') || '0');
-  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
-    return { tooLarge: true };
-  }
-  if (!request.body || typeof request.body.getReader !== 'function') {
-    const text = await request.text();
-    if (new TextEncoder().encode(text).byteLength > maxBytes) {
-      return { tooLarge: true };
-    }
-    return { text };
-  }
-  const reader = request.body.getReader();
-  const decoder = new TextDecoder('utf-8');
-  let total = 0;
-  let text = '';
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel('请求体过大').catch(() => {});
-        return { tooLarge: true };
-      }
-      text += decoder.decode(value, { stream: true });
-    }
-    text += decoder.decode();
-    return { text };
-  } finally {
-    reader.releaseLock();
-  }
-}
-
 export async function onRequest(context) {
   const { request, env = {}, params, waitUntil } = context;
   const schedule = typeof waitUntil === 'function'
@@ -205,11 +172,11 @@ export async function onRequest(context) {
 
     let body;
     try {
-      const read = await readBodyWithLimit(request, MAX_LOGIN_BODY_BYTES);
-      if (read.tooLarge) {
-        return jsonResponse({ ok: false, error: '请求体过大' }, 413, {}, { secure });
-      }
-      const trimmedText = read.text.trim();
+      const rawText = await readBodyTextWithLimit(request, MAX_LOGIN_BODY_BYTES, {
+        message: '请求体过大',
+        status: 413
+      });
+      const trimmedText = rawText.trim();
       if (!trimmedText) {
         return jsonResponse({ ok: false, error: '无效的 JSON 请求' }, 400, {}, { secure });
       }
@@ -217,7 +184,10 @@ export async function onRequest(context) {
       if (typeof body !== 'object' || body === null || Array.isArray(body)) {
         return jsonResponse({ ok: false, error: '无效的 JSON 请求' }, 400, {}, { secure });
       }
-    } catch {
+    } catch (error) {
+      if (error?.status === 413) {
+        return jsonResponse({ ok: false, error: '请求体过大' }, 413, {}, { secure });
+      }
       return jsonResponse({ ok: false, error: '无效的 JSON 请求' }, 400, {}, { secure });
     }
 

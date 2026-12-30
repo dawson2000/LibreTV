@@ -47,6 +47,17 @@ async function get(url, ms = 10000, headers = {}) {
     }
 }
 
+export function stripBom(text) {
+    return String(text || '').replace(/^\uFEFF/, '');
+}
+
+export function firstPlaylistUri(body) {
+    return stripBom(body)
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .find(line => line && !line.startsWith('#')) || '';
+}
+
 async function evaluate(id, source) {
     const result = { id, ...source, hits: 0, answered: 0, latencyMs: 0, library: null, updated: '', playlist: '', segment: '', adBreaks: null, note: '' };
     const latencies = [];
@@ -79,16 +90,21 @@ async function evaluate(id, source) {
     if (sample) {
         let url = sample;
         let playlist = await get(url, 8000);
-        if (playlist.body?.includes('#EXT-X-STREAM-INF')) {
-            url = new URL(playlist.body.split('\n').find(line => line && !line.startsWith('#')).trim(), url).href;
-            playlist = await get(url, 8000);
+        let body = stripBom(playlist.body);
+        if (body.includes('#EXT-X-STREAM-INF')) {
+            const nextUri = firstPlaylistUri(body);
+            if (nextUri) {
+                url = new URL(nextUri, url).href;
+                playlist = await get(url, 8000);
+                body = stripBom(playlist.body);
+            }
         }
-        result.playlist = playlist.body?.startsWith('#EXTM3U') ? 'ok' : String(playlist.status || playlist.error);
+        result.playlist = body.startsWith('#EXTM3U') ? 'ok' : String(playlist.status || playlist.error);
         if (result.playlist === 'ok') {
-            result.adBreaks = (playlist.body.match(/#EXT-X-DISCONTINUITY\s*\n/g) || []).length;
-            const segment = playlist.body.split('\n').find(line => line && !line.startsWith('#'));
+            result.adBreaks = (body.match(/#EXT-X-DISCONTINUITY\s*\n/g) || []).length;
+            const segment = firstPlaylistUri(body);
             if (segment) {
-                const response = await get(new URL(segment.trim(), url).href, 8000, { Range: 'bytes=0-4095' });
+                const response = await get(new URL(segment, url).href, 8000, { Range: 'bytes=0-4095' });
                 result.segment = String(response.status || response.error);
             }
         }
@@ -96,26 +112,29 @@ async function evaluate(id, source) {
     return result;
 }
 
-const sources = { ...builtInSources(), ...candidateSources(option('--candidates')) };
-const entries = Object.entries(sources);
-const results = [];
-let next = 0;
-await Promise.all(Array.from({ length: 6 }, async () => {
-    while (next < entries.length) {
-        const [id, source] = entries[next++];
-        results.push(await evaluate(id, source));
-        process.stderr.write('.');
-    }
-}));
-process.stderr.write('\n');
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename);
+if (isMain) {
+    const sources = { ...builtInSources(), ...candidateSources(option('--candidates')) };
+    const entries = Object.entries(sources);
+    const results = [];
+    let next = 0;
+    await Promise.all(Array.from({ length: 6 }, async () => {
+        while (next < entries.length) {
+            const [id, source] = entries[next++];
+            results.push(await evaluate(id, source));
+            process.stderr.write('.');
+        }
+    }));
+    process.stderr.write('\n');
 
-const total = QUERIES.length;
-results.sort((a, b) => a.group.localeCompare(b.group) || Number(a.adult) - Number(b.adult) || b.hits - a.hits || a.latencyMs - b.latencyMs);
-for (const r of results) {
-    console.log([
-        r.group === 'built-in' ? '内置' : '候选', r.id, r.name + (r.adult ? '（成人）' : '') + (r.family ? `［${r.family}］` : ''),
-        r.adult ? `接口${r.hits ? '正常' : '异常'}` : `命中 ${r.hits}/${total}`, `${r.latencyMs}ms`, `片库 ${r.library ?? '-'}`, `更新 ${r.updated || '-'}`,
-        `m3u8 ${r.playlist || '-'}`, `分片 ${r.segment || '-'}`, `广告段 ${r.adBreaks ?? '-'}`, r.note
-    ].join(' | '));
+    const total = QUERIES.length;
+    results.sort((a, b) => a.group.localeCompare(b.group) || Number(a.adult) - Number(b.adult) || b.hits - a.hits || a.latencyMs - b.latencyMs);
+    for (const r of results) {
+        console.log([
+            r.group === 'built-in' ? '内置' : '候选', r.id, r.name + (r.adult ? '（成人）' : '') + (r.family ? `［${r.family}］` : ''),
+            r.adult ? `接口${r.hits ? '正常' : '异常'}` : `命中 ${r.hits}/${total}`, `${r.latencyMs}ms`, `片库 ${r.library ?? '-'}`, `更新 ${r.updated || '-'}`,
+            `m3u8 ${r.playlist || '-'}`, `分片 ${r.segment || '-'}`, `广告段 ${r.adBreaks ?? '-'}`, r.note
+        ].join(' | '));
+    }
+    if (option('--json')) fs.writeFileSync(option('--json'), JSON.stringify(results, null, 2));
 }
-if (option('--json')) fs.writeFileSync(option('--json'), JSON.stringify(results, null, 2));

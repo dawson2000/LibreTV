@@ -61,18 +61,76 @@ function sanitizeHistoryUrl(rawUrl) {
 
 // 导入时按类型检查：格式不对的项跳过，不写进本地存储（否则页面读取时会出错）
 const isText = value => typeof value === 'string';
+const isBoolean = value => typeof value === 'boolean';
+const isPlainObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const isFiniteNumber = value => typeof value === 'number' && Number.isFinite(value);
+const isDateString = value => isText(value) && value.trim().length > 0 && !Number.isNaN(Date.parse(value));
+const isNonEmptyString = value => isText(value) && value.trim().length > 0 && value.length <= 128;
+const DANMAKU_MODE_VALUES = new Set(['off', 'light', 'normal', 'dense', 'full']);
+const VIDEO_ENHANCE_MODE_VALUES = new Set(['off', 'standard', 'sharp', 'restore']);
+
+const isSkipMarkEntry = entry => isPlainObject(entry) &&
+    (entry.enabled === undefined || isBoolean(entry.enabled)) &&
+    (entry.intro === undefined || (isFiniteNumber(entry.intro) && entry.intro >= 0)) &&
+    (entry.outro === undefined || (isFiniteNumber(entry.outro) && entry.outro >= 0)) &&
+    (entry.savedAt === undefined || isFiniteNumber(entry.savedAt));
+
+const CONFIG_RAW_SHAPES = {
+    defaultApiMigrationVersion: isNonEmptyString,
+    firstRunGuideSeen: isNonEmptyString,
+    sourceHealthCheckedAt: isDateString,
+    danmakuMode: value => DANMAKU_MODE_VALUES.has(value),
+    videoEnhanceMode: value => VIDEO_ENHANCE_MODE_VALUES.has(value),
+    libretvPlaybackRate: value => {
+        if (!isText(value) || !value.trim()) return false;
+        const rate = Number(value);
+        return Number.isFinite(rate) && rate >= 0.5 && rate <= 4;
+    }
+};
+
 const CONFIG_SHAPES = {
     selectedAPIs: value => Array.isArray(value) && value.every(isText),
-    customAPIs: value => Array.isArray(value) && value.every(api => api && typeof api === 'object' &&
+    customAPIs: value => Array.isArray(value) && value.every(api => isPlainObject(api) &&
         isText(api.url) && /^https?:\/\//i.test(api.url) && (api.name === undefined || isText(api.name)) &&
-        (api.detail === undefined || api.detail === '' || (isText(api.detail) && /^https?:\/\//i.test(api.detail)))),
-    viewingHistory: value => Array.isArray(value) && value.every(item => item && typeof item === 'object' &&
+        (api.detail === undefined || api.detail === '' || (isText(api.detail) && /^https?:\/\//i.test(api.detail))) &&
+        (api.isAdult === undefined || isBoolean(api.isAdult))),
+    yellowFilterEnabled: isBoolean,
+    adFilteringEnabled: isBoolean,
+    doubanEnabled: isBoolean,
+    hasInitializedDefaults: isBoolean,
+    autoplayEnabled: isBoolean,
+    viewingHistory: value => Array.isArray(value) && value.every(item => isPlainObject(item) &&
         isText(item.url) && Boolean(sanitizeHistoryUrl(item.url)) &&
         (item.episodeIndex === undefined || Number.isInteger(item.episodeIndex))),
-    videoSearchHistory: Array.isArray,
-    watchLaterV1: Array.isArray,
+    videoSearchHistory: value => Array.isArray(value) && value.every(item =>
+        isText(item) || (isPlainObject(item) && isText(item.text) && (item.timestamp === undefined || isFiniteNumber(item.timestamp)))),
+    watchLaterV1: value => Array.isArray(value) && value.every(item => isPlainObject(item) && isText(item.title)),
     userMovieTags: value => Array.isArray(value) && value.every(isText),
-    userTvTags: value => Array.isArray(value) && value.every(isText)
+    userTvTags: value => Array.isArray(value) && value.every(isText),
+    doubanFilterV1: value => isPlainObject(value) &&
+        (value.open === undefined || isBoolean(value.open)) &&
+        (value.movie === undefined || isPlainObject(value.movie)) &&
+        (value.tv === undefined || isPlainObject(value.tv)),
+    libretvSkipMarks: value => isPlainObject(value) && Object.values(value).every(isSkipMarkEntry),
+    sourceHealthReport: value => isPlainObject(value) &&
+        Array.isArray(value.sources) &&
+        (value.checkedAt === undefined || isDateString(value.checkedAt)) &&
+        (value.summary === undefined || isPlainObject(value.summary)) &&
+        (value.failedSourceIds === undefined || (Array.isArray(value.failedSourceIds) && value.failedSourceIds.every(isText))) &&
+        (value.disabledSourceIds === undefined || (Array.isArray(value.disabledSourceIds) && value.disabledSourceIds.every(isText))),
+    sourceAutopilotV1: value => isPlainObject(value) &&
+        (value.kept === undefined || isPlainObject(value.kept)) &&
+        (value.suggestions === undefined || (Array.isArray(value.suggestions) && value.suggestions.every(isText))),
+    sourceHealthHistoryV1: value => isPlainObject(value) &&
+        Object.values(value).every(entries => Array.isArray(entries) && entries.every(isPlainObject)),
+    sourcePlaybackQualityV1: value => isPlainObject(value) &&
+        Object.values(value).every(entries => Array.isArray(entries) && entries.every(isPlainObject)),
+    sourceBenchmarkV1: value => isPlainObject(value) &&
+        (value.at === undefined || isFiniteNumber(value.at)) &&
+        (value.light === undefined || isBoolean(value.light)) &&
+        (value.mode === undefined || isText(value.mode)) &&
+        (value.results === undefined || (isPlainObject(value.results) && Object.values(value.results).every(isPlainObject))) &&
+        (value.undo === undefined || value.undo === null || (isPlainObject(value.undo) && (value.undo.selected === undefined || (Array.isArray(value.undo.selected) && value.undo.selected.every(isText)))))
 };
 
 const MAX_DOUBAN_TAG_LENGTH = 24;
@@ -98,9 +156,12 @@ function sanitizeTagList(value) {
 }
 
 function isValidConfigValue(key, text) {
+    if (typeof text !== 'string') return false;
+    const rawCheck = CONFIG_RAW_SHAPES[key];
+    if (rawCheck) return rawCheck(text);
     const check = CONFIG_SHAPES[key];
-    if (!check) return true;
-    try { return check(JSON.parse(text)); } catch (error) { return false; }
+    if (!check) return false;
+    try { return check(JSON.parse(text)); } catch { return false; }
 }
 
 const allowedKeys = new Set(CONFIG_STORAGE_KEYS);

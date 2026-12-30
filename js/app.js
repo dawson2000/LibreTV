@@ -651,6 +651,42 @@ function removeCustomApi(index) {
     showToast('已移除自定义API: ' + apiName, 'info');
 }
 
+let popStateListenerBound = false;
+
+function getSearchQueryFromLocation(loc = window.location, state = window.history?.state) {
+    const pathname = String(loc?.pathname || '');
+    if (pathname.startsWith('/s=')) {
+        try {
+            return decodeURIComponent(pathname.slice(3)).trim();
+        } catch {
+            return '';
+        }
+    }
+    try {
+        const params = new URLSearchParams(String(loc?.search || ''));
+        const paramQuery = String(params.get('s') || '').trim();
+        if (paramQuery) return paramQuery;
+    } catch {
+        // 忽略无效查询串
+    }
+    if (pathname && pathname !== '/' && pathname !== '/index.html' && state && typeof state.search === 'string') {
+        return state.search.trim();
+    }
+    return '';
+}
+
+function handlePopState(event) {
+    const keyword = getSearchQueryFromLocation(window.location, event?.state);
+    if (!keyword) {
+        resetSearchArea({ pushHistory: false });
+        return;
+    }
+    const input = document.getElementById('searchInput');
+    if (input) input.value = keyword;
+    if (typeof toggleClearButton === 'function') toggleClearButton();
+    void search({ skipHistory: true });
+}
+
 // 设置事件监听器
 function setupEventListeners() {
     // 回车搜索
@@ -659,6 +695,12 @@ function setupEventListeners() {
             search();
         }
     });
+
+    // 浏览器前进/后退时同步首页或对应搜索结果（不再重复 pushState）
+    if (!popStateListenerBound && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        popStateListenerBound = true;
+        window.addEventListener('popstate', handlePopState);
+    }
 
     // 点击外部关闭设置面板（历史面板外部点击由 ui.js 统一处理）
     document.addEventListener('click', function (e) {
@@ -747,7 +789,8 @@ function setupEventListeners() {
 }
 
 // 重置搜索区域
-function resetSearchArea() {
+function resetSearchArea({ pushHistory = true } = {}) {
+    cancelActiveSearch();
     // 清理搜索结果
     document.getElementById('results').innerHTML = '';
     document.getElementById('searchInput').value = '';
@@ -775,21 +818,21 @@ function resetSearchArea() {
     }
 
     // 重置URL为主页
+    const homeTitle = `LibreTV - 免费在线视频搜索与观看平台`;
     try {
-        window.history.pushState(
-            {},
-            `LibreTV - 免费在线视频搜索与观看平台`,
-            `/`
-        );
+        if (pushHistory) {
+            window.history.pushState({}, homeTitle, `/`);
+        }
         // 更新页面标题
-        document.title = `LibreTV - 免费在线视频搜索与观看平台`;
+        document.title = homeTitle;
     } catch (e) {
         console.error('更新浏览器历史失败:', e);
     }
 }
 
 // 搜索功能 - 修改为支持多选API和多页结果
-async function search() {
+async function search(options = {}) {
+    const skipHistory = options?.skipHistory === true;
     // 强化的密码保护校验 - 防止绕过
     try {
         if (window.ensurePasswordProtection) {
@@ -843,7 +886,9 @@ async function search() {
     document.getElementById('watchLater')?.classList.add('hidden');
     const releaseLoading = () => { if (loadingVisible) { hideLoading(); loadingVisible = false; } };
     try {
-        window.history.pushState({search: query}, `搜索: ${query} - LibreTV`, `/s=${encodeURIComponent(query)}`);
+        if (!skipHistory) {
+            window.history.pushState({search: query}, `搜索: ${query} - LibreTV`, `/s=${encodeURIComponent(query)}`);
+        }
         document.title = `搜索: ${query} - LibreTV`;
     } catch (error) { console.warn('更新浏览器历史失败:', error); }
     let renderRafId = null;
@@ -1635,49 +1680,6 @@ function playVideo(url, vod_name, sourceCode, episodeIndex = 0, vodId = '', meta
     window.location.href = playerUrlObj.toString();
 }
 
-// 弹出播放器页面
-function showVideoPlayer(url) {
-    // 在打开播放器前，隐藏详情弹窗
-    const detailModal = document.getElementById('modal');
-    if (detailModal) {
-        detailModal.classList.add('hidden');
-    }
-    // 临时隐藏搜索结果和豆瓣区域，防止高度超出播放器而出现滚动条
-    document.getElementById('resultsArea').classList.add('hidden');
-    document.getElementById('doubanArea').classList.add('hidden');
-    // 在框架中打开播放页面
-    videoPlayerFrame = document.createElement('iframe');
-    videoPlayerFrame.id = 'VideoPlayerFrame';
-    videoPlayerFrame.className = 'fixed w-full h-screen z-40';
-    videoPlayerFrame.src = url;
-    document.body.appendChild(videoPlayerFrame);
-    // 将焦点移入iframe
-    videoPlayerFrame.focus();
-}
-
-// 关闭播放器页面
-function closeVideoPlayer(home = false) {
-    videoPlayerFrame = document.getElementById('VideoPlayerFrame');
-    if (videoPlayerFrame) {
-        videoPlayerFrame.remove();
-        // 恢复搜索结果显示
-        document.getElementById('resultsArea').classList.remove('hidden');
-        // 关闭播放器时也隐藏详情弹窗
-        const detailModal = document.getElementById('modal');
-        if (detailModal) {
-            detailModal.classList.add('hidden');
-        }
-        // 如果启用豆瓣区域则显示豆瓣区域
-        if (localStorage.getItem('doubanEnabled') === 'true') {
-            document.getElementById('doubanArea').classList.remove('hidden');
-        }
-    }
-    if (home) {
-        // 刷新主页
-        window.location.href = '/'
-    }
-}
-
 // 辅助函数用于渲染剧集按钮（使用当前的排序状态）
 function renderEpisodes(vodName, sourceCode, vodId) {
     const episodes = episodesReversed ? [...currentEpisodes].reverse() : currentEpisodes;
@@ -1827,12 +1829,13 @@ async function importConfigFromUrl() {
                 throw '响应不是有效的JSON格式';
             }
             await importConfigPayload(config);
+            removeModal();
+            document.getElementById('showImportBoxModal')?.remove?.();
         } catch (error) {
             const message = typeof error === 'string' ? error : (error?.message || '导入配置失败');
             showToast(`从URL导入配置出错 (${message})`, 'error');
         } finally {
             hideLoading();
-            removeModal();
         }
     });
 
@@ -1859,9 +1862,11 @@ async function importConfigPayload(config) {
 // 配置文件导入功能
 async function importConfig() {
     showImportBox(async (file) => {
+        if (!file) return false;
         try {
-            // 检查文件类型
-            if (!(file.type === 'application/json' || file.name.endsWith('.json'))) throw '文件类型不正确';
+            // 检查文件类型（扩展名转小写以兼容 .JSON）
+            const fileName = typeof file.name === 'string' ? file.name.toLowerCase() : '';
+            if (!(file.type === 'application/json' || fileName.endsWith('.json'))) throw '文件类型不正确';
 
             // 检查文件大小
             if (file.size > 1024 * 1024 * 10) throw new Error('文件大小超过 10MB');
@@ -1876,9 +1881,11 @@ async function importConfig() {
 
             const config = JSON.parse(content);
             await importConfigPayload(config);
+            return true;
         } catch (error) {
             const message = typeof error === 'string' ? error : (error?.message || '配置文件格式错误');
             showToast(`配置文件读取出错 (${message})`, 'error');
+            return false;
         }
     });
 }

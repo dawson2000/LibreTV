@@ -58,27 +58,6 @@
     min-height: 0;
 }
 
-/* Toast 提示 */
-.toast {
-    position: fixed;
-    top: 1rem;
-    left: 50%;
-    transform: translateX(-50%) translateY(-100%);
-    background-color: #ef4444;
-    color: white;
-    padding: 0.75rem 1.5rem;
-    border-radius: 0.5rem;
-    box-shadow: 0 0.25rem 0.75rem rgba(0, 0, 0, 0.3);
-    transition: all 0.3s;
-    opacity: 0;
-    z-index: 50;
-}
-
-.toast.show {
-    transform: translateX(-50%) translateY(0);
-    opacity: 1;
-}
-
 .loading-spinner {
     width: 2rem;
     height: 2rem;

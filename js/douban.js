@@ -355,34 +355,15 @@ function initDouban() {
     const moreButton = document.getElementById('douban-more');
     if (moreButton) moreButton.onclick = () => loadDoubanFilterResults(false);
 
-    // 设置豆瓣开关的初始状态
+    // 设置豆瓣开关的初始状态（外观由 theme.css 的 :checked 选择器驱动）
     const doubanToggle = document.getElementById('doubanToggle');
     if (doubanToggle) {
         const isEnabled = localStorage.getItem('doubanEnabled') === 'true';
         doubanToggle.checked = isEnabled;
-        
-        // 设置开关外观
-        const toggleBg = doubanToggle.nextElementSibling;
-        const toggleDot = toggleBg.nextElementSibling;
-        if (isEnabled) {
-            toggleBg.classList.add('bg-pink-600');
-            toggleDot.classList.add('translate-x-6');
-        }
-        
+
         // 添加事件监听
         doubanToggle.addEventListener('change', function(e) {
-            const isChecked = e.target.checked;
-            localStorage.setItem('doubanEnabled', isChecked);
-            
-            // 更新开关外观
-            if (isChecked) {
-                toggleBg.classList.add('bg-pink-600');
-                toggleDot.classList.add('translate-x-6');
-            } else {
-                toggleBg.classList.remove('bg-pink-600');
-                toggleDot.classList.remove('translate-x-6');
-            }
-            
+            localStorage.setItem('doubanEnabled', e.target.checked);
             // 更新显示状态
             updateDoubanVisibility();
         });

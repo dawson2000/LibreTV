@@ -4,15 +4,17 @@
 import http from 'node:http';
 import { readFileSync, realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { handleApi } from './api.mjs';
 import { probeSourceTiers, useSources } from './catalog.mjs';
-import { buildApiCorsHeaders } from './http-utils.mjs';
+import {
+  attachConnectRejector,
+  createNodeApiV1Handler,
+  sendNodeResponse
+} from './node-api-adapter.mjs';
 import { fetchText } from './node-fetch.mjs';
 import { SITES } from './shared.mjs';
 
 const adFilter = readFileSync(new URL('../js/hls-ad-filter.js', import.meta.url), 'utf8');
 const MAX_CONCURRENT_REQUESTS = 64;
-const FORBIDDEN_FETCH_METHODS = new Set(['CONNECT', 'TRACE', 'TRACK']);
 
 export function createServer({
   apiKey,
@@ -20,122 +22,58 @@ export function createServer({
   maxConcurrent = MAX_CONCURRENT_REQUESTS,
   corsOrigin = process.env.CORS_ORIGIN ?? ''
 }) {
-  const corsHeaders = buildApiCorsHeaders(corsOrigin);
-  let active = 0;
+  const handleApiV1 = createNodeApiV1Handler({
+    apiKey,
+    fetchText: fetcher,
+    maxConcurrent,
+    corsOrigin
+  });
+
   const server = http.createServer(async (req, res) => {
     if (typeof req.url !== 'string' || !req.url.startsWith('/') || req.url.startsWith('//')) {
-      res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' });
-      res.end('Bad Request');
+      sendNodeResponse(req, res, 400, 'Bad Request', {
+        'content-type': 'text/plain; charset=utf-8',
+        'x-content-type-options': 'nosniff'
+      });
       return;
     }
     let reqUrl;
     try {
       reqUrl = new URL(req.url, 'http://localhost');
     } catch {
-      res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' });
-      res.end('Bad Request');
+      sendNodeResponse(req, res, 400, 'Bad Request', {
+        'content-type': 'text/plain; charset=utf-8',
+        'x-content-type-options': 'nosniff'
+      });
       return;
     }
     const { pathname } = reqUrl;
     const isApiV1 = pathname === '/api/v1' || pathname.startsWith('/api/v1/');
     const method = String(req.method || '').toUpperCase();
 
-    if (isApiV1 && method === 'OPTIONS') {
-      res.writeHead(204, {
-        ...corsHeaders,
-        'cache-control': 'no-store',
-        'x-content-type-options': 'nosniff'
-      });
-      res.end();
-      return;
-    }
-
-    if (active >= maxConcurrent) {
-      res.writeHead(503, {
-        ...(isApiV1 ? corsHeaders : {}),
-        'content-type': 'application/json; charset=utf-8',
-        'cache-control': 'no-store',
-        'x-content-type-options': 'nosniff'
-      });
-      res.end(JSON.stringify({ error: { code: 'busy', message: '服务繁忙，请稍后重试' } }));
-      return;
-    }
-    active++;
-    const controller = new AbortController();
-    const onAborted = () => controller.abort();
-    const onClose = () => {
-      if (!res.writableEnded) controller.abort();
-    };
-    req.once('aborted', onAborted);
-    res.once('close', onClose);
     try {
-      let response;
       if (isApiV1) {
-        if (FORBIDDEN_FETCH_METHODS.has(method)) {
-          response = Response.json(
-            { error: { code: 'method_not_allowed', message: 'API 只读，只接受 GET' } },
-            {
-              status: 405,
-              headers: {
-                ...corsHeaders,
-                allow: 'GET',
-                'cache-control': 'no-store',
-                'x-content-type-options': 'nosniff'
-              }
-            }
-          );
-        } else {
-          response = await handleApi(new Request(reqUrl, {
-            method,
-            headers: { authorization: req.headers.authorization || '', 'x-api-key': String(req.headers['x-api-key'] || '') },
-            signal: controller.signal
-          }), { apiKey, fetchText: fetcher, signal: controller.signal });
-        }
-      } else if (pathname === '/js/hls-ad-filter.js' && (method === 'GET' || method === 'HEAD')) {
-        response = new Response(method === 'HEAD' ? null : adFilter, {
-          headers: {
-            'content-type': 'text/javascript; charset=utf-8',
-            'cache-control': 'no-cache',
-            'x-content-type-options': 'nosniff'
-          }
+        await handleApiV1(req, res, reqUrl);
+        return;
+      }
+      if (pathname === '/js/hls-ad-filter.js' && (method === 'GET' || method === 'HEAD')) {
+        sendNodeResponse(req, res, 200, adFilter, {
+          'content-type': 'text/javascript; charset=utf-8',
+          'cache-control': 'no-cache',
+          'x-content-type-options': 'nosniff'
         });
-      } else {
-        response = new Response(null, { status: 404, headers: { 'x-content-type-options': 'nosniff' } });
+        return;
       }
-      if (res.writableEnded || res.destroyed) return;
-      const outHeaders = Object.fromEntries(response.headers);
-      if (isApiV1) {
-        Object.assign(outHeaders, corsHeaders);
-      }
-      res.writeHead(response.status, outHeaders);
-      if (method === 'HEAD') res.end();
-      else res.end(Buffer.from(await response.arrayBuffer()));
+      sendNodeResponse(req, res, 404, null, { 'x-content-type-options': 'nosniff' });
     } catch (error) {
-      if (!controller.signal.aborted) {
+      if (!req.destroyed && !res.destroyed && error?.name !== 'AbortError') {
         console.error('请求处理失败:', error?.message || error);
       }
       if (!res.headersSent && !res.destroyed) res.writeHead(500, { 'x-content-type-options': 'nosniff' });
       if (!res.writableEnded && !res.destroyed) res.end();
-    } finally {
-      req.removeListener('aborted', onAborted);
-      res.removeListener('close', onClose);
-      active--;
     }
   });
-  const methodNotAllowedBody = JSON.stringify({ error: { code: 'method_not_allowed', message: 'API 只读，只接受 GET' } });
-  server.on('connect', (_req, socket) => {
-    socket.on('error', () => {});
-    socket.end(
-      'HTTP/1.1 405 Method Not Allowed\r\n' +
-      'Allow: GET\r\n' +
-      'Cache-Control: no-store\r\n' +
-      'X-Content-Type-Options: nosniff\r\n' +
-      'Content-Type: application/json; charset=utf-8\r\n' +
-      `Content-Length: ${Buffer.byteLength(methodNotAllowedBody)}\r\n` +
-      'Connection: close\r\n\r\n' +
-      methodNotAllowedBody
-    );
-  });
+  attachConnectRejector(server, { allow: 'GET', message: 'API 只读，只接受 GET' });
   server.requestTimeout = 30_000;
   server.headersTimeout = 10_000;
   server.keepAliveTimeout = 5_000;
@@ -143,7 +81,7 @@ export function createServer({
 }
 
 export async function refreshSources(fetcher = fetchText, signal, onTiers) {
-  const tiers = await probeSourceTiers(fetcher, signal);
+  const tiers = await probeSourceTiers(fetcher, signal, { bypassCache: true });
   if (signal?.aborted) return [];
   const found = [...tiers.first, ...tiers.then];
   // 一个都连不上多半是服务器自己断网，保留原来的名单

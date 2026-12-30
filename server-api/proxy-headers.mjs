@@ -46,14 +46,20 @@ export const DROPPED_PROXY_HEADERS = new Set(DROPPED_PROXY_HEADER_LIST);
 
 export const HSTS_HEADER = 'max-age=31536000; includeSubDomains';
 export const PERMISSIONS_POLICY = 'camera=(), microphone=(), geolocation=()';
+export const HTML_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; media-src 'self' blob: https: http:; connect-src 'self' https: http: blob: data:; worker-src 'self' blob:; frame-ancestors 'self'; base-uri 'self'; object-src 'none'";
 export const PROXY_CONTENT_SECURITY_POLICY = "sandbox; default-src 'none'";
 export const ACTIVE_CONTENT_MEDIA_TYPE_RE = /(?:html|xml|javascript|ecmascript)/i;
 export const NO_STORE_CONTENT_TYPE_RE = /json|xml|text\/event-stream/i;
 export const UPSTREAM_AUTH_STATUSES = Object.freeze(new Set([401, 407]));
+export const NULL_BODY_STATUSES = Object.freeze(new Set([204, 205, 304]));
 const MAX_AGE_DIRECTIVE_RE = /^max-age\s*=\s*"?(\d+)"?$/i;
 
 export function isUpstreamAuthStatus(status) {
   return UPSTREAM_AUTH_STATUSES.has(Number(status));
+}
+
+export function isNullBodyStatus(status) {
+  return NULL_BODY_STATUSES.has(Number(status));
 }
 
 export function getMediaType(contentType) {
