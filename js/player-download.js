@@ -10,6 +10,27 @@
 
     const isM3u8 = url => window.PlayerUrlUtils.isM3u8Url(url);
 
+    function isSameOriginAuthUrl(rawUrl) {
+        const value = String(rawUrl || '').trim();
+        if (!value) return false;
+        const origin = (typeof location !== 'undefined' && location?.origin && location.origin !== 'null')
+            ? location.origin
+            : (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+                ? window.location.origin
+                : '');
+        if (!origin) return false;
+        try {
+            const parsed = new URL(value, origin);
+            if (parsed.origin !== origin || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+                return false;
+            }
+            return parsed.pathname.startsWith('/proxy/') || parsed.pathname === '/proxy'
+                || parsed.pathname.startsWith('/api/') || parsed.pathname === '/api';
+        } catch {
+            return false;
+        }
+    }
+
     function resolveUrl(uri, base) {
         try { return new URL(uri, base).href; } catch { return uri; }
     }
@@ -150,7 +171,7 @@
                 const response = await fetch(url, { signal, headers: range ? { Range: `bytes=${range.start}-${range.end}` } : undefined });
                 if (!response.ok) {
                     await response.body?.cancel?.().catch(() => {});
-                    if (response.status === 401) window.handleAuthExpired?.();
+                    if (response.status === 401 && isSameOriginAuthUrl(response.url || url)) window.handleAuthExpired?.();
                     const error = new Error(`HTTP ${response.status}`);
                     if (response.status === 401 || response.status === 403 || response.status === 404) {
                         error.noRetry = true;
@@ -309,7 +330,7 @@
                 // A plain video file: stream it straight through.
                 const response = await fetch(url, { signal });
                 if (!response.ok || !response.body) {
-                    if (response.status === 401) window.handleAuthExpired?.();
+                    if (response.status === 401 && isSameOriginAuthUrl(response.url || url)) window.handleAuthExpired?.();
                     await response.body?.cancel?.().catch(() => {});
                     throw new Error(`HTTP ${response.status}`);
                 }

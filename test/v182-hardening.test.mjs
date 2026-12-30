@@ -750,71 +750,102 @@ test('v1.8.2 js/player.js preserves target episode progress, counts fatal errors
   assert.match(playEpisodeBody, /if\s*\(isWebkit\s*\|\|\s*!art\)/, 'playEpisode() must guard !art');
 
   // 7b) Extract and execute the HLS ERROR handler logic against simulated events
+  const helperStart = playerSrc.indexOf('function isSameOriginAuthUrl(rawUrl)');
+  const helperEnd = playerSrc.indexOf('\nasync function resolvePlayableEpisodeFromDetail', helperStart);
+  assert.ok(helperStart > 0 && helperEnd > helperStart);
+  const helperSnippet = playerSrc.slice(helperStart, helperEnd);
   const handlerStart = playerSrc.indexOf('hls.on(Hls.Events.ERROR, function (event, data) {');
   const handlerEnd = playerSrc.indexOf('\n                // 监听分段加载事件', handlerStart);
   assert.ok(handlerStart > 0 && handlerEnd > handlerStart);
   const handlerSnippet = playerSrc.slice(handlerStart, handlerEnd);
 
-  const loadingEl = { style: { display: 'flex' } };
-  const shownErrors = [];
-  const scheduledDelays = [];
-  let startLoadCalls = 0;
-  let authExpiredCalls = 0;
-  let errorCallback = null;
+  const enhSandbox = { window: {}, console, URL, location: { origin: 'https://tv.example' } };
+  vm.runInNewContext(await readProjectFile('js/player-enhancements.js'), enhSandbox);
 
-  const hlsMock = {
-    on(_evt, fn) { errorCallback = fn; },
-    startLoad() { startLoadCalls++; },
-    recoverMediaError() {}
+  const createHandler = url => {
+    const loadingEl = { style: { display: 'flex' } };
+    const shownErrors = [];
+    const scheduledDelays = [];
+    let startLoadCalls = 0;
+    let authExpiredCalls = 0;
+    let errorCallback = null;
+
+    const hlsMock = {
+      on(_evt, fn) { errorCallback = fn; },
+      startLoad() { startLoadCalls++; },
+      recoverMediaError() {},
+      swapAudioCodec() {}
+    };
+    const sandbox = {
+      URL,
+      location: { origin: 'https://tv.example' },
+      Hls: {
+        Events: { ERROR: 'ERROR' },
+        ErrorTypes: { NETWORK_ERROR: 'NETWORK_ERROR', MEDIA_ERROR: 'MEDIA_ERROR' }
+      },
+      hls: hlsMock,
+      currentHls: hlsMock,
+      url,
+      playbackStarted: false,
+      errorCount: 0,
+      bufferAppendErrorCount: 0,
+      errorDisplayed: false,
+      hlsNetworkRetryTimer: null,
+      recovery: {},
+      startupRecovery: enhSandbox.window.PlayerEnhancements.createPlaybackRecovery({ maxNetworkRetries: 2, maxMediaRecoveries: 3 }),
+      document: { getElementById: id => (id === 'player-loading' ? loadingEl : null) },
+      window: { location: { origin: 'https://tv.example' }, handleAuthExpired: () => { authExpiredCalls++; } },
+      classifyPlaybackError: data => data.details || 'err',
+      showError: err => shownErrors.push(err),
+      recoverMidPlayback: () => {},
+      clearTimeout: () => {},
+      setTimeout: (fn, delay) => { scheduledDelays.push({ fn, delay }); return scheduledDelays.length; }
+    };
+    vm.runInNewContext(`${helperSnippet}\n${handlerSnippet}`, sandbox);
+    assert.equal(typeof errorCallback, 'function');
+    return {
+      emit: data => errorCallback('ERROR', data),
+      loadingEl,
+      shownErrors,
+      scheduledDelays,
+      sandbox,
+      getStartLoadCalls: () => startLoadCalls,
+      getAuthExpiredCalls: () => authExpiredCalls
+    };
   };
-  const sandbox = {
-    Hls: {
-      Events: { ERROR: 'ERROR' },
-      ErrorTypes: { NETWORK_ERROR: 'NETWORK_ERROR', MEDIA_ERROR: 'MEDIA_ERROR' }
-    },
-    hls: hlsMock,
-    currentHls: hlsMock,
-    url: 'https://cdn.example/live.m3u8',
-    playbackStarted: false,
-    errorCount: 0,
-    bufferAppendErrorCount: 0,
-    errorDisplayed: false,
-    hlsNetworkRetryTimer: null,
-    recovery: {},
-    document: { getElementById: id => (id === 'player-loading' ? loadingEl : null) },
-    window: { handleAuthExpired: () => { authExpiredCalls++; } },
-    classifyPlaybackError: data => data.details || 'err',
-    showError: err => shownErrors.push(err),
-    recoverMidPlayback: () => {},
-    clearTimeout: () => {},
-    setTimeout: (fn, delay) => { scheduledDelays.push({ fn, delay }); return scheduledDelays.length; }
-  };
-  vm.runInNewContext(handlerSnippet, sandbox);
-  assert.equal(typeof errorCallback, 'function');
+
+  const direct = createHandler('https://cdn.example/live.m3u8');
 
   // 10 non-fatal errors must NOT increment errorCount or display error
   for (let i = 0; i < 10; i++) {
-    errorCallback('ERROR', { fatal: false, type: 'MEDIA_ERROR', details: 'bufferStalledError' });
+    direct.emit({ fatal: false, type: 'MEDIA_ERROR', details: 'bufferStalledError' });
   }
-  assert.equal(sandbox.errorCount, 0, 'non-fatal errors must not increment errorCount');
-  assert.equal(shownErrors.length, 0);
+  assert.equal(direct.sandbox.errorCount, 0, 'non-fatal errors must not increment errorCount');
+  assert.equal(direct.shownErrors.length, 0);
 
-  // 401 hides #player-loading and calls handleAuthExpired without incrementing errorCount
-  errorCallback('ERROR', { fatal: true, type: 'NETWORK_ERROR', response: { code: 401 } });
-  assert.equal(loadingEl.style.display, 'none', '401 must hide #player-loading');
-  assert.equal(authExpiredCalls, 1);
-  assert.equal(sandbox.errorCount, 0);
+  // Direct third-party 401 must NOT trigger handleAuthExpired; it shows playback error immediately
+  direct.emit({ fatal: true, type: 'NETWORK_ERROR', details: 'manifestLoadError', response: { code: 401 } });
+  assert.equal(direct.getAuthExpiredCalls(), 0, 'direct third-party 401 must not trigger logout');
+  assert.equal(direct.shownErrors.length, 1);
+  assert.equal(direct.scheduledDelays.length, 0);
+
+  // Same-origin /proxy/ 401 hides #player-loading and calls handleAuthExpired without incrementing errorCount
+  const proxied = createHandler('/proxy/https%3A%2F%2Fcdn.example%2Flive.m3u8');
+  proxied.emit({ fatal: true, type: 'NETWORK_ERROR', response: { code: 401 } });
+  assert.equal(proxied.loadingEl.style.display, 'none', '401 must hide #player-loading');
+  assert.equal(proxied.getAuthExpiredCalls(), 1);
+  assert.equal(proxied.sandbox.errorCount, 0);
 
   // Fatal network errors increment errorCount and use backoff timers (not tight sync loop)
-  errorCallback('ERROR', { fatal: true, type: 'NETWORK_ERROR', details: 'fragLoadError', response: { code: 500 } });
-  errorCallback('ERROR', { fatal: true, type: 'NETWORK_ERROR', details: 'fragLoadError', response: { code: 500 } });
-  assert.equal(sandbox.errorCount, 2);
-  assert.equal(startLoadCalls, 0, 'network retries must be scheduled via backoff timer');
-  assert.deepEqual(scheduledDelays.map(d => d.delay), [1000, 2000]);
+  proxied.emit({ fatal: true, type: 'NETWORK_ERROR', details: 'fragLoadError', response: { code: 500 } });
+  proxied.emit({ fatal: true, type: 'NETWORK_ERROR', details: 'fragLoadError', response: { code: 500 } });
+  assert.equal(proxied.sandbox.errorCount, 2);
+  assert.equal(proxied.getStartLoadCalls(), 0, 'network retries must be scheduled via backoff timer');
+  assert.deepEqual(proxied.scheduledDelays.map(d => d.delay), [1000, 2000]);
 
   // 404 immediately shows error without further retry scheduling
-  errorCallback('ERROR', { fatal: true, type: 'NETWORK_ERROR', details: 'manifestLoadError', response: { code: 404 } });
-  assert.equal(shownErrors.length, 1);
+  proxied.emit({ fatal: true, type: 'NETWORK_ERROR', details: 'manifestLoadError', response: { code: 404 } });
+  assert.equal(proxied.shownErrors.length, 1);
 });
 
 // ---------------------------------------------------------------------------
@@ -1000,21 +1031,36 @@ test('v1.8.2 js/player-download.js rejects Range 200, stops 401 retries, require
   );
   assert.ok(rangeAttempts.size >= 1 && [...rangeAttempts.values()].every(n => n === 1), 'Range 200 OK must never retry');
 
-  // 9c) 401 does NOT retry and invokes handleAuthExpired()
+  // 9c) 401 does NOT retry; direct upstream does NOT log out, same-origin /proxy/ invokes handleAuthExpired()
   fetchCalls = 0;
   authExpired = 0;
   mockFetch = async url => {
     if (String(url).endsWith('.m3u8')) {
       return textResponse('#EXTM3U\n#EXTINF:5,\nseg.ts\n');
     }
-    return { ok: false, status: 401, body: { cancel: async () => {} } };
+    return { ok: false, status: 401, url: String(url), body: { cancel: async () => {} } };
   };
   await assert.rejects(
     () => createJob({ url: 'https://cdn.example/auth.m3u8', fileName: 'ep2', format: 'ts' }).promise,
     /HTTP 401/
   );
   assert.equal(fetchCalls, 2, '401 must not retry');
-  assert.equal(authExpired, 1, '401 must invoke handleAuthExpired');
+  assert.equal(authExpired, 0, 'direct upstream 401 must not invoke handleAuthExpired');
+
+  fetchCalls = 0;
+  authExpired = 0;
+  mockFetch = async url => {
+    if (String(url).includes('auth.m3u8')) {
+      return textResponse('#EXTM3U\n#EXTINF:5,\n/proxy/https%3A%2F%2Fcdn.example%2Fseg.ts\n');
+    }
+    return { ok: false, status: 401, body: { cancel: async () => {} } };
+  };
+  await assert.rejects(
+    () => createJob({ url: '/proxy/https%3A%2F%2Fcdn.example%2Fauth.m3u8', fileName: 'ep2', format: 'ts' }).promise,
+    /HTTP 401/
+  );
+  assert.equal(fetchCalls, 2, 'proxied 401 must not retry');
+  assert.equal(authExpired, 1, 'same-origin /proxy/ 401 must invoke handleAuthExpired');
 
   // 9d) fMP4 playlist with format:'ts' forces .mp4 filename & video/mp4 mime in blob fallback
   savedBlobs.length = 0;

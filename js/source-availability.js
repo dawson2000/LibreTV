@@ -21,7 +21,9 @@
     function selectedSources() {
         const ids = window.SourceUtils.getSelectedSourceIds(window.DEFAULT_SELECTED_APIS || []);
         const normalizedIds = ids.length ? ids : (window.DEFAULT_SELECTED_APIS || []);
-        const filtered = localStorage.getItem('yellowFilterEnabled') === 'true';
+        const filtered = typeof window.isYellowFilterEnabled === 'function'
+            ? window.isYellowFilterEnabled()
+            : (() => { try { return localStorage.getItem('yellowFilterEnabled') !== 'false'; } catch { return true; } })();
         return normalizedIds.filter(id => {
             const context = window.getApiSearchContext?.(id);
             const adult = window.API_SITES?.[id]?.adult || (id.startsWith('custom_') && window.getCustomApiInfo?.(id.slice(7))?.isAdult);

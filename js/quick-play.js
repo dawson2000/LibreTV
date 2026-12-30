@@ -112,7 +112,9 @@
     async function discover(session) {
         const signal = session.abortController?.signal;
         const selected = read('selectedAPIs', DEFAULT_SELECTED_APIS);
-        const protectedContent = safeGetItem('yellowFilterEnabled') === 'true';
+        const protectedContent = typeof window.isYellowFilterEnabled === 'function'
+            ? window.isYellowFilterEnabled()
+            : safeGetItem('yellowFilterEnabled') !== 'false';
         const ranked = window.SourceAutopilot ? window.SourceAutopilot.rank(selected) : selected;
         const sources = [...new Set([session.history?.sourceName, session.request.source, ...ranked].filter(Boolean))]
             .filter(source => !protectedContent || !(API_SITES[source]?.adult || (source.startsWith('custom_') && getCustomApiInfo(source.slice(7))?.isAdult)));

@@ -182,6 +182,14 @@ function setSelectedSourceIds(sourceIds) {
     return false;
 }
 
+function isYellowFilterEnabled(storage = (typeof localStorage !== 'undefined' ? localStorage : null)) {
+    try {
+        return storage?.getItem('yellowFilterEnabled') !== 'false';
+    } catch {
+        return true;
+    }
+}
+
 async function mapWithConcurrency(items, limit, mapper, onResult) {
     const list = Array.from(items || []);
     if (list.length === 0) return [];
@@ -231,6 +239,7 @@ window.setImageProxyFallback = setImageProxyFallback;
 window.setImagePlaceholder = setImagePlaceholder;
 window.getCustomApiInfo = getCustomApiInfo;
 window.getDetailApiParamsForSource = getDetailApiParamsForSource;
+window.isYellowFilterEnabled = isYellowFilterEnabled;
 window.SourceUtils = SourceUtils;
 
 
