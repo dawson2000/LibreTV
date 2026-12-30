@@ -1,4 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">LibreTV</string>
+    <string name="setup_intro">输入你部署的 LibreTV 网站地址，只需要输入一次，之后打开 App 会直接进入。</string>
+    <string name="setup_url_hint">例如 tv.example.com 或 http://nas:8080</string>
+    <string name="setup_invalid_url">请输入正确的网址，例如 tv.example.com、https://tv.example.com 或 http://nas:8080</string>
+    <string name="action_open">打开</string>
+    <string name="action_retry">重试</string>
+    <string name="action_change_site">更换网址</string>
+    <string name="error_open_site_title">打不开网站</string>
+    <string name="error_open_site_message">%1$s\n\n%2$s\n\n请检查网络，或确认网址是否正确。</string>
+    <string name="error_tv_dlna_unsupported">电视版不支持 DLNA 投屏</string>
+    <string name="error_dlna_discover_failed">查找失败：%1$s</string>
+    <string name="error_dlna_device_not_found">找不到这台设备，请重新搜索</string>
+    <string name="error_dlna_unknown_action">未知操作：%1$s</string>
 </resources>

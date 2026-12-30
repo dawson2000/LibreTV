@@ -34,14 +34,37 @@ public class MainActivityUrlTest {
     }
 
     @Test
+    public void normalizeSiteUrl_lanHostsAndIpv6Literals() {
+        assertEquals("http://nas:8080/", MainActivity.normalizeSiteUrl("http://nas:8080"));
+        assertEquals("http://nas/", MainActivity.normalizeSiteUrl("http://nas:80"));
+        assertEquals("http://libretv/", MainActivity.normalizeSiteUrl("http://libretv"));
+        assertEquals("https://libretv/tv/", MainActivity.normalizeSiteUrl("https://libretv/tv"));
+        assertEquals("https://nas:8080/", MainActivity.normalizeSiteUrl("nas:8080"));
+        assertEquals("http://home-nas:3000/app/", MainActivity.normalizeSiteUrl("http://HOME-NAS:3000/app"));
+        assertEquals("http://[::1]:8080/", MainActivity.normalizeSiteUrl("http://[::1]:8080"));
+        assertEquals("http://[::1]/", MainActivity.normalizeSiteUrl("http://[::1]:80"));
+        assertEquals("https://[2001:db8::1]:8443/tv/", MainActivity.normalizeSiteUrl("https://[2001:DB8::1]:8443/tv"));
+        assertEquals("https://[::1]:8080/", MainActivity.normalizeSiteUrl("[::1]:8080"));
+        assertEquals("http://[::ffff:192.168.1.10]:8080/", MainActivity.normalizeSiteUrl("http://[::ffff:192.168.1.10]:8080"));
+    }
+
+    @Test
     public void normalizeSiteUrl_invalidInputs() {
         assertNull(MainActivity.normalizeSiteUrl(null));
         assertNull(MainActivity.normalizeSiteUrl(""));
         assertNull(MainActivity.normalizeSiteUrl("   "));
         assertNull(MainActivity.normalizeSiteUrl("has space.com"));
         assertNull(MainActivity.normalizeSiteUrl("notahost"));
+        assertNull(MainActivity.normalizeSiteUrl("notahost/path"));
+        assertNull(MainActivity.normalizeSiteUrl("http://-bad"));
+        assertNull(MainActivity.normalizeSiteUrl("http://bad-"));
+        assertNull(MainActivity.normalizeSiteUrl("http://bad_host:8080"));
+        assertNull(MainActivity.normalizeSiteUrl("http://[:::]"));
+        assertNull(MainActivity.normalizeSiteUrl("http://[1:2:3:4:5:6:7]"));
+        assertNull(MainActivity.normalizeSiteUrl("http://[::ffff:999.0.0.1]"));
         assertNull(MainActivity.normalizeSiteUrl("ftp://tv.example.com"));
         assertNull(MainActivity.normalizeSiteUrl("javascript:alert(1)"));
+        assertNull(MainActivity.normalizeSiteUrl("https://tv.example.com:0"));
         assertNull(MainActivity.normalizeSiteUrl("https://tv.example.com:99999"));
         assertNull(MainActivity.normalizeSiteUrl("https://tv.example.com:abc"));
     }
