@@ -2,60 +2,24 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
-import { spawn } from 'node:child_process';
-import net from 'node:net';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import * as auth from '../server-api/auth.mjs';
 import { onRequest as cfMiddleware } from '../functions/_middleware.js';
 import { onRequest as cfAuth } from '../functions/api/auth/[[action]].js';
+import { readProjectFile as readFile, rootDir as ROOT, startNodeServer as startServer } from './helpers/server.mjs';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-
-async function readFile(relPath) {
-  return fs.readFile(path.join(ROOT, relPath), 'utf8');
-}
-
-function getFreePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address();
-      server.close(() => resolve(addr.port));
-    });
-    server.on('error', reject);
+function startNodeServer(extraEnv = {}) {
+  return startServer({
+    PASSWORD: 'site-password-123',
+    SESSION_SECRET: '0123456789abcdef0123456789abcdef',
+    DEBUG: 'false',
+    ...extraEnv
+  }, {
+    inheritEnv: true,
+    readyPath: '/api/auth/status',
+    retryDelayMs: 100
   });
-}
-
-async function startNodeServer(extraEnv = {}) {
-  const port = await getFreePort();
-  const child = spawn(process.execPath, [path.join(ROOT, 'server.mjs')], {
-    env: {
-      ...process.env,
-      HOST: '127.0.0.1',
-      PORT: String(port),
-      PASSWORD: 'site-password-123',
-      SESSION_SECRET: '0123456789abcdef0123456789abcdef',
-      DEBUG: 'false',
-      ...extraEnv
-    },
-    stdio: ['ignore', 'pipe', 'pipe']
-  });
-  let logs = '';
-  child.stdout.on('data', chunk => { logs += chunk.toString(); });
-  child.stderr.on('data', chunk => { logs += chunk.toString(); });
-
-  const baseUrl = `http://127.0.0.1:${port}`;
-  for (let i = 0; i < 60; i++) {
-    try {
-      const res = await fetch(`${baseUrl}/api/auth/status`);
-      if (res.ok) return { baseUrl, child, getLogs: () => logs };
-    } catch { /* retry */ }
-    await new Promise(resolve => setTimeout(resolve, 100));
-  }
-  child.kill('SIGKILL');
-  throw new Error(`server.mjs failed to start: ${logs}`);
 }
 
 function createMemoryStorage() {

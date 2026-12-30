@@ -1,9 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs, { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import http from 'node:http';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -15,69 +13,7 @@ import * as auth from '../server-api/auth.mjs';
 import { onRequest as middlewareOnRequest } from '../functions/_middleware.js';
 import { onRequest as authOnRequest } from '../functions/api/auth/[[action]].js';
 import { onRequest as proxyOnRequest, onRequestOptions as proxyOnOptions } from '../functions/proxy/[[path]].js';
-
-const rootDir = path.resolve(import.meta.dirname, '..');
-const readProjectFile = rel => readFile(path.join(rootDir, rel), 'utf8');
-
-async function getFreePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
-  });
-}
-
-async function startNodeServer(envOverrides = {}) {
-  const port = await getFreePort();
-  const base = `http://127.0.0.1:${port}`;
-  const logs = [];
-  const proc = spawn(process.execPath, ['server.mjs'], {
-    cwd: rootDir,
-    env: {
-      PATH: process.env.PATH,
-      HOST: '127.0.0.1',
-      PORT: String(port),
-      ...envOverrides
-    },
-    stdio: ['ignore', 'pipe', 'pipe']
-  });
-  proc.stdout.on('data', chunk => logs.push(chunk.toString()));
-  proc.stderr.on('data', chunk => logs.push(chunk.toString()));
-
-  for (let i = 0; i < 60; i++) {
-    if (proc.exitCode !== null) break;
-    try {
-      const res = await fetch(`${base}/VERSION.txt`);
-      if (res.ok) return { proc, port, base, logs };
-    } catch {}
-    await new Promise(resolve => setTimeout(resolve, 80));
-  }
-  proc.kill('SIGKILL');
-  throw new Error(`server.mjs failed to start on ${base}:\n${logs.join('')}`);
-}
-
-async function stopNodeServer(proc) {
-  if (!proc || proc.exitCode !== null) return;
-  proc.kill('SIGTERM');
-  await new Promise(resolve => {
-    const timer = setTimeout(() => { proc.kill('SIGKILL'); resolve(); }, 2000);
-    proc.once('exit', () => { clearTimeout(timer); resolve(); });
-  });
-}
-
-function rawHttpStatus(port, rawPath) {
-  return new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port, path: rawPath, method: 'GET' }, res => {
-      res.resume();
-      resolve(res.statusCode);
-    });
-    req.on('error', reject);
-    req.end();
-  });
-}
+import { getFreePort, rawHttpStatus, readProjectFile, rootDir, startNodeServer, stopNodeServer } from './helpers/server.mjs';
 
 test('server-api/auth.mjs exports exact contract and enforces HMAC session security', async () => {
   assert.deepEqual(Object.keys(auth).sort(), [

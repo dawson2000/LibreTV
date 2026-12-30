@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
@@ -13,59 +12,7 @@ import { shouldBypassProxy } from '../server-api/node-fetch.mjs';
 import { pickVariant } from '../server-api/stream.mjs';
 import { onRequest as cfAuthOnRequest } from '../functions/api/auth/[[action]].js';
 import { onRequest as cfProxyOnRequest } from '../functions/proxy/[[path]].js';
-
-const rootDir = path.resolve(import.meta.dirname, '..');
-const readProjectFile = rel => readFile(path.join(rootDir, rel), 'utf8');
-
-function rawHttpRequest({ port, method = 'GET', path: reqPath = '/', headers = {}, body = null }) {
-  return new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port, method, path: reqPath, headers }, res => {
-      const chunks = [];
-      res.on('data', chunk => chunks.push(chunk));
-      res.on('end', () => {
-        const buf = Buffer.concat(chunks);
-        resolve({ status: res.statusCode, headers: res.headers, body: buf.toString('utf8'), buffer: buf });
-      });
-    });
-    req.on('error', reject);
-    if (body !== null) req.write(body);
-    req.end();
-  });
-}
-
-async function waitForServer(child) {
-  let stderr = '';
-  child.stderr.on('data', chunk => { stderr += chunk.toString(); });
-  return new Promise((resolve, reject) => {
-    let stdout = '';
-    const timer = setTimeout(() => reject(new Error(`server start timeout. stderr=${stderr}`)), 10000);
-    child.on('exit', code => {
-      clearTimeout(timer);
-      reject(new Error(`server exited early (${code}). stderr=${stderr}`));
-    });
-    child.stdout.on('data', chunk => {
-      stdout += chunk.toString();
-      const match = stdout.match(/http:\/\/[^:\s]+:(\d+)/);
-      if (match) {
-        clearTimeout(timer);
-        resolve({ port: Number(match[1]) });
-      }
-    });
-  });
-}
-
-async function loginCookie(port, password) {
-  const res = await rawHttpRequest({
-    port,
-    method: 'POST',
-    path: '/api/auth/login',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ password })
-  });
-  assert.equal(res.status, 200);
-  const setCookie = [].concat(res.headers['set-cookie'] || [])[0] || '';
-  return setCookie.split(';')[0];
-}
+import { loginCookie, rawHttpRequest, readProjectFile, rootDir, waitForServer } from './helpers/server.mjs';
 
 // ---------------------------------------------------------------------------
 // 1. server-api/api.mjs /api/v1/browse: has_more, region without year, play_path clamping

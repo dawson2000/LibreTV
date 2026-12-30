@@ -86,9 +86,12 @@ check_host="$host"
 if [ "$check_host" = "0.0.0.0" ] || [ "$check_host" = "::" ]; then
   check_host="127.0.0.1"
 fi
-# 启动时要先探测资源站，最多等 20 秒
+# 等待服务就绪（未鉴权 GET /api/v1 按设计返回 401，收到 401 或 200 即表示已开始监听），最多等 20 秒
 for _ in $(seq 20); do
-  curl -s -o /dev/null -m 2 "http://$check_host:$port/api/v1" && break
+  code="$(curl -s -o /dev/null -w '%{http_code}' -m 2 "http://$check_host:$port/api/v1" || true)"
+  if [ "$code" = "401" ] || [ "$code" = "200" ]; then
+    break
+  fi
   sleep 1
 done
 systemctl is-active --quiet libretv-api || { journalctl -u libretv-api -n 20 --no-pager; exit 1; }
