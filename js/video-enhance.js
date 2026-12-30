@@ -550,7 +550,7 @@ void main() {
                 const total = now.totalVideoFrames - quality.totalVideoFrames;
                 const dropped = now.droppedVideoFrames - quality.droppedVideoFrames;
                 if (total > 30 && dropped / total > 0.2) {
-                    if (maxDpr > 1) {
+                    if (Math.min(window.devicePixelRatio || 1, maxDpr) > 1) {
                         maxDpr = 1;
                         render();
                     } else {

@@ -58,6 +58,10 @@
 
     function unwrapProxy(value) {
         const raw = String(value || '').trim();
+        const sharedParse = typeof window !== 'undefined' ? window.SourceUtils?.parseProxyUrl : null;
+        if (typeof sharedParse === 'function') {
+            return sharedParse(raw)?.targetUrl || raw;
+        }
         const match = /^\/proxy\/([^?#]+)/.exec(raw);
         if (match) {
             try { return decodeURIComponent(match[1]); } catch { return raw; }

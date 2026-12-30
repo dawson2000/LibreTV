@@ -410,6 +410,18 @@
         }
     }
 
+    function linkRequestSignal(timeoutMs) {
+        const sharedLink = window.SourceUtils?.linkSignals || window.SourceSpeed?.linkSignals;
+        if (typeof sharedLink === 'function') return sharedLink(null, timeoutMs);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        return {
+            signal: controller.signal,
+            timedOut: () => controller.signal.aborted,
+            dispose: () => clearTimeout(timer)
+        };
+    }
+
     async function load(force = false) {
         const params = new URLSearchParams(location.search);
         const title = text(params.get('title'));
@@ -418,7 +430,7 @@
         const key = [title, source, id, params.get('year'), params.get('kind')].join('|');
         if (!force && key === activeKey && activeRequest) return activeRequest;
         activeKey = key;
-        const requestGuard = window.SourceSpeed.linkSignals(null, 10000);
+        const requestGuard = linkRequestSignal(10000);
         const signal = requestGuard.signal;
         const relatedTarget = document.getElementById('relatedRecommendations');
         const franchiseSection = document.getElementById('franchiseSection');

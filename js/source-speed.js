@@ -24,6 +24,9 @@
     }
 
     function linkSignals(signal, timeoutMs) {
+        if (typeof window !== 'undefined' && typeof window.SourceUtils?.linkSignals === 'function') {
+            return window.SourceUtils.linkSignals(signal, timeoutMs);
+        }
         const controller = new AbortController();
         const abort = () => controller.abort();
         if (signal?.aborted) controller.abort();
@@ -39,24 +42,37 @@
         };
     }
 
-    function isProxiedUrl(targetUrl) {
-        if (window.PlayerUrlUtils?.parseProxyUrl?.(targetUrl)) return true;
+    function parseProxyUrl(targetUrl) {
+        if (typeof window !== 'undefined' && typeof window.SourceUtils?.parseProxyUrl === 'function') {
+            return window.SourceUtils.parseProxyUrl(targetUrl);
+        }
         const raw = String(targetUrl || '').trim();
-        if (!raw) return false;
-        if (raw.startsWith('/proxy/')) return true;
+        if (!raw) return null;
+        const base = (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null')
+            ? window.location.origin
+            : 'https://libretv.local';
+        let parsed;
         try {
-            const baseOrigin = window.location?.origin || 'https://libretv.local';
-            const parsed = new URL(raw, baseOrigin);
-            return parsed.origin === baseOrigin && parsed.pathname.startsWith('/proxy/');
+            parsed = new URL(raw, base);
         } catch {
-            return false;
+            return null;
+        }
+        if (!parsed.pathname.startsWith('/proxy/')) return null;
+        if (/^https?:\/\//i.test(raw) && parsed.origin !== base) return null;
+        const encoded = parsed.pathname.slice('/proxy/'.length);
+        if (!encoded) return null;
+        try {
+            const decoded = decodeURIComponent(encoded);
+            if (!decoded) return null;
+            return { proxyUrl: parsed.href, targetUrl: decoded, search: parsed.search, hash: parsed.hash };
+        } catch {
+            return null;
         }
     }
 
-    function decodeProxyTarget(pathname) {
-        const encoded = String(pathname || '').slice('/proxy/'.length);
-        if (!encoded) return '';
-        try { return decodeURIComponent(encoded); } catch { return ''; }
+    function isProxiedUrl(targetUrl) {
+        if (parseProxyUrl(targetUrl)) return true;
+        return String(targetUrl || '').trim().startsWith('/proxy/');
     }
 
     async function proxyRequestUrl(targetUrl, probe) {
@@ -185,9 +201,12 @@
 
     function resolvePlaylistUrl(reference, baseUrl) {
         // The regular proxy rewrites playlist entries to /proxy/<encoded url>.
-        const proxied = /^\/proxy\/([^?#]+)/.exec(reference);
+        const proxied = parseProxyUrl(reference);
+        if (!proxied && /^\/proxy\//i.test(String(reference || '').trim())) {
+            throw new Error('播放链接无效');
+        }
         const resolved = proxied
-            ? new URL(decodeURIComponent(proxied[1]))
+            ? new URL(proxied.targetUrl)
             : new URL(reference, baseUrl);
         if (!['http:', 'https:'].includes(resolved.protocol)) throw new Error('播放链接无效');
         return resolved.toString();
@@ -270,7 +289,7 @@
         let url = new URL(episodeUrl, baseOrigin);
         if (!['http:', 'https:'].includes(url.protocol)) throw new Error('播放链接无效');
         const proxied = isProxiedUrl(episodeUrl);
-        const unwrapped = proxied && url.pathname.startsWith('/proxy/') ? decodeProxyTarget(url.pathname) : '';
+        const unwrapped = proxied ? (parseProxyUrl(episodeUrl)?.targetUrl || '') : '';
         const candidatePath = unwrapped ? new URL(unwrapped, baseOrigin).pathname : url.pathname;
         const initialRequestUrl = proxied ? (url.pathname + url.search) : url.toString();
         if (!forcePlaylist && !/\.m3u8$/i.test(candidatePath)) return { segmentUrl: initialRequestUrl, bandwidth: 0, duration: 0, segmentBytes: 0 };

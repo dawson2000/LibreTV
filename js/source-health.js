@@ -58,6 +58,65 @@
         );
     }
 
+    function getBaseOrigin() {
+        if (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null') {
+            return window.location.origin;
+        }
+        if (typeof location !== 'undefined' && location?.origin && location.origin !== 'null') {
+            return location.origin;
+        }
+        return 'http://localhost';
+    }
+
+    function parseProxyUrl(url) {
+        const raw = String(url || '').trim();
+        if (!raw) return null;
+        const base = getBaseOrigin();
+        let parsed;
+        try {
+            parsed = new URL(raw, base);
+        } catch {
+            return null;
+        }
+        if (!parsed.pathname.startsWith('/proxy/')) return null;
+        if (/^https?:\/\//i.test(raw) && parsed.origin !== base) return null;
+        const encoded = parsed.pathname.slice('/proxy/'.length);
+        if (!encoded) return null;
+        let targetUrl = '';
+        try {
+            targetUrl = decodeURIComponent(encoded);
+        } catch {
+            return null;
+        }
+        if (!targetUrl) return null;
+        return {
+            proxyUrl: parsed.href,
+            targetUrl,
+            search: parsed.search,
+            hash: parsed.hash
+        };
+    }
+
+    function linkSignals(signal, timeoutMs) {
+        const controller = new AbortController();
+        const abort = () => controller.abort();
+        if (signal?.aborted) controller.abort();
+        else signal?.addEventListener('abort', abort, { once: true });
+        const timer = setTimeout(abort, timeoutMs);
+        return {
+            signal: controller.signal,
+            timedOut: () => controller.signal.aborted && !signal?.aborted,
+            dispose() {
+                clearTimeout(timer);
+                signal?.removeEventListener('abort', abort);
+            }
+        };
+    }
+
+    const sharedSourceUtils = window.SourceUtils || (window.SourceUtils = {});
+    if (typeof sharedSourceUtils.parseProxyUrl !== 'function') sharedSourceUtils.parseProxyUrl = parseProxyUrl;
+    if (typeof sharedSourceUtils.linkSignals !== 'function') sharedSourceUtils.linkSignals = linkSignals;
+
     function isYellowFilterOn() {
         if (typeof window.isYellowFilterEnabled === 'function') {
             return window.isYellowFilterEnabled();
@@ -160,19 +219,58 @@
         return response.json();
     }
 
+    async function readProbeHead(response, maxBytes = 2048) {
+        if (response?.body?.getReader) {
+            const reader = response.body.getReader();
+            const chunks = [];
+            let total = 0;
+            try {
+                while (total < maxBytes) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    if (!value?.length) continue;
+                    const slice = value.subarray(0, maxBytes - total);
+                    chunks.push(slice);
+                    total += slice.length;
+                }
+            } finally {
+                await reader.cancel().catch(() => {});
+            }
+            const buffer = new Uint8Array(total);
+            let offset = 0;
+            for (const chunk of chunks) {
+                buffer.set(chunk, offset);
+                offset += chunk.length;
+            }
+            return new TextDecoder().decode(buffer);
+        }
+        if (typeof response?.text === 'function') {
+            return String(await response.text()).slice(0, maxBytes);
+        }
+        return '';
+    }
+
     async function probePlayableUrl(url) {
         if (!isPlayableMediaUrl(url)) {
             return { ok: false, message: '未返回可播放链接' };
         }
 
+        let isM3u8Target = false;
+        try {
+            isM3u8Target = /\.m3u8$/i.test(new URL(url, getBaseOrigin()).pathname);
+        } catch {
+            isM3u8Target = /\.m3u8(?:[?#]|$)/i.test(url);
+        }
+
         let response = null;
+        let bodyRead = false;
         try {
             const proxyUrl = window.PROXY_URL || '/proxy/';
             const proxiedUrl = `${proxyUrl}${encodeURIComponent(url)}?probe=1`;
             response = await fetchWithTimeout(proxiedUrl, {
                 headers: {
                     Range: 'bytes=0-2048',
-                    Accept: url.includes('.m3u8') ? 'application/vnd.apple.mpegurl,text/plain,*/*' : '*/*'
+                    Accept: isM3u8Target ? 'application/vnd.apple.mpegurl,text/plain,*/*' : '*/*'
                 }
             }, 12000);
 
@@ -183,12 +281,38 @@
             if (!response.ok) {
                 return { ok: false, message: `m3u8 检测失败: ${response.status}` };
             }
-            return { ok: true, message: 'm3u8 可访问' };
+
+            const contentType = response.headers?.get?.('Content-Type') || '';
+            if (/text\/html|application\/json/i.test(contentType)) {
+                return { ok: false, message: '播放地址返回了错误页面' };
+            }
+
+            const isPlaylistType = /mpegurl/i.test(contentType);
+            bodyRead = Boolean(response?.body?.getReader || typeof response?.text === 'function');
+            const head = (await readProbeHead(response, 2048)).replace(/^\uFEFF?\s*/, '');
+            if (/^(?:<!doctype\s+html|<html\b|<head\b|<body\b)/i.test(head)) {
+                return { ok: false, message: '播放地址返回了错误页面' };
+            }
+
+            if (isM3u8Target || isPlaylistType) {
+                if (head ? !head.startsWith('#EXTM3U') : !isPlaylistType) {
+                    return { ok: false, message: 'm3u8 格式无效' };
+                }
+                return { ok: true, message: 'm3u8 可访问' };
+            }
+
+            const isMediaType = /^(?:video|audio)\/|application\/(?:octet-stream|mp4|vnd\.apple\.mpegurl|x-mpegurl)|mpegurl/i.test(contentType);
+            if (!head.startsWith('#EXTM3U') && !isMediaType) {
+                return { ok: false, message: '响应不是有效的视频流' };
+            }
+            return { ok: true, message: '媒体可访问' };
         } catch (error) {
             const message = error?.name === 'AbortError' ? 'm3u8 检测超时' : `m3u8 检测失败: ${error?.message || '网络错误'}`;
             return { ok: false, message };
         } finally {
-            await response?.body?.cancel?.().catch(() => {});
+            if (!bodyRead) {
+                await response?.body?.cancel?.().catch(() => {});
+            }
         }
     }
 
@@ -436,20 +560,26 @@
         return { disable, enable, suggestions };
     }
 
-    function speedOf(id) {
-        const result = readJson(BENCHMARK_STORE_KEY, {})?.results?.[id];
+    function speedOf(id, benchmarkResults) {
+        const results = benchmarkResults ?? readJson(BENCHMARK_STORE_KEY, {})?.results;
+        const result = results?.[id];
         return result?.ok ? Number(result.kbps) || 0 : 0;
     }
 
-    function autopilotScore(id) {
+    function autopilotScore(id, caches) {
         const quality = window.LibreExperience?.qualityScore?.(id) || 0;
-        const kbps = speedOf(id);
+        const kbps = speedOf(id, caches?.benchmarkResults);
         const speed = kbps > 0 ? Math.min(5, Math.log2(1 + kbps / 128)) : 0;
-        return healthScore(readJson(HISTORY_KEY, {}), id) + quality + speed;
+        const history = caches?.history ?? readJson(HISTORY_KEY, {});
+        return healthScore(history, id) + quality + speed;
     }
 
     function rank(ids) {
-        return [...ids].map((id, index) => ({ id, index, value: autopilotScore(id) }))
+        const caches = {
+            history: readJson(HISTORY_KEY, {}),
+            benchmarkResults: readJson(BENCHMARK_STORE_KEY, {})?.results || {}
+        };
+        return [...ids].map((id, index) => ({ id, index, value: autopilotScore(id, caches) }))
             .sort((a, b) => b.value - a.value || a.index - b.index)
             .map(item => item.id);
     }
@@ -762,21 +892,7 @@
     }
 
     function linkBenchmarkSignal(outerSignal, timeoutMs) {
-        if (window.SourceSpeed?.linkSignals) {
-            return window.SourceSpeed.linkSignals(outerSignal, timeoutMs);
-        }
-        const controller = new AbortController();
-        const onAbort = () => controller.abort();
-        outerSignal?.addEventListener('abort', onAbort, { once: true });
-        if (outerSignal?.aborted) controller.abort();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
-        return {
-            signal: controller.signal,
-            dispose() {
-                clearTimeout(timer);
-                outerSignal?.removeEventListener('abort', onAbort);
-            }
-        };
+        return linkSignals(outerSignal, timeoutMs);
     }
 
     async function probeBenchmarkSource(id, { signal, light }) {
@@ -959,8 +1075,9 @@
     }
 
     function qualityOf(id) {
-        const result = readJson(BENCHMARK_STORE_KEY, {})?.results?.[id];
-        const health = autopilotScore(id);
+        const benchmarkResults = readJson(BENCHMARK_STORE_KEY, {})?.results || {};
+        const result = benchmarkResults[id];
+        const health = autopilotScore(id, { benchmarkResults, history: readJson(HISTORY_KEY, {}) });
         if (result && !result.ok) return -1000 + health;
         return (result?.kbps > 0 ? Math.log2(1 + result.kbps) * 10 : 0) + health;
     }

@@ -128,17 +128,6 @@ window.addEventListener('load', function () {
     if (safeReferrer && safeReferrer !== window.location.href) {
         localStorage.setItem('lastPageUrl', safeReferrer);
     }
-
-    // 提取当前URL中的重要参数，以便在需要时能够恢复当前页面
-    const urlParams = new URLSearchParams(window.location.search);
-    const videoId = urlParams.get('id');
-    const sourceCode = urlParams.get('source');
-
-    if (videoId && sourceCode) {
-        // 保存当前播放状态，以便其他页面可以返回
-        localStorage.setItem('currentPlayingId', videoId);
-        localStorage.setItem('currentPlayingSource', sourceCode);
-    }
 });
 
 
@@ -3047,8 +3036,8 @@ function initPlayer(videoUrl) {
             return;
         }
 
-        // 隐藏所有加载指示器
-        const loadingElements = document.querySelectorAll('#player-loading, .player-loading-container');
+        // 隐藏加载指示器
+        const loadingElements = document.querySelectorAll('#player-loading');
         loadingElements.forEach(el => {
             if (el) el.style.display = 'none';
         });
@@ -3875,34 +3864,6 @@ function getVideoId() {
         return `${encodeURIComponent(currentVideoUrl)}`;
     }
     return `${encodeURIComponent(currentVideoTitle)}_${currentEpisodeIndex}`;
-}
-
-let controlsLocked = false;
-function toggleControlsLock() {
-    const container = document.getElementById('playerContainer');
-    controlsLocked = !controlsLocked;
-    container.classList.toggle('controls-locked', controlsLocked);
-    const icon = document.getElementById('lockIcon');
-    // 切换图标：锁 / 解锁
-    icon.innerHTML = controlsLocked
-        ? '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d=\"M12 15v2m0-8V7a4 4 0 00-8 0v2m8 0H4v8h16v-8H6v-6z\"/>'
-        : '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d=\"M15 11V7a3 3 0 00-6 0v4m-3 4h12v6H6v-6z\"/>';
-}
-
-// 支持在iframe中关闭播放器
-function closeEmbeddedPlayback() {
-    try {
-        if (window.self !== window.top) {
-            // 如果在iframe中，尝试调用父窗口的关闭方法
-            if (window.parent && typeof window.parent.closeVideoPlayer === 'function') {
-                window.parent.closeVideoPlayer();
-                return true;
-            }
-        }
-    } catch (e) {
-        console.error('尝试关闭嵌入式播放器失败:', e);
-    }
-    return false;
 }
 
 function renderResourceInfoBar() {
