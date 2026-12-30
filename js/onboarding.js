@@ -1,8 +1,40 @@
 const FIRST_RUN_GUIDE_KEY = 'firstRunGuideSeen';
 const FIRST_RUN_GUIDE_VERSION = '20260511-maintenance';
+const FIRST_RUN_GUIDE_DELAY_MS = 80;
+
+function hasSeenFirstRunGuide() {
+    try {
+        return localStorage.getItem(FIRST_RUN_GUIDE_KEY) === FIRST_RUN_GUIDE_VERSION;
+    } catch {
+        return false;
+    }
+}
+
+function isOnboardingModalVisible(modal) {
+    if (!modal || modal.hidden) return false;
+    const inlineDisplay = modal.style?.display;
+    if (inlineDisplay === 'none') return false;
+    if (inlineDisplay) return true;
+    return !modal.classList?.contains?.('hidden');
+}
+
+function isDisclaimerPendingForGuide() {
+    const disclaimer = document.getElementById('disclaimerModal');
+    if (!disclaimer || window.__disclaimerFlowDone) return false;
+    let hasSeenDisclaimer = false;
+    try { hasSeenDisclaimer = Boolean(localStorage.getItem('hasSeenDisclaimer')); } catch {}
+    return !hasSeenDisclaimer || isOnboardingModalVisible(disclaimer);
+}
+
+function finishFirstRunGuideFlow() {
+    if (window.__firstRunGuideFlowDone) return;
+    window.__firstRunGuideFlowDone = true;
+    document.dispatchEvent?.(new CustomEvent('libretv:first-run-guide-done'));
+}
 
 function showFirstRunGuide(force = false) {
-    if (!force && localStorage.getItem(FIRST_RUN_GUIDE_KEY) === FIRST_RUN_GUIDE_VERSION) {
+    if (!force && hasSeenFirstRunGuide()) {
+        finishFirstRunGuideFlow();
         return;
     }
 
@@ -48,16 +80,24 @@ function showFirstRunGuide(force = false) {
 }
 
 function dismissFirstRunGuide() {
-    localStorage.setItem(FIRST_RUN_GUIDE_KEY, FIRST_RUN_GUIDE_VERSION);
+    try {
+        localStorage.setItem(FIRST_RUN_GUIDE_KEY, FIRST_RUN_GUIDE_VERSION);
+    } catch { /* storage blocked */ }
     const modal = document.getElementById('firstRunGuideModal');
     if (modal) {
         modal.remove();
     }
+    window.__firstRunGuideFlowDone = true;
+    document.dispatchEvent?.(new CustomEvent('libretv:first-run-guide-done'));
 }
 
 let firstRunGuideScheduled = false;
+let waitingForDisclaimer = false;
 
 function isOnboardingAuthBlocked() {
+    if (typeof window.isAuthReadyForApp === 'function') {
+        return !window.isAuthReadyForApp();
+    }
     return Boolean(
         (typeof window.isPasswordRequired === 'function' && window.isPasswordRequired())
         || (typeof window.isPasswordProtected === 'function' && window.isPasswordProtected()
@@ -66,13 +106,29 @@ function isOnboardingAuthBlocked() {
 }
 
 function scheduleFirstRunGuide() {
-    if (firstRunGuideScheduled) return;
+    if (firstRunGuideScheduled || isOnboardingAuthBlocked()) return;
+    if (isDisclaimerPendingForGuide()) {
+        if (!waitingForDisclaimer) {
+            waitingForDisclaimer = true;
+            const onDisclaimerDone = () => {
+                waitingForDisclaimer = false;
+                document.removeEventListener('libretv:disclaimer-done', onDisclaimerDone);
+                scheduleFirstRunGuide();
+            };
+            document.addEventListener('libretv:disclaimer-done', onDisclaimerDone);
+        }
+        return;
+    }
     firstRunGuideScheduled = true;
+    if (hasSeenFirstRunGuide()) {
+        finishFirstRunGuideFlow();
+        return;
+    }
     window.setTimeout(() => {
-        if (!isOnboardingAuthBlocked()) {
+        if (!isOnboardingAuthBlocked() && !isDisclaimerPendingForGuide()) {
             showFirstRunGuide(false);
         }
-    }, 1200);
+    }, FIRST_RUN_GUIDE_DELAY_MS);
 }
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -101,5 +157,6 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 window.FIRST_RUN_GUIDE_KEY = FIRST_RUN_GUIDE_KEY;
+window.FIRST_RUN_GUIDE_VERSION = FIRST_RUN_GUIDE_VERSION;
 window.showFirstRunGuide = showFirstRunGuide;
 window.dismissFirstRunGuide = dismissFirstRunGuide;

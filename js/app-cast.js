@@ -4,15 +4,55 @@
     const app = window.LibreTVApp;
     const isApp = Boolean(app && typeof app.discover === 'function' && typeof app.control === 'function');
 
+    const STOP_TIMEOUT_MS = 5000;
+    const PROTECTED_PROXY_WARNING = '当前视频走受密码保护的 /proxy/ 地址，电视端无登录 Cookie 无法直接拉取，请改用直链资源或关闭访问密码';
     const state = { devices: [], searching: false, device: null, source: null, paused: false, busy: false, error: '' };
     let panel = null;
     let bar = null;
     let onStarted = null;
+    let pendingFollow = null;
+    let stopTimer = null;
+    let commandSeq = 0;
+    let inFlightAction = '';
+    let castWarning = '';
 
     const escapeText = value => String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 
     function absoluteUrl(url) {
         try { return new URL(url, window.location.href).href; } catch { return ''; }
+    }
+
+    function isProtectedSameOriginProxyUrl(rawUrl) {
+        const resolved = absoluteUrl(rawUrl);
+        if (!resolved) return false;
+        try {
+            const parsed = new URL(resolved);
+            if (parsed.origin !== window.location.origin || !parsed.pathname.startsWith('/proxy/')) return false;
+            return Boolean(window.isPasswordProtected?.() || window.__ENV__?.PASSWORD_PROTECTED);
+        } catch {
+            return false;
+        }
+    }
+
+    function clearStopTimer() {
+        if (stopTimer !== null) {
+            clearTimeout(stopTimer);
+            stopTimer = null;
+        }
+    }
+
+    function forceDisconnectLocal(notice = '电视未响应，已在本地断开投屏') {
+        clearStopTimer();
+        pendingFollow = null;
+        inFlightAction = '';
+        castWarning = '';
+        state.busy = false;
+        state.device = null;
+        state.source = null;
+        state.paused = false;
+        state.error = '';
+        renderBar();
+        if (notice) window.showToast?.(notice, 'warning');
     }
 
     // ---- 选择电视的面板 ----
@@ -90,6 +130,8 @@
     // ---- 遥控 ----
     function send(action, extra = {}) {
         if (!state.device) return;
+        commandSeq++;
+        inFlightAction = action;
         state.busy = true;
         renderBar();
         const source = state.source || {};
@@ -102,27 +144,76 @@
 
     function castTo(device, source = state.source) {
         if (!device || !source?.url) return;
+        clearStopTimer();
         state.device = device;
         state.source = source;
         state.paused = false;
         state.error = '';
+        castWarning = isProtectedSameOriginProxyUrl(source.url) ? PROTECTED_PROXY_WARNING : '';
+        if (castWarning) {
+            window.showToast?.(castWarning, 'warning');
+        }
         send('play', { url: absoluteUrl(source.url), title: source.title, seconds: source.position || 0 });
         closePanel();
-        renderBar(`正在连接「${device.name}」…`);
+        if (state.device) {
+            renderBar(castWarning ? `正在连接「${device.name}」…（${castWarning}）` : `正在连接「${device.name}」…`);
+        }
+    }
+
+    function stop() {
+        if (!state.device) return;
+        pendingFollow = null;
+        clearStopTimer();
+        const stoppingDevice = state.device;
+        send('stop');
+        const stopSeq = commandSeq;
+        if (state.device === stoppingDevice && state.busy) {
+            stopTimer = setTimeout(() => {
+                stopTimer = null;
+                if (state.device === stoppingDevice && commandSeq === stopSeq) {
+                    forceDisconnectLocal('电视未响应，已在本地断开投屏');
+                }
+            }, STOP_TIMEOUT_MS);
+        }
+    }
+
+    function flushPendingFollow() {
+        if (!pendingFollow || !state.device || state.busy) return;
+        const next = pendingFollow;
+        pendingFollow = null;
+        castTo(state.device, next);
     }
 
     function onResult(result) {
+        if (!state.device) {
+            clearStopTimer();
+            state.busy = false;
+            inFlightAction = '';
+            pendingFollow = null;
+            return;
+        }
+        if (inFlightAction === 'stop' && result?.action && result.action !== 'stop') {
+            return;
+        }
+        if (result?.action === 'stop') {
+            forceDisconnectLocal(result?.ok ? '' : '电视未响应，已在本地断开投屏');
+            return;
+        }
         state.busy = false;
+        inFlightAction = '';
         if (!result?.ok) {
             const message = result?.error || '电视没有响应';
             if (result?.action === 'play') {
                 const device = state.device;
+                pendingFollow = null;
+                castWarning = '';
                 state.device = null;
                 renderBar();
                 window.showToast?.(`投屏到「${device?.name || '电视'}」失败：${message}`, 'error');
             } else {
                 window.showToast?.(`电视没有响应：${message}`, 'error');
                 renderBar();
+                flushPendingFollow();
             }
             return;
         }
@@ -131,8 +222,8 @@
             onStarted?.(state.device);
         } else if (result.action === 'pause') state.paused = true;
         else if (result.action === 'resume') state.paused = false;
-        else if (result.action === 'stop') state.device = null;
         renderBar();
+        flushPendingFollow();
     }
 
     // ---- 播放器下方的投屏状态条 ----
@@ -147,30 +238,43 @@
             bar.className = 'cast-bar player-container';
             bar.addEventListener('click', event => {
                 const button = event.target.closest('button[data-cast]');
-                if (!button || state.busy) return;
+                if (!button) return;
                 const action = button.dataset.cast;
+                if (state.busy && action !== 'stop') return;
                 if (action === 'toggle') send(state.paused ? 'resume' : 'pause');
-                else if (action === 'stop') send('stop');
-                else if (action === 'switch') openPanel(state.source, onStarted);
+                else if (action === 'stop') stop();
+                else if (action === 'switch') {
+                    pendingFollow = null;
+                    openPanel(state.source, onStarted);
+                }
             });
             const anchor = document.getElementById('playerContainer');
             if (anchor?.parentNode) anchor.parentNode.insertBefore(bar, anchor.nextSibling);
             else document.body.appendChild(bar);
         }
         const title = state.source?.title ? `：${escapeText(state.source.title)}` : '';
+        const warningSuffix = !message && castWarning ? `（${escapeText(castWarning)}）` : '';
         bar.innerHTML = `
-            <span class="cast-bar-text">📺 ${message ? escapeText(message) : `正在「${escapeText(state.device.name)}」上播放${title}`}</span>
+            <span class="cast-bar-text">📺 ${message ? escapeText(message) : `正在「${escapeText(state.device.name)}」上播放${title}${warningSuffix}`}</span>
             <span class="cast-bar-actions">
                 <button type="button" data-cast="toggle" ${state.busy ? 'disabled' : ''}>${state.paused ? '继续' : '暂停'}</button>
                 <button type="button" data-cast="switch" ${state.busy ? 'disabled' : ''}>换设备</button>
-                <button type="button" data-cast="stop" ${state.busy ? 'disabled' : ''}>停止投屏</button>
+                <button type="button" data-cast="stop">停止投屏</button>
             </span>`;
     }
 
-    // 投屏期间换集：电视跟着播放新的一集
+    // 投屏期间换集：电视跟着播放新的一集（正在投屏/忙碌时串行排队，仅保留最新待切换剧集）
     function follow(source) {
         if (!state.device || !source?.url) return;
-        castTo(state.device, { ...source, position: 0 });
+        const nextSource = { ...source, position: 0 };
+        if (state.busy) {
+            if (inFlightAction === 'stop') return;
+            pendingFollow = nextSource;
+            const hint = nextSource.title ? `将在当前指令完成后切换到：${nextSource.title}` : '将在当前指令完成后切换剧集';
+            renderBar(hint);
+            return;
+        }
+        castTo(state.device, nextSource);
     }
 
     function keepScreenOn(on) {
@@ -181,6 +285,7 @@
         isApp,
         open: openPanel,
         follow,
+        stop,
         keepScreenOn,
         get active() { return Boolean(state.device); },
         onDevices,

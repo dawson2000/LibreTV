@@ -37,25 +37,57 @@ document.addEventListener('DOMContentLoaded', function() {
         void check();
     };
 
-    // 鉴权完成前不弹出使用声明，避免覆盖登录弹窗
+    // 鉴权完成前不弹出使用声明，避免覆盖登录弹窗；关闭后再通知新手引导/iOS 提示串行展示
+    const isDisclaimerVisible = (modal) => {
+        if (!modal || modal.hidden) return false;
+        const inlineDisplay = modal.style?.display;
+        if (inlineDisplay === 'none') return false;
+        if (inlineDisplay) return true;
+        return !modal.classList?.contains?.('hidden');
+    };
+
+    let disclaimerFlowFinished = false;
+    let disclaimerObserver = null;
+    const finishDisclaimerFlow = () => {
+        if (disclaimerFlowFinished) return;
+        disclaimerFlowFinished = true;
+        disclaimerObserver?.disconnect?.();
+        disclaimerObserver = null;
+        window.__disclaimerFlowDone = true;
+        document.dispatchEvent?.(new CustomEvent('libretv:disclaimer-done'));
+    };
+    window.notifyDisclaimerClosed = finishDisclaimerFlow;
+
     const showDisclaimerIfNeeded = () => {
         let hasSeenDisclaimer = false;
         try { hasSeenDisclaimer = Boolean(localStorage.getItem('hasSeenDisclaimer')); } catch {}
-        if (hasSeenDisclaimer) return;
-
         const disclaimerModal = document.getElementById('disclaimerModal');
         const acceptBtn = document.getElementById('acceptDisclaimerBtn');
-        if (disclaimerModal) {
-            disclaimerModal.style.display = 'flex';
+        if (hasSeenDisclaimer || !disclaimerModal) {
+            finishDisclaimerFlow();
+            return;
+        }
+
+        disclaimerModal.style.display = 'flex';
+
+        if (typeof MutationObserver === 'function' && !disclaimerObserver) {
+            disclaimerObserver = new MutationObserver(() => {
+                if (!isDisclaimerVisible(disclaimerModal)) {
+                    finishDisclaimerFlow();
+                }
+            });
+            disclaimerObserver.observe(disclaimerModal, {
+                attributes: true,
+                attributeFilter: ['style', 'class', 'hidden']
+            });
         }
 
         if (acceptBtn && !acceptBtn.dataset.disclaimerBound) {
             acceptBtn.dataset.disclaimerBound = 'true';
             acceptBtn.addEventListener('click', function() {
                 try { localStorage.setItem('hasSeenDisclaimer', 'true'); } catch {}
-                if (disclaimerModal) {
-                    disclaimerModal.style.display = 'none';
-                }
+                disclaimerModal.style.display = 'none';
+                finishDisclaimerFlow();
             });
         }
     };

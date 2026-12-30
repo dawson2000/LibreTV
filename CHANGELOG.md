@@ -2,6 +2,19 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.9.4 - 2026-12-30
+
+### 变更与修复
+
+- **共享 HLS 重写模块与 Node `/proxy/` M3U8 对等**：新增零 `node:*` 依赖的 `server-api/hls-rewrite.mjs` 并重构 `server-api/stream.mjs` 与 `functions/proxy/[[path]].js` 复用统一解析/重写逻辑；`server.mjs` 对解压后 `<= 2 MiB` 的 `#EXTM3U` 响应（非 `HEAD`/`Range`/`?probe=1`）按重定向后 `finalUrl` 重写分片/子列表/`#EXT-X-KEY`/`#EXT-X-MAP`/`#EXT-X-MEDIA` 为 `/proxy/` 并限流缓存头 `<= 60s`，超限或非 M3U8 回退流式透传（新增 `test/v194-node-hls-parity.test.mjs`）。
+- **首页、触屏与 TV 遥控体验**：`js/ui.js`、`js/douban.js`、`css/styles.css`、`css/theme.css` 与重新构建的 `css/tailwind.css` 让删除操作在触屏/窄屏/TV 模式下常显并为历史记录补全键盘可达性；`js/app.js` 测速面板改为按 `data-source-code` 就地更新、`loadMovieSourceDetail` 失败可重试并向播放器透传 `year`/`kind`/`episodeName`；`js/index-page.js`、`js/onboarding.js`、`js/ios-install.js`、`js/modal-accessibility.js` 实现「使用声明 → 首次引导 → iOS 安装提示」串行排队并完善 `firstRunGuideModal` 焦点圈定（新增 `test/v194-frontend-ux.test.mjs`）。
+- **播放器预览、源探测去重与投屏韧性**：`js/player.js` 与 `css/player.css` 为进度条预览补齐 200ms 防抖、状态守卫与失败降级纯时间气泡；`js/source-health.js` 与 `js/source-availability.js` 在 `scheduleAutomatic()` 复用 `benchmark` 结果消除冗余探测，增加排序、单卡 6 源上限、6s 超时与 `pagehide` 取消；`js/app-cast.js` 与 `js/cast-receiver.js` 补全 `stop()` 强制本地断开、跟播仅追最新剧集、密码保护下同源 `/proxy/` 提示、`loadedmetadata` 后起播定位与有限次 fatal HLS 恢复（新增 `test/v194-player-ux.test.mjs`）。
+
+### Android `1.2.2`（`versionCode 7`）
+
+- `MainActivity` 修复错误弹窗去重与多处生命周期清理、返回键长按/重入防抖、TV 首次设网址高对比焦点框与内网单标签/IPv6 主机名支持，并在 TV 版屏蔽 DLNA 探测/控制调用；补齐 `strings.xml` 文案迁移、自适应单色图标与 `AndroidManifest.xml` 重复明文配置清理（新增 `MainActivityUrlTest`）。
+- 使用官方发布签名证书重新构建并发布手机版 `download/LibreTV.apk`（`1.2.2`）与电视版 `download/LibreTV-TV.apk`（`1.2.2-tv`）。
+
 ## 1.9.3 - 2026-12-30
 
 ### 修复

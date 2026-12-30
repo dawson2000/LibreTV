@@ -9,6 +9,8 @@ import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
@@ -66,6 +68,8 @@ public class MainActivity extends Activity {
 
     private FrameLayout root;
     private WebView webView;
+    private AlertDialog errorDialog;
+    private boolean pendingBack;
     private View fullscreenView;
     private WebChromeClient.CustomViewCallback fullscreenCallback;
     private ValueCallback<Uri[]> fileCallback;
@@ -101,6 +105,8 @@ public class MainActivity extends Activity {
     // ---- 首次打开：输入网站地址 ----
 
     private void showSetup(String error) {
+        dismissErrorDialog();
+        pendingBack = false;
         exitFullscreen();
         currentUrl = null;
         if (webView != null) {
@@ -113,24 +119,32 @@ public class MainActivity extends Activity {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
-        int pad = dp(28);
-        box.setPadding(pad, pad, pad, pad);
+        int padH = dp(BuildConfig.IS_TV ? 64 : 28);
+        int padV = dp(28);
+        box.setPadding(padH, padV, padH, padV);
 
-        TextView title = text("LibreTV", 28, Color.WHITE);
+        TextView title = text(getString(R.string.app_name), 28, Color.WHITE);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         box.addView(title);
-        TextView intro = text("输入你部署的 LibreTV 网站地址，只需要输入一次，之后打开 App 会直接进入。", 15, Color.parseColor("#a1a5c0"));
+        TextView intro = text(getString(R.string.setup_intro), 15, Color.parseColor("#a1a5c0"));
         intro.setPadding(0, dp(10), 0, dp(18));
         box.addView(intro);
 
         EditText input = new EditText(this);
-        input.setHint("例如 tv.example.com");
+        input.setId(View.generateViewId());
+        input.setHint(R.string.setup_url_hint);
         input.setText(siteUrl);
         input.setSingleLine(true);
         input.setTextColor(Color.WHITE);
         input.setHintTextColor(Color.parseColor("#6e7290"));
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         input.setImeOptions(EditorInfo.IME_ACTION_GO);
+        input.setFocusable(true);
+        input.setFocusableInTouchMode(true);
+        if (BuildConfig.IS_TV) {
+            input.setPadding(dp(16), dp(14), dp(16), dp(14));
+            input.setBackground(createFocusBox("#1c1e33", "#c4b5fd", 3, "#121322", "#434766", 1, 10));
+        }
         box.addView(input, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView errorView = text(error == null ? "" : error, 14, Color.parseColor("#f87171"));
@@ -138,8 +152,16 @@ public class MainActivity extends Activity {
         box.addView(errorView);
 
         Button open = new Button(this);
-        open.setText("打开");
+        open.setId(View.generateViewId());
+        open.setText(R.string.action_open);
         open.setAllCaps(false);
+        open.setFocusable(true);
+        if (BuildConfig.IS_TV) {
+            open.setTextColor(Color.WHITE);
+            open.setBackground(createTvButtonBackground());
+        }
+        input.setNextFocusDownId(open.getId());
+        open.setNextFocusUpId(input.getId());
         LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
         buttonParams.topMargin = dp(16);
         box.addView(open, buttonParams);
@@ -147,7 +169,7 @@ public class MainActivity extends Activity {
         Runnable submit = () -> {
             String normalized = normalizeSiteUrl(input.getText().toString());
             if (normalized == null) {
-                errorView.setText("请输入正确的网址，例如 tv.example.com 或 https://tv.example.com");
+                errorView.setText(R.string.setup_invalid_url);
                 return;
             }
             siteUrl = normalized;
@@ -160,14 +182,66 @@ public class MainActivity extends Activity {
             return true;
         });
         root.addView(box, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        if (BuildConfig.IS_TV) {
+            input.requestFocus();
+            box.post(() -> {
+                if (input.isAttachedToWindow() && box.findFocus() == null) {
+                    input.requestFocus();
+                }
+            });
+        }
+    }
+
+    private StateListDrawable createFocusBox(String focusedFill, String focusedStroke, int focusedStrokeDp,
+                                               String defaultFill, String defaultStroke, int defaultStrokeDp,
+                                               int radiusDp) {
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_focused},
+                roundRect(focusedFill, focusedStroke, focusedStrokeDp, radiusDp));
+        states.addState(new int[0],
+                roundRect(defaultFill, defaultStroke, defaultStrokeDp, radiusDp));
+        return states;
+    }
+
+    private StateListDrawable createTvButtonBackground() {
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_focused},
+                roundRect("#8b5cf6", "#ffffff", 3, 10));
+        states.addState(new int[]{android.R.attr.state_pressed},
+                roundRect("#7c3aed", "#e9d5ff", 2, 10));
+        states.addState(new int[0],
+                roundRect("#2c2f4a", "#52577a", 1, 10));
+        return states;
+    }
+
+    private GradientDrawable roundRect(String fillColor, String strokeColor, int strokeDp, int radiusDp) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setShape(GradientDrawable.RECTANGLE);
+        drawable.setCornerRadius(dp(radiusDp));
+        drawable.setColor(Color.parseColor(fillColor));
+        drawable.setStroke(dp(strokeDp), Color.parseColor(strokeColor));
+        return drawable;
+    }
+
+    private void dismissErrorDialog() {
+        if (errorDialog != null) {
+            AlertDialog dialog = errorDialog;
+            errorDialog = null;
+            try {
+                if (dialog.isShowing()) dialog.dismiss();
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
     }
 
     /** 补全协议、保留子路径并规范化末尾斜杠；不像网址时返回 null。 */
     static String normalizeSiteUrl(String raw) {
         String value = raw == null ? "" : raw.trim();
         if (value.isEmpty() || value.contains(" ")) return null;
+        boolean hasExplicitScheme = false;
         if (value.matches("(?i)^[a-z][a-z0-9+.-]*://.*")) {
             if (!value.matches("(?i)^https?://.*")) return null;
+            hasExplicitScheme = true;
         } else {
             value = "https://" + value;
         }
@@ -179,13 +253,22 @@ public class MainActivity extends Activity {
         }
         String scheme = uri.getScheme();
         String host = uri.getHost();
-        if (scheme == null || host == null || (!host.contains(".") && !"localhost".equalsIgnoreCase(host))) return null;
+        if (scheme == null || host == null) return null;
         scheme = scheme.toLowerCase(Locale.ROOT);
         if (!"http".equals(scheme) && !"https".equals(scheme)) return null;
         host = host.toLowerCase(Locale.ROOT);
         int rawPort = uri.getPort();
-        if (rawPort > 65535) return null;
-        boolean isDefaultPort = (rawPort <= 0)
+        if (rawPort == 0 || rawPort > 65535) return null;
+        boolean hasExplicitPort = rawPort > 0;
+        boolean isDomainOrIpv4 = host.contains(".");
+        boolean isLocalhost = "localhost".equals(host);
+        boolean isIpv6 = isIpv6Literal(host);
+        boolean isSingleLabel = isSingleLabelHost(host);
+        if (!isDomainOrIpv4 && !isLocalhost && !isIpv6
+                && !(isSingleLabel && (hasExplicitScheme || hasExplicitPort))) {
+            return null;
+        }
+        boolean isDefaultPort = (rawPort < 0)
                 || ("http".equals(scheme) && rawPort == 80)
                 || ("https".equals(scheme) && rawPort == 443);
         String port = isDefaultPort ? "" : ":" + rawPort;
@@ -200,6 +283,49 @@ public class MainActivity extends Activity {
             if (!path.endsWith("/")) path = path + "/";
         }
         return scheme + "://" + host + port + path;
+    }
+
+    private static boolean isSingleLabelHost(String host) {
+        return host.matches("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$");
+    }
+
+    private static boolean isIpv6Literal(String host) {
+        if (!host.startsWith("[") || !host.endsWith("]")) return false;
+        String inner = host.substring(1, host.length() - 1);
+        if (inner.isEmpty() || !inner.contains(":") || inner.contains(":::")) return false;
+        int doubleColon = inner.indexOf("::");
+        if (doubleColon >= 0 && inner.indexOf("::", doubleColon + 2) >= 0) return false;
+        String[] halves = doubleColon >= 0 ? inner.split("::", -1) : new String[]{inner};
+        int groups = 0;
+        for (int h = 0; h < halves.length; h++) {
+            String half = halves[h];
+            if (half.isEmpty()) continue;
+            String[] parts = half.split(":", -1);
+            for (int i = 0; i < parts.length; i++) {
+                String part = parts[i];
+                if (part.isEmpty()) return false;
+                boolean isLast = (h == halves.length - 1) && (i == parts.length - 1);
+                if (isLast && part.contains(".")) {
+                    if (!isIpv4Literal(part)) return false;
+                    groups += 2;
+                } else {
+                    if (!part.matches("^[0-9a-f]{1,4}$")) return false;
+                    groups += 1;
+                }
+            }
+        }
+        return doubleColon >= 0 ? groups < 8 : groups == 8;
+    }
+
+    private static boolean isIpv4Literal(String text) {
+        String[] octets = text.split("\\.", -1);
+        if (octets.length != 4) return false;
+        for (String octet : octets) {
+            if (!octet.matches("^[0-9]{1,3}$")) return false;
+            int value = Integer.parseInt(octet);
+            if (value > 255) return false;
+        }
+        return true;
     }
 
     private TextView text(String value, int sp, int color) {
@@ -218,6 +344,8 @@ public class MainActivity extends Activity {
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     private void openSite() {
+        dismissErrorDialog();
+        pendingBack = false;
         root.removeAllViews();
         webView = new WebView(this);
         webView.setBackgroundColor(Color.parseColor("#07070d"));
@@ -297,7 +425,10 @@ public class MainActivity extends Activity {
     private final class SiteClient extends WebViewClient {
         @Override
         public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
-            if (view == webView) currentUrl = url;
+            if (view == webView) {
+                currentUrl = url;
+                dismissErrorDialog();
+            }
         }
 
         @Override
@@ -325,18 +456,26 @@ public class MainActivity extends Activity {
 
         @Override
         public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-            if (!request.isForMainFrame() || isFinishing() || isDestroyed()) return;
-            new AlertDialog.Builder(MainActivity.this)
-                    .setTitle("打不开网站")
-                    .setMessage(siteUrl + "\n\n" + error.getDescription() + "\n\n请检查网络，或确认网址是否正确。")
-                    .setPositiveButton("重试", (d, w) -> {
+            if (view != webView || request == null || !request.isForMainFrame() || isFinishing() || isDestroyed()) return;
+            dismissErrorDialog();
+            Uri failedUri = request.getUrl();
+            String failedUrl = failedUri != null ? failedUri.toString() : siteUrl;
+            CharSequence description = error != null && error.getDescription() != null ? error.getDescription() : "";
+            errorDialog = new AlertDialog.Builder(MainActivity.this)
+                    .setTitle(R.string.error_open_site_title)
+                    .setMessage(getString(R.string.error_open_site_message, failedUrl, description))
+                    .setPositiveButton(R.string.action_retry, (d, w) -> {
                         if (isWebViewActive() && view == webView) view.reload();
                     })
-                    .setNegativeButton("更换网址", (d, w) -> {
+                    .setNegativeButton(R.string.action_change_site, (d, w) -> {
                         if (!isFinishing() && !isDestroyed()) showSetup(null);
                     })
                     .setCancelable(false)
-                    .show();
+                    .create();
+            errorDialog.setOnDismissListener(d -> {
+                if (errorDialog == d) errorDialog = null;
+            });
+            errorDialog.show();
         }
     }
 
@@ -435,15 +574,21 @@ public class MainActivity extends Activity {
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (event != null && event.getRepeatCount() > 0) return true;
             if (fullscreenView != null) {
                 exitFullscreen();
                 return true;
             }
             if (isWebViewActive()) {
+                if (pendingBack) return true;
+                pendingBack = true;
+                final WebView target = webView;
                 // 先让网页处理（关闭选集、设置面板，退出网页全屏），网页没处理再后退或退出 App
-                webView.evaluateJavascript("(function(){try{return window.LibreTVBack&&window.LibreTVBack()===true}catch(e){return false}})()", handled -> {
+                target.evaluateJavascript("(function(){try{return window.LibreTVBack&&window.LibreTVBack()===true}catch(e){return false}})()", handled -> {
+                    if (target != webView) return;
+                    pendingBack = false;
                     if ("true".equals(handled) || isFinishing() || isDestroyed()) return;
-                    if (isWebViewActive() && webView.canGoBack()) webView.goBack();
+                    if (isWebViewActive() && target.canGoBack()) target.goBack();
                     else finish();
                 });
                 return true;
@@ -475,6 +620,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         flushCookies();
+        dismissErrorDialog();
+        pendingBack = false;
         if (fileCallback != null) {
             fileCallback.onReceiveValue(null);
             fileCallback = null;
@@ -536,6 +683,15 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void discover() {
             if (!isBridgeOriginAllowed()) return;
+            if (BuildConfig.IS_TV) {
+                JSONObject result = new JSONObject();
+                try {
+                    result.put("devices", new JSONArray()).put("error", getString(R.string.error_tv_dlna_unsupported));
+                } catch (Exception ignored) {
+                }
+                callPage("onDevices", result);
+                return;
+            }
             worker.execute(() -> {
                 JSONObject result = new JSONObject();
                 WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
@@ -553,7 +709,7 @@ public class MainActivity extends Activity {
                     result.put("devices", list);
                 } catch (Exception e) {
                     try {
-                        result.put("devices", new JSONArray()).put("error", "查找失败：" + e.getMessage());
+                        result.put("devices", new JSONArray()).put("error", getString(R.string.error_dlna_discover_failed, e.getMessage()));
                     } catch (Exception ignored) {
                     }
                 } finally {
@@ -567,19 +723,28 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void control(String deviceId, String action, String url, String title, double seconds) {
             if (!isBridgeOriginAllowed()) return;
+            if (BuildConfig.IS_TV) {
+                JSONObject result = new JSONObject();
+                try {
+                    result.put("action", action).put("ok", false).put("error", getString(R.string.error_tv_dlna_unsupported));
+                } catch (Exception ignored) {
+                }
+                callPage("onResult", result);
+                return;
+            }
             worker.execute(() -> {
                 JSONObject result = new JSONObject();
                 try {
                     result.put("action", action);
                     DlnaClient.Device device = dlna.find(deviceId);
-                    if (device == null) throw new IllegalStateException("找不到这台设备，请重新搜索");
+                    if (device == null) throw new IllegalStateException(getString(R.string.error_dlna_device_not_found));
                     switch (action) {
                         case "play": dlna.play(device, url, title, seconds); break;
                         case "pause": dlna.pause(device); break;
                         case "resume": dlna.resume(device); break;
                         case "stop": dlna.stop(device); break;
                         case "seek": dlna.seek(device, seconds); break;
-                        default: throw new IllegalArgumentException("未知操作：" + action);
+                        default: throw new IllegalArgumentException(getString(R.string.error_dlna_unknown_action, action));
                     }
                     result.put("ok", true);
                 } catch (Exception e) {

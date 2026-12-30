@@ -3,6 +3,7 @@
 (() => {
     const DISMISS_KEY = 'iosInstallHintDismissed';
     const SHOW_DELAY_MS = 4000;
+    const AFTER_MODAL_DELAY_MS = 300;
 
     function isAppleTouchDevice(ua = navigator.userAgent, platform = navigator.platform, touchPoints = navigator.maxTouchPoints) {
         return /iPhone|iPad|iPod/i.test(ua || '') || (platform === 'MacIntel' && touchPoints > 1);
@@ -48,8 +49,48 @@
         );
     }
 
+    function isElementVisible(el) {
+        if (!el || el.hidden) return false;
+        const inlineDisplay = el.style?.display;
+        if (inlineDisplay === 'none') return false;
+        if (inlineDisplay) return true;
+        return !el.classList?.contains?.('hidden');
+    }
+
+    function hasOnboardingScript() {
+        return typeof window.showFirstRunGuide === 'function' || Boolean(document.getElementById('firstRunGuideModal'));
+    }
+
+    function isDisclaimerPending() {
+        const disclaimer = document.getElementById('disclaimerModal');
+        if (!disclaimer) return false;
+        if (isElementVisible(disclaimer)) return true;
+        if (window.__disclaimerFlowDone) return false;
+        try { return !localStorage.getItem('hasSeenDisclaimer'); } catch { return true; }
+    }
+
+    function isFirstRunGuidePending() {
+        const guide = document.getElementById('firstRunGuideModal');
+        if (isElementVisible(guide)) return true;
+        if (!hasOnboardingScript()) return false;
+        if (window.__firstRunGuideFlowDone) return false;
+        const key = window.FIRST_RUN_GUIDE_KEY || 'firstRunGuideSeen';
+        const version = window.FIRST_RUN_GUIDE_VERSION || '';
+        try {
+            const seen = localStorage.getItem(key);
+            return version ? seen !== version : !seen;
+        } catch {
+            return true;
+        }
+    }
+
     function showBanner() {
         if (!isAuthReady() || readDismissed() || document.querySelector('.ios-install-hint')) return;
+        if (isElementVisible(document.getElementById('disclaimerModal'))
+            || isElementVisible(document.getElementById('firstRunGuideModal'))) {
+            waitForPriorModals?.();
+            return;
+        }
         const banner = document.createElement('div');
         banner.className = 'ios-install-hint';
         banner.setAttribute('role', 'note');
@@ -68,32 +109,82 @@
         document.body.appendChild(banner);
     }
 
+    let waitForPriorModals = null;
+
     function start() {
         if (!isAppleTouchDevice() || isStandalone()) return;
         fillSettingsCard();
         if (!document.getElementById('searchInput')) return;
 
-        let scheduled = false;
-        const scheduleBanner = () => {
-            if (scheduled) return;
-            scheduled = true;
-            document.removeEventListener('passwordVerified', onVerified);
-            document.removeEventListener('authReady', onAuthReady);
-            setTimeout(showBanner, SHOW_DELAY_MS);
+        let timerId = null;
+        let waitingEvent = '';
+        let waitedForPrior = false;
+
+        const clearWaiting = () => {
+            if (!waitingEvent) return;
+            document.removeEventListener(waitingEvent, onPriorDone);
+            waitingEvent = '';
         };
-        const onVerified = () => scheduleBanner();
+
+        const scheduleShow = (delayMs) => {
+            if (timerId !== null || readDismissed()) return;
+            timerId = setTimeout(() => {
+                timerId = null;
+                showBanner();
+            }, delayMs);
+        };
+
+        const onPriorDone = () => {
+            clearWaiting();
+            waitedForPrior = true;
+            trySchedule();
+        };
+
+        waitForPriorModals = () => {
+            if (timerId !== null) {
+                clearTimeout(timerId);
+                timerId = null;
+            }
+            const eventName = (isFirstRunGuidePending() || (isDisclaimerPending() && hasOnboardingScript()))
+                ? 'libretv:first-run-guide-done'
+                : (isDisclaimerPending() ? 'libretv:disclaimer-done' : '');
+            if (!eventName) {
+                scheduleShow(waitedForPrior ? AFTER_MODAL_DELAY_MS : SHOW_DELAY_MS);
+                return;
+            }
+            waitedForPrior = true;
+            if (waitingEvent === eventName) return;
+            clearWaiting();
+            waitingEvent = eventName;
+            document.addEventListener(waitingEvent, onPriorDone);
+        };
+
+        const trySchedule = () => {
+            if (readDismissed()) return;
+            if (isDisclaimerPending() || isFirstRunGuidePending()) {
+                waitForPriorModals();
+                return;
+            }
+            scheduleShow(waitedForPrior ? AFTER_MODAL_DELAY_MS : SHOW_DELAY_MS);
+        };
+
+        const onAuthUnlocked = () => {
+            document.removeEventListener('passwordVerified', onAuthUnlocked);
+            document.removeEventListener('authReady', onAuthReady);
+            trySchedule();
+        };
         const onAuthReady = event => {
-            if (event?.detail?.allowed) scheduleBanner();
+            if (event?.detail?.allowed) onAuthUnlocked();
         };
         const waitAndSchedule = async () => {
             if (typeof window.waitForPasswordReady === 'function') {
                 await window.waitForPasswordReady();
             }
             if (isAuthReady()) {
-                scheduleBanner();
+                onAuthUnlocked();
                 return;
             }
-            document.addEventListener('passwordVerified', onVerified);
+            document.addEventListener('passwordVerified', onAuthUnlocked);
             document.addEventListener('authReady', onAuthReady);
         };
         void waitAndSchedule();

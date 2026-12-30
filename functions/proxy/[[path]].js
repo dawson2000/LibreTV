@@ -26,6 +26,20 @@ import {
     parseMaxAgeSeconds,
     resolveKvCacheTtl
 } from '../../server-api/proxy-headers.mjs';
+import {
+    M3U8_CONTENT_TYPE,
+    M3U8_MAX_CACHE_TTL,
+    findFallbackPlaylistUrl,
+    hasExtXMedia,
+    isM3u8ContentType,
+    isM3u8Payload,
+    isM3u8Url,
+    isMasterPlaylist,
+    parseMasterVariants,
+    pickHighestBandwidthVariant,
+    rewriteM3u8Playlist,
+    toProxyUrl
+} from '../../server-api/hls-rewrite.mjs';
 import { isValidPublicUrl, stripUrlCredentialsAndHash } from '../../server-api/ssrf.mjs';
 
 // --- 配置 (从 Cloudflare 环境变量读取) ---
@@ -51,7 +65,6 @@ const PROBE_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_KV_BYTES = 2 * 1024 * 1024;
 const MIN_CACHE_TTL = 60;
-const M3U8_MAX_CACHE_TTL = 60;
 const DEFAULT_CACHE_TTL = 86400;
 const ENCODER = new TextEncoder();
 
@@ -100,28 +113,6 @@ function pickStricterCacheControl(first, second) {
 
 function isBlockedTargetUrl(urlStr) {
     return !isValidPublicUrl(urlStr);
-}
-
-function isM3u8Url(targetUrl) {
-    try {
-        return new URL(targetUrl).pathname.toLowerCase().endsWith('.m3u8');
-    } catch {
-        const lower = String(targetUrl || '').toLowerCase();
-        return lower.endsWith('.m3u8') || lower.includes('.m3u8?');
-    }
-}
-
-function isM3u8ContentType(contentType) {
-    const mediaType = getMediaType(contentType);
-    return (
-        mediaType === 'application/vnd.apple.mpegurl' ||
-        mediaType === 'application/x-mpegurl' ||
-        mediaType === 'audio/mpegurl'
-    );
-}
-
-function isM3u8Payload(content) {
-    return typeof content === 'string' && /^\s*#EXTM3U(?:\s|$)/.test(content.replace(/^\uFEFF/, ''));
 }
 
 function limitStreamBytes(body, maxBytes) {
@@ -339,7 +330,7 @@ export async function onRequest(context) {
 
     function createM3u8Response(content, upstreamCacheControl = '', finalUrl = '') {
         const headers = {
-            'Content-Type': 'application/vnd.apple.mpegurl'
+            'Content-Type': M3U8_CONTENT_TYPE
         };
         if (upstreamCacheControl) {
             headers['Cache-Control'] = upstreamCacheControl;
@@ -349,23 +340,6 @@ export async function onRequest(context) {
 
     function getRandomUserAgent() {
         return USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
-    }
-
-    function resolvePlaylistUrl(relativeUrl, playlistUrl) {
-        try {
-            const parsed = new URL(relativeUrl, playlistUrl);
-            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-                return null;
-            }
-            return parsed.href;
-        } catch (e) {
-            logDebug(`解析 URL 失败: playlistUrl=${playlistUrl}, relativeUrl=${relativeUrl}, error=${e.message}`);
-            return null;
-        }
-    }
-
-    function rewriteUrlToProxy(targetUrl) {
-        return `/proxy/${encodeURIComponent(targetUrl)}`;
     }
 
     async function safeFetch(initialUrl, headers, method = 'GET') {
@@ -516,70 +490,17 @@ export async function onRequest(context) {
         return false;
     }
 
-    function rewriteUriAttribute(line, playlistUrl, label) {
-        let disallowed = false;
-        const rewritten = line.replace(/URI="([^"]+)"/gi, (match, uri) => {
-            const compact = uri.replace(/[\u0000-\u0020]+/g, '');
-            if (/^data:/i.test(compact)) return match;
-            const absoluteUri = resolvePlaylistUrl(uri, playlistUrl);
-            if (!absoluteUri) {
-                disallowed = true;
-                return '';
-            }
-            logDebug(`处理 ${label} URI: 原始='${uri}', 绝对='${absoluteUri}'`);
-            return `URI="${rewriteUrlToProxy(absoluteUri)}"`;
-        });
-        return disallowed ? null : rewritten;
-    }
-
     function processMediaPlaylist(playlistUrl, content) {
-        if (!isM3u8Payload(content)) {
-            const err = new Error('上游响应不是有效的 M3U8 播放列表');
-            err.status = 502;
-            throw err;
-        }
-        const lines = content.replace(/^\uFEFF/, '').split(/\r?\n/);
-        const output = [];
-
-        for (let i = 0; i < lines.length; i++) {
-            const line = lines[i].trim();
-            if (!line && i === lines.length - 1) {
-                output.push(line);
-                continue;
-            }
-            if (!line) continue;
-
-            const upper = line.toUpperCase();
-            if (upper.startsWith('#EXT-X-KEY')) {
-                const rewritten = rewriteUriAttribute(line, playlistUrl, 'KEY');
-                if (rewritten !== null) output.push(rewritten);
-                continue;
-            }
-            if (upper.startsWith('#EXT-X-MAP')) {
-                const rewritten = rewriteUriAttribute(line, playlistUrl, 'MAP');
-                if (rewritten !== null) output.push(rewritten);
-                continue;
-            }
-            if (upper.startsWith('#EXTINF')) {
-                output.push(line);
-                continue;
-            }
-            if (line.startsWith('#')) {
-                const rewritten = rewriteUriAttribute(line, playlistUrl, 'TAG');
-                if (rewritten !== null) output.push(rewritten);
-                continue;
-            }
-            const absoluteUrl = resolvePlaylistUrl(line, playlistUrl);
-            if (!absoluteUrl) {
-                while (output.length && /^#(?:EXTINF|EXT-X-BYTERANGE|EXT-X-STREAM-INF)\b/i.test(output[output.length - 1])) {
-                    output.pop();
-                }
-                continue;
-            }
-            logDebug(`重写媒体片段: 原始='${line}', 绝对='${absoluteUrl}'`);
-            output.push(rewriteUrlToProxy(absoluteUrl));
-        }
-        return output.join('\n');
+        return rewriteM3u8Playlist(content, playlistUrl, {
+            rewriteUrl: toProxyUrl,
+            onInvalidUrl: 'drop',
+            preserveEmptyLines: false,
+            preserveDataUriAttributes: true,
+            requireHeader: true,
+            onRewrite: DEBUG_ENABLED
+                ? ({ kind, original, resolved }) => logDebug(`处理 ${kind} URI: 原始='${original}', 绝对='${resolved}'`)
+                : null
+        });
     }
 
     async function processM3u8Content(targetUrl, content, recursionDepth = 0, env, upstreamCacheControl = '') {
@@ -588,7 +509,7 @@ export async function onRequest(context) {
             err.status = 502;
             throw err;
         }
-        if (/#EXT-X-STREAM-INF/i.test(content) || /#EXT-X-MEDIA:/i.test(content)) {
+        if (isMasterPlaylist(content)) {
             logDebug(`检测到主播放列表: ${targetUrl}`);
             return await processMasterPlaylist(targetUrl, content, recursionDepth, env, upstreamCacheControl);
         }
@@ -602,52 +523,21 @@ export async function onRequest(context) {
         }
 
         // 存在独立音轨/字幕轨道时保留主列表结构，逐行重写 URI= 与变体地址，避免丢音轨/字幕。
-        if (/#EXT-X-MEDIA:/i.test(content)) {
+        if (hasExtXMedia(content)) {
             logDebug(`主列表含 #EXT-X-MEDIA 轨道，保留主列表并重写 URI: ${playlistUrl}`);
             return { content: processMediaPlaylist(playlistUrl, content), cacheControl: upstreamCacheControl };
         }
 
-        const lines = content.replace(/^\uFEFF/, '').split(/\r?\n/);
-        let highestBandwidth = -1;
-        let bestVariantUrl = '';
-
-        for (let i = 0; i < lines.length; i++) {
-            if (/^#EXT-X-STREAM-INF/i.test(lines[i].trim())) {
-                const bandwidthMatch = lines[i].match(/[:,]BANDWIDTH=(\d+)/i);
-                const currentBandwidth = bandwidthMatch ? parseInt(bandwidthMatch[1], 10) : 0;
-
-                let variantUriLine = '';
-                for (let j = i + 1; j < lines.length; j++) {
-                    const line = lines[j].trim();
-                    if (line && !line.startsWith('#')) {
-                        variantUriLine = line;
-                        i = j;
-                        break;
-                    }
-                }
-
-                if (variantUriLine && currentBandwidth >= highestBandwidth) {
-                    const resolvedVariant = resolvePlaylistUrl(variantUriLine, playlistUrl);
-                    if (resolvedVariant) {
-                        highestBandwidth = currentBandwidth;
-                        bestVariantUrl = resolvedVariant;
-                    }
-                }
-            }
-        }
+        const variants = parseMasterVariants(content, playlistUrl);
+        const bestVariant = pickHighestBandwidthVariant(variants);
+        let bestVariantUrl = bestVariant?.url || '';
+        const highestBandwidth = bestVariant ? bestVariant.bandwidth : -1;
 
         if (!bestVariantUrl) {
             logDebug(`主列表中未找到 BANDWIDTH 或 STREAM-INF，尝试查找第一个子列表引用: ${playlistUrl}`);
-            for (let i = 0; i < lines.length; i++) {
-                const line = lines[i].trim();
-                if (line && !line.startsWith('#') && (line.endsWith('.m3u8') || line.includes('.m3u8?'))) {
-                    const resolvedVariant = resolvePlaylistUrl(line, playlistUrl);
-                    if (resolvedVariant) {
-                        bestVariantUrl = resolvedVariant;
-                        logDebug(`备选方案：找到第一个子列表引用: ${bestVariantUrl}`);
-                        break;
-                    }
-                }
+            bestVariantUrl = findFallbackPlaylistUrl(content, playlistUrl) || '';
+            if (bestVariantUrl) {
+                logDebug(`备选方案：找到第一个子列表引用: ${bestVariantUrl}`);
             }
         }
 

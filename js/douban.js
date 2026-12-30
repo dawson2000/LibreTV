@@ -937,8 +937,10 @@ function showTagManageModal() {
             if (tag !== '热门') {
                 const deleteBtn = document.createElement('button');
                 deleteBtn.type = 'button';
-                deleteBtn.className = 'delete-tag-btn text-gray-500 hover:text-red-500 opacity-0 group-hover:opacity-100 transition-opacity';
+                deleteBtn.className = 'delete-tag-btn touch-visible-action text-gray-500 hover:text-red-500';
                 deleteBtn.dataset.tag = tag;
+                deleteBtn.title = `删除标签 ${tag}`;
+                deleteBtn.setAttribute?.('aria-label', `删除标签 ${tag}`);
                 deleteBtn.textContent = '✕';
                 deleteBtn.addEventListener('click', function() {
                     const tagToDelete = this.dataset.tag;
@@ -948,7 +950,7 @@ function showTagManageModal() {
                 row.appendChild(deleteBtn);
             } else {
                 const requiredLabel = document.createElement('span');
-                requiredLabel.className = 'text-gray-500 text-xs italic opacity-0 group-hover:opacity-100';
+                requiredLabel.className = 'touch-visible-action text-gray-500 text-xs italic';
                 requiredLabel.textContent = '必需';
                 row.appendChild(requiredLabel);
             }

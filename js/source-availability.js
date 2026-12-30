@@ -7,6 +7,8 @@
     const FOUND_TTL = 3 * 24 * 60 * 60 * 1000;
     const MISSING_TTL = 6 * 60 * 60 * 1000;
     const CONCURRENCY = 4;
+    const MAX_SOURCES_PER_CHECK = 6;
+    const SOURCE_TIMEOUT_MS = 6000;
 
     const normalize = value => String(value || '').normalize('NFKC').toLowerCase().replace(/[\s·・:：,，.。!！?？'"“”‘’\-—_]+/g, '');
     const yearOf = value => Number(String(value || '').match(/(?:19|20)\d{2}/)?.[0] || 0);
@@ -17,6 +19,8 @@
     let flushTimer = null;
     let idleHandle = null;
     let dirty = false;
+    const makeController = () => (typeof AbortController === 'function' ? new AbortController() : null);
+    let queueController = makeController();
 
     function selectedSources() {
         const ids = window.SourceUtils.getSelectedSourceIds(window.DEFAULT_SELECTED_APIS || []);
@@ -78,7 +82,10 @@
     }
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-        window.addEventListener('pagehide', flush);
+        window.addEventListener('pagehide', () => {
+            clearQueue();
+            flush();
+        });
     }
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
         document.addEventListener('visibilitychange', () => {
@@ -127,18 +134,125 @@
         return true;
     }
 
-    // { ok: true|false|null, cover }: the cover of the playable copy stands in when Douban has no poster yet.
-    async function searchSources(request) {
-        let reached = 0;
-        for (const id of selectedSources()) {
-            if (request.isWanted && !request.isWanted()) return { ok: null, cover: '' };
-            const context = window.getApiSearchContext(id);
+    function rankedSources() {
+        const ids = selectedSources();
+        if (typeof window.SourceAutopilot?.rank === 'function') {
             try {
-                const data = await window.fetchVodApiJson(context.apiBaseUrl + API_CONFIG.search.path + encodeURIComponent(request.title));
+                const ranked = window.SourceAutopilot.rank(ids);
+                if (Array.isArray(ranked) && ranked.length) return ranked;
+            } catch { /* fall back to selected order */ }
+        }
+        return ids;
+    }
+
+    function resolveSignal(request, options) {
+        return request?.signal || request?.controller?.signal || options?.signal || options?.controller?.signal || null;
+    }
+
+    function linkSignals(signals, timeoutMs = 0) {
+        const controller = makeController();
+        const listeners = [];
+        let aborted = false;
+        let timer = null;
+        const onAbort = () => {
+            aborted = true;
+            controller?.abort();
+        };
+        for (const sig of signals) {
+            if (!sig) continue;
+            if (sig.aborted) {
+                onAbort();
+                break;
+            }
+            if (typeof sig.addEventListener === 'function') {
+                sig.addEventListener('abort', onAbort, { once: true });
+                listeners.push([sig, onAbort]);
+            }
+        }
+        if (timeoutMs > 0 && !aborted && typeof setTimeout === 'function') {
+            timer = setTimeout(onAbort, timeoutMs);
+        }
+        return {
+            signal: controller?.signal,
+            get aborted() { return aborted || Boolean(controller?.signal?.aborted); },
+            dispose() {
+                if (timer !== null && typeof clearTimeout === 'function') {
+                    clearTimeout(timer);
+                    timer = null;
+                }
+                for (const [sig, fn] of listeners) {
+                    sig.removeEventListener?.('abort', fn);
+                }
+                listeners.length = 0;
+            }
+        };
+    }
+
+    function fetchWithSignalAndTimeout(url, jobSignal) {
+        const linked = linkSignals([jobSignal], SOURCE_TIMEOUT_MS);
+        const requestPromise = Promise.resolve().then(() => (
+            window.fetchVodApiJson(url, undefined, linked.signal)
+        ));
+        if (!linked.signal && typeof setTimeout !== 'function') {
+            return requestPromise.finally(() => linked.dispose());
+        }
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            const finish = (fn, value) => {
+                if (settled) return;
+                settled = true;
+                linked.dispose();
+                fn(value);
+            };
+            const onAbort = () => {
+                const err = new Error('aborted');
+                err.name = 'AbortError';
+                finish(reject, err);
+            };
+            if (linked.aborted) {
+                onAbort();
+                return;
+            }
+            linked.signal?.addEventListener?.('abort', onAbort, { once: true });
+            requestPromise.then(
+                data => finish(resolve, data),
+                error => finish(reject, error)
+            );
+        });
+    }
+
+    function clearQueue() {
+        const prev = queueController;
+        queueController = makeController();
+        prev?.abort();
+        const dropped = queue.splice(0, queue.length);
+        for (const item of dropped) {
+            item.cancel?.();
+        }
+        pending.clear();
+    }
+
+    // { ok: true|false|null, cover }: the cover of the playable copy stands in when Douban has no poster yet.
+    async function searchSources(request, jobSignal) {
+        let reached = 0;
+        const targets = rankedSources().slice(0, MAX_SOURCES_PER_CHECK);
+        for (const id of targets) {
+            if (jobSignal?.aborted || (request.isWanted && !request.isWanted())) return { ok: null, cover: '' };
+            const context = window.getApiSearchContext(id);
+            if (!context) continue;
+            try {
+                const data = await fetchWithSignalAndTimeout(
+                    context.apiBaseUrl + API_CONFIG.search.path + encodeURIComponent(request.title),
+                    jobSignal
+                );
+                if (jobSignal?.aborted) return { ok: null, cover: '' };
                 if (data) reached++;
                 const match = (Array.isArray(data?.list) ? data.list : []).find(item => isPlayableMatch(item, request));
                 if (match) return { ok: true, cover: (window.normalizeImageUrl ? window.normalizeImageUrl(match.vod_pic, context.apiBaseUrl) : match.vod_pic) || '' };
-            } catch { /* this source is down; try the next one */ }
+            } catch {
+                if (jobSignal?.aborted) return { ok: null, cover: '' };
+                /* this source is down or timed out; try the next one */
+            }
         }
         // No source answered at all: unknown, keep the title visible.
         return { ok: reached ? false : null, cover: '' };
@@ -148,34 +262,53 @@
         while (running < CONCURRENCY && queue.length) {
             const job = queue.shift();
             running++;
-            job().finally(() => { running--; pump(); });
+            job.run().finally(() => { running--; pump(); });
         }
     }
 
     // Resolves true (playable somewhere), false (no selected source has it) or null (could not tell).
-    // request: { title, year, kind, isWanted?: () => boolean }
-    function check(request) {
+    // request: { title, year, kind, isWanted?: () => boolean, signal?: AbortSignal, controller?: AbortController }
+    function check(request, options) {
         if (!request?.title) return Promise.resolve(null);
+        const externalSignal = resolveSignal(request, options);
+        if (externalSignal?.aborted) return Promise.resolve(null);
         const key = cacheKey(request);
         const known = cached(key);
         if (known !== undefined) return Promise.resolve(known);
         if (!pending.has(key)) {
-            pending.set(key, new Promise(resolve => {
-                queue.push(async () => {
-                    // The card asking may be gone already (tag switched): skip without searching.
-                    if (request.isWanted && !request.isWanted()) {
-                        pending.delete(key);
-                        resolve(null);
+            const batchSignal = queueController?.signal;
+            const jobLink = linkSignals([batchSignal, externalSignal]);
+            let resolveEntry;
+            const entryPromise = new Promise(resolve => { resolveEntry = resolve; });
+            let settled = false;
+            const finish = value => {
+                if (settled) return;
+                settled = true;
+                jobLink.dispose();
+                if (pending.get(key) === entryPromise) pending.delete(key);
+                resolveEntry(value);
+            };
+            const job = {
+                cancel: () => finish(null),
+                run: async () => {
+                    // The card asking may be gone already (tag switched / aborted): skip without searching.
+                    if (jobLink.aborted || (request.isWanted && !request.isWanted())) {
+                        finish(null);
                         return;
                     }
-                    const { ok, cover } = await searchSources(request).catch(() => ({ ok: null, cover: '' }));
+                    const { ok, cover } = await searchSources(request, jobLink.signal).catch(() => ({ ok: null, cover: '' }));
+                    if (jobLink.aborted) {
+                        finish(null);
+                        return;
+                    }
                     if (ok !== null) remember(key, ok, cover);
-                    pending.delete(key);
-                    resolve(ok);
-                });
-                // Start on the next tick: callers often ask before attaching the card to the page.
-                setTimeout(pump, 0);
-            }));
+                    finish(ok);
+                }
+            };
+            pending.set(key, entryPromise);
+            queue.push(job);
+            // Start on the next tick: callers often ask before attaching the card to the page.
+            setTimeout(pump, 0);
         }
         return pending.get(key);
     }
@@ -185,5 +318,5 @@
         return readCache()[cacheKey(request)]?.cover || '';
     }
 
-    window.SourceAvailability = { check, coverOf, isPlayableMatch, cacheKey, flush };
+    window.SourceAvailability = { check, coverOf, isPlayableMatch, cacheKey, flush, clearQueue };
 })();

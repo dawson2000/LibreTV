@@ -1,5 +1,7 @@
 (function () {
     let castHls = null;
+    let castRetryTimer = null;
+    let castMetadataCleanup = null;
 
     function getCastParam(name) {
         return new URLSearchParams(window.location.search).get(name) || '';
@@ -21,6 +23,14 @@
     }
 
     function destroyCastHls() {
+        if (castRetryTimer !== null) {
+            clearTimeout(castRetryTimer);
+            castRetryTimer = null;
+        }
+        if (castMetadataCleanup) {
+            castMetadataCleanup();
+            castMetadataCleanup = null;
+        }
         if (castHls && castHls.destroy) {
             try {
                 castHls.destroy();
@@ -28,6 +38,30 @@
             }
         }
         castHls = null;
+    }
+
+    function createCastRecovery() {
+        if (typeof window.PlayerEnhancements?.createPlaybackRecovery === 'function') {
+            return window.PlayerEnhancements.createPlaybackRecovery({ maxNetworkRetries: 2, maxMediaRecoveries: 2 });
+        }
+        let network = 0;
+        let media = 0;
+        return {
+            next(type) {
+                if (type === 'networkError') {
+                    if (network >= 2) return { action: 'giveUp' };
+                    return { action: 'startLoad', delay: 1000 * 2 ** network++ };
+                }
+                if (type === 'mediaError') {
+                    if (media >= 2) return { action: 'giveUp' };
+                    return { action: media++ === 0 ? 'recoverMedia' : 'swapAudioCodec', delay: 0 };
+                }
+                return { action: 'giveUp' };
+            },
+            progress() {
+                network = 0;
+            }
+        };
     }
 
     const parseProxyPath = url => window.PlayerUrlUtils.parseProxyUrl(url);
@@ -78,25 +112,87 @@
         destroyCastHls();
 
         if (isM3u8Url(url) && typeof Hls !== 'undefined' && Hls.isSupported()) {
-            castHls = new Hls({
+            const hls = new Hls({
                 enableWorker: true,
                 lowLatencyMode: false,
                 backBufferLength: 60,
                 maxBufferLength: 60,
                 maxMaxBufferLength: 120
             });
-            castHls.loadSource(url);
-            castHls.attachMedia(video);
-            castHls.on(Hls.Events.MANIFEST_PARSED, () => {
+            castHls = hls;
+            const recovery = createCastRecovery();
+            let positionRestored = false;
+
+            const applyInitialSeek = () => {
+                if (positionRestored || castHls !== hls) return;
+                positionRestored = true;
+                if (castMetadataCleanup) {
+                    castMetadataCleanup();
+                    castMetadataCleanup = null;
+                }
                 restoreCastPosition(video, requestedPosition);
+            };
+
+            const ensureSeekAfterMetadata = () => {
+                if (positionRestored || castHls !== hls) return;
+                if (Number(video.readyState || 0) >= 1) {
+                    applyInitialSeek();
+                    return;
+                }
+                if (castMetadataCleanup) return;
+                const onLoadedMetadata = () => applyInitialSeek();
+                video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
+                castMetadataCleanup = () => {
+                    video.removeEventListener?.('loadedmetadata', onLoadedMetadata);
+                };
+            };
+
+            ensureSeekAfterMetadata();
+            hls.loadSource(url);
+            hls.attachMedia(video);
+            if (Hls.Events?.FRAG_LOADED) {
+                hls.on(Hls.Events.FRAG_LOADED, () => {
+                    if (castHls === hls) recovery.progress();
+                });
+            }
+            hls.on(Hls.Events.MANIFEST_PARSED, () => {
+                ensureSeekAfterMetadata();
                 tryStartCastPlayback(video);
             });
-            castHls.on(Hls.Events.ERROR, (event, data) => {
-                if (data?.response?.code === 401) {
+            hls.on(Hls.Events.ERROR, (event, data) => {
+                if (castHls !== hls) return;
+                const statusCode = data?.response?.code;
+                if (statusCode === 401) {
                     setCastStatus('投屏访问需要登录验证，请先在主页面重新登录后重试');
                     return;
                 }
-                if (data?.fatal) {
+                if (!data?.fatal) return;
+
+                if (data.type === Hls.ErrorTypes?.NETWORK_ERROR && (statusCode === 403 || statusCode === 404)) {
+                    setCastStatus('投屏播放失败，请返回原页面更换资源');
+                    return;
+                }
+                const recoveryType = data.type === Hls.ErrorTypes?.NETWORK_ERROR
+                    ? 'networkError'
+                    : data.type === Hls.ErrorTypes?.MEDIA_ERROR
+                        ? 'mediaError'
+                        : data.type;
+                const step = recovery.next(recoveryType);
+                if (step.action === 'startLoad') {
+                    setCastStatus('网络波动，正在尝试恢复投屏...');
+                    if (castRetryTimer !== null) clearTimeout(castRetryTimer);
+                    castRetryTimer = setTimeout(() => {
+                        castRetryTimer = null;
+                        if (castHls === hls) hls.startLoad?.();
+                    }, step.delay);
+                } else if (step.action === 'recoverMedia') {
+                    setCastStatus('解码异常，正在尝试恢复投屏...');
+                    hls.recoverMediaError?.();
+                } else if (step.action === 'swapAudioCodec') {
+                    setCastStatus('解码异常，正在切换音频编码恢复投屏...');
+                    hls.swapAudioCodec?.();
+                    hls.recoverMediaError?.();
+                } else {
                     setCastStatus('投屏播放失败，请返回原页面更换资源');
                 }
             });

@@ -1095,7 +1095,8 @@ html body .history-item {
     border: 1px solid var(--lt-line);
 }
 
-html body .history-item:hover {
+html body .history-item:hover,
+html body .history-item:focus-visible {
     background: var(--lt-surface-2);
     border-color: rgba(139, 92, 246, 0.45);
     box-shadow: 0 12px 26px -16px rgba(139, 92, 246, 0.7);

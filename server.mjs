@@ -26,6 +26,16 @@ import {
   isUpstreamAuthStatus
 } from './server-api/proxy-headers.mjs';
 import {
+  M3U8_CONTENT_TYPE,
+  M3U8_MAX_BYTES,
+  M3U8_MAX_CACHE_TTL,
+  M3U8_SNIFF_LIMIT,
+  inspectM3u8Prefix,
+  isM3u8Payload,
+  rewriteM3u8Playlist,
+  toProxyUrl
+} from './server-api/hls-rewrite.mjs';
+import {
   SESSION_COOKIE_NAME,
   SESSION_TTL_MS,
   resolvePasswordHash,
@@ -587,6 +597,8 @@ function proxyResponseHeaders(upstreamHeaders, {
   statusCode = 200,
   isCompressed = false,
   probe = false,
+  range = false,
+  isM3u8 = false,
   finalUrl = '',
   maxBytes = config.proxyMaxBytes
 } = {}) {
@@ -599,12 +611,15 @@ function proxyResponseHeaders(upstreamHeaders, {
   }
 
   const rawContentType = String(headers['content-type'] || '');
-  if (isActiveContentMediaType(rawContentType)) {
+  if (isM3u8) {
+    headers['content-type'] = M3U8_CONTENT_TYPE;
+  } else if (isActiveContentMediaType(rawContentType)) {
     headers['content-type'] = 'text/plain; charset=utf-8';
   }
 
   const declaredLength = parseDeclaredContentLength(upstreamHeaders?.['content-length']);
   if (
+    !isM3u8 &&
     !isCompressed &&
     declaredLength !== null &&
     declaredLength <= maxBytes &&
@@ -613,12 +628,16 @@ function proxyResponseHeaders(upstreamHeaders, {
     headers['content-length'] = String(declaredLength);
   }
 
+  const m3u8CacheTtl = Math.min(CACHE_MAX_AGE_SECONDS, M3U8_MAX_CACHE_TTL);
+  const m3u8Fallback = m3u8CacheTtl > 0 ? `private, max-age=${m3u8CacheTtl}` : 'private, no-cache';
   headers['cache-control'] = buildProxyCacheControl(upstreamHeaders?.['cache-control'], {
     statusCode,
-    contentType: rawContentType,
+    contentType: isM3u8 ? M3U8_CONTENT_TYPE : rawContentType,
     probe,
+    range,
     finalUrl,
-    fallback: 'private, no-cache'
+    fallback: isM3u8 ? m3u8Fallback : 'private, no-cache',
+    maxAgeCap: isM3u8 ? m3u8CacheTtl : null
   });
   headers['x-content-type-options'] = 'nosniff';
   headers['content-security-policy'] = PROXY_CONTENT_SECURITY_POLICY;
@@ -631,6 +650,21 @@ function proxyResponseHeaders(upstreamHeaders, {
   return headers;
 }
 
+function readSniffSample(chunks, limit = M3U8_SNIFF_LIMIT) {
+  if (chunks.length === 1) return chunks[0];
+  const sample = Buffer.allocUnsafe(limit);
+  let offset = 0;
+  for (const chunk of chunks) {
+    const copyLen = Math.min(chunk.length, limit - offset);
+    if (copyLen > 0) {
+      chunk.copy(sample, offset, 0, copyLen);
+      offset += copyLen;
+    }
+    if (offset >= limit) break;
+  }
+  return offset === limit ? sample : sample.subarray(0, offset);
+}
+
 function shouldRetryProxyError(error, statusCode, signal) {
   if (signal?.aborted) return false;
   if (isAbortError(error, signal)) return false;
@@ -641,9 +675,10 @@ function shouldRetryProxyError(error, statusCode, signal) {
   return true;
 }
 
-function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisconnected, registerCleanup }) {
+function streamUpstreamResponse(upstream, { req, res, controller, probe, range = '', isDisconnected, registerCleanup }) {
   const { response: upstreamRes, destroyTransport, statusCode, finalUrl } = upstream;
   const maxBytes = probe ? Math.min(config.proxyMaxBytes, PROBE_MAX_BYTES) : config.proxyMaxBytes;
+  const isRangeRequest = Boolean(range);
 
   let finished = false;
   let headersWritten = false;
@@ -654,6 +689,9 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
   let drainTimer = null;
   let decoders = [];
   let onDrain = null;
+  let mode = 'passthrough';
+  let bufferedChunks = null;
+  let bufferedBytes = 0;
 
   const clearIdleTimer = () => {
     if (idleTimer) {
@@ -674,6 +712,8 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
   const destroyAll = () => {
     clearIdleTimer();
     clearDrainTimer();
+    bufferedChunks = null;
+    bufferedBytes = 0;
     if (onDrain) res.removeListener('drain', onDrain);
     for (const decoder of decoders) {
       if (!decoder.destroyed) decoder.destroy();
@@ -753,23 +793,70 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
     return;
   }
 
+  const m3u8MaxBytes = Math.min(maxBytes, M3U8_MAX_BYTES);
+  const canRewriteM3u8 =
+    req.method !== 'HEAD' &&
+    !isRangeRequest &&
+    !probe &&
+    statusCode === 200 &&
+    (isCompressed || declaredLength === null || declaredLength <= m3u8MaxBytes);
+
+  if (canRewriteM3u8) {
+    mode = 'sniff';
+    bufferedChunks = [];
+    bufferedBytes = 0;
+  }
+
   const headers = proxyResponseHeaders(upstreamRes.headers, {
     statusCode,
     isCompressed,
     probe,
+    range: isRangeRequest,
     finalUrl,
     maxBytes
   });
 
-  const writeResponseHeaders = () => {
+  const writeResponseHeaders = (customHeaders = headers) => {
     if (headersWritten || res.headersSent) return;
     headersWritten = true;
-    for (const [key, value] of Object.entries(headers)) {
+    for (const [key, value] of Object.entries(customHeaders)) {
       res.setHeader(key, value);
     }
     // 写入上游净化后的响应头后再重申本站安全头，杜绝上游覆写 HSTS/Referrer/Permissions/XFO
     applySecurityHeaders(req, res);
     res.writeHead(statusCode || 500);
+  };
+
+  const writeChunksToResponse = chunksToWrite => {
+    writeResponseHeaders();
+    let needDrain = false;
+    for (const buf of chunksToWrite) {
+      if (finished || isDisconnected()) break;
+      if (buf.length > 0 && !res.write(buf)) {
+        needDrain = true;
+      }
+    }
+    if (finished || isDisconnected()) return;
+    if (needDrain) {
+      const wasPaused = pausedForBackpressure;
+      pausedForBackpressure = true;
+      clearIdleTimer();
+      activeStream.pause();
+      if (!wasPaused) {
+        armDrainTimer();
+        res.once('drain', onDrain);
+      }
+    } else if (!pausedForBackpressure) {
+      armIdleTimer();
+    }
+  };
+
+  const flushAndSwitchToPassthrough = () => {
+    mode = 'passthrough';
+    const pending = bufferedChunks || [];
+    bufferedChunks = null;
+    bufferedBytes = 0;
+    writeChunksToResponse(pending);
   };
 
   const handleExceed = () => {
@@ -908,19 +995,37 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
       handleExceed();
       return;
     }
-    writeResponseHeaders();
-    if (!res.write(chunk)) {
-      const wasPaused = pausedForBackpressure;
-      pausedForBackpressure = true;
-      clearIdleTimer();
-      activeStream.pause();
-      if (!wasPaused) {
-        armDrainTimer();
-        res.once('drain', onDrain);
+    if (mode === 'sniff') {
+      bufferedChunks.push(chunk);
+      bufferedBytes += chunk.length;
+      const verdict = inspectM3u8Prefix(readSniffSample(bufferedChunks));
+      if (verdict === 'yes') {
+        mode = 'buffer_m3u8';
+        if (bufferedBytes > m3u8MaxBytes) {
+          flushAndSwitchToPassthrough();
+        } else {
+          armIdleTimer();
+        }
+        return;
       }
-    } else if (!pausedForBackpressure) {
+      if (verdict === 'no' || bufferedBytes >= M3U8_SNIFF_LIMIT) {
+        flushAndSwitchToPassthrough();
+        return;
+      }
       armIdleTimer();
+      return;
     }
+    if (mode === 'buffer_m3u8') {
+      bufferedChunks.push(chunk);
+      bufferedBytes += chunk.length;
+      if (bufferedBytes > m3u8MaxBytes) {
+        flushAndSwitchToPassthrough();
+        return;
+      }
+      armIdleTimer();
+      return;
+    }
+    writeChunksToResponse([chunk]);
   });
 
   activeStream.on('end', () => {
@@ -929,6 +1034,52 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
       return;
     }
     finished = true;
+    if (mode === 'sniff' || mode === 'buffer_m3u8') {
+      const pending = bufferedChunks || [];
+      const totalBytes = bufferedBytes;
+      bufferedChunks = null;
+      bufferedBytes = 0;
+      const rawBuffer = pending.length === 1
+        ? pending[0]
+        : (pending.length > 1 ? Buffer.concat(pending, totalBytes) : Buffer.alloc(0));
+
+      if (rawBuffer.length > 0) {
+        const rawText = rawBuffer.toString('utf8');
+        if (isM3u8Payload(rawText)) {
+          const rewrittenText = rewriteM3u8Playlist(rawText, finalUrl, {
+            rewriteUrl: toProxyUrl,
+            onInvalidUrl: 'drop',
+            preserveEmptyLines: false,
+            preserveDataUriAttributes: true
+          });
+          const rewrittenBuffer = Buffer.from(rewrittenText, 'utf8');
+          const m3u8Headers = proxyResponseHeaders(upstreamRes.headers, {
+            statusCode: 200,
+            isCompressed: true,
+            probe: false,
+            range: false,
+            isM3u8: true,
+            finalUrl,
+            maxBytes
+          });
+          delete m3u8Headers['content-encoding'];
+          m3u8Headers['content-type'] = M3U8_CONTENT_TYPE;
+          m3u8Headers['content-length'] = String(rewrittenBuffer.length);
+          writeResponseHeaders(m3u8Headers);
+          res.end(rewrittenBuffer);
+          destroyAll();
+          return;
+        }
+      }
+      writeResponseHeaders();
+      if (rawBuffer.length > 0) {
+        res.end(rawBuffer);
+      } else {
+        res.end();
+      }
+      destroyAll();
+      return;
+    }
     writeResponseHeaders();
     res.end();
     destroyAll();
@@ -1299,6 +1450,7 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
               res,
               controller,
               probe,
+              range,
               isDisconnected: () => clientDisconnected,
               registerCleanup
             });

@@ -24,7 +24,20 @@ document.addEventListener('DOMContentLoaded', () => {
         },
         disclaimerModal: {
             label: '使用声明',
-            onEscape: modal => { modal.style.display = 'none'; }
+            onEscape: modal => {
+                modal.style.display = 'none';
+                window.notifyDisclaimerClosed?.();
+            }
+        },
+        firstRunGuideModal: {
+            label: '首次使用',
+            onEscape: modal => {
+                if (typeof window.dismissFirstRunGuide === 'function') {
+                    window.dismissFirstRunGuide();
+                } else {
+                    modal.remove();
+                }
+            }
         },
         tagManageModal: {
             label: '标签管理',

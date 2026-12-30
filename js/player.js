@@ -167,7 +167,10 @@ let previewHls = null; // 进度条预览使用的独立 HLS 实例
 let progressPreviewEl = null; // 进度条预览浮层
 let progressPreviewCleanup = null; // 进度条预览事件清理器
 let progressPreviewSeekTimer = null; // 进度条预览 seek 节流
+let progressPreviewStartTimer = null; // 进度条悬停防抖（200ms 后再启动预览媒体）
 let progressPreviewDestroyTimer = null; // 延迟销毁预览资源
+let progressPreviewVideoCleanup = null; // 预览 video 事件清理器
+let progressPreviewFailedUrl = ''; // 当前已失败降级为纯时间气泡的视频 URL
 let playerSurfaceCleanup = null; // 播放器画面点击事件清理器
 let mobileFullscreenInteraction = null;
 let playerTopActionsEl = null; // 播放器顶部浮动按钮容器
@@ -1959,10 +1962,10 @@ function getProgressPreviewTime(clientX, rect, duration) {
     return Math.min(duration, Math.max(0, ratio * duration));
 }
 
-function destroyProgressPreview() {
-    if (progressPreviewCleanup) {
-        progressPreviewCleanup();
-        progressPreviewCleanup = null;
+function teardownProgressPreviewMedia() {
+    if (progressPreviewStartTimer) {
+        clearTimeout(progressPreviewStartTimer);
+        progressPreviewStartTimer = null;
     }
 
     if (progressPreviewSeekTimer) {
@@ -1970,9 +1973,9 @@ function destroyProgressPreview() {
         progressPreviewSeekTimer = null;
     }
 
-    if (progressPreviewDestroyTimer) {
-        clearTimeout(progressPreviewDestroyTimer);
-        progressPreviewDestroyTimer = null;
+    if (progressPreviewVideoCleanup) {
+        progressPreviewVideoCleanup();
+        progressPreviewVideoCleanup = null;
     }
 
     if (previewHls && previewHls.destroy) {
@@ -1987,10 +1990,30 @@ function destroyProgressPreview() {
         try {
             previewVideo.removeAttribute('src');
             previewVideo.load();
+            previewVideo.remove?.();
         } catch (e) {
         }
         previewVideo = null;
     }
+
+    if (progressPreviewEl) {
+        progressPreviewEl.classList.remove('has-video');
+    }
+}
+
+function destroyProgressPreview() {
+    if (progressPreviewCleanup) {
+        progressPreviewCleanup();
+        progressPreviewCleanup = null;
+    }
+
+    if (progressPreviewDestroyTimer) {
+        clearTimeout(progressPreviewDestroyTimer);
+        progressPreviewDestroyTimer = null;
+    }
+
+    teardownProgressPreviewMedia();
+    progressPreviewFailedUrl = '';
 
     if (progressPreviewEl) {
         progressPreviewEl.remove();
@@ -1998,18 +2021,48 @@ function destroyProgressPreview() {
     }
 }
 
-function ensureProgressPreviewMedia() {
-    if (!progressPreviewEl || previewVideo || !currentVideoUrl) return;
+function degradeProgressPreviewToTimeOnly() {
+    progressPreviewFailedUrl = currentVideoUrl;
+    teardownProgressPreviewMedia();
+    if (progressPreviewEl) {
+        progressPreviewEl.classList.add('is-time-only');
+    }
+}
+
+function ensureProgressPreviewMedia(isMainReady) {
+    if (!progressPreviewEl || previewVideo || !currentVideoUrl) return false;
+    if (progressPreviewFailedUrl === currentVideoUrl) return false;
+    if (typeof isMainReady === 'function' && !isMainReady()) return false;
+    if (navigator.connection?.saveData) return false;
 
     previewVideo = document.createElement('video');
-    previewVideo.className = 'progress-preview-video';
-    previewVideo.muted = true;
-    previewVideo.playsInline = true;
-    previewVideo.preload = 'metadata';
-    previewVideo.crossOrigin = 'anonymous';
+    const video = previewVideo;
+    video.className = 'progress-preview-video';
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'metadata';
+    video.crossOrigin = 'anonymous';
     const timeEl = progressPreviewEl.querySelector('.progress-preview-time');
-    progressPreviewEl.insertBefore(previewVideo, timeEl);
-    progressPreviewEl.classList.add('has-video');
+    progressPreviewEl.classList.remove('has-video');
+    progressPreviewEl.insertBefore(video, timeEl);
+
+    const onLoadedData = () => {
+        if (previewVideo === video && progressPreviewEl) {
+            progressPreviewEl.classList.remove('is-time-only');
+            progressPreviewEl.classList.add('has-video');
+        }
+    };
+    const onError = () => {
+        if (previewVideo === video) {
+            degradeProgressPreviewToTimeOnly();
+        }
+    };
+    video.addEventListener('loadeddata', onLoadedData);
+    video.addEventListener('error', onError);
+    progressPreviewVideoCleanup = () => {
+        video.removeEventListener('loadeddata', onLoadedData);
+        video.removeEventListener('error', onError);
+    };
 
     if (isM3u8StreamUrl(currentVideoUrl) && typeof Hls !== 'undefined' && Hls.isSupported && Hls.isSupported()) {
         const previewLoader = adFilteringEnabled ? createPreviewHlsLoader() : null;
@@ -2022,11 +2075,20 @@ function ensureProgressPreviewMedia() {
             maxBufferSize: 12 * 1000 * 1000,
             backBufferLength: 0
         });
-        previewHls.loadSource(currentVideoUrl);
-        previewHls.attachMedia(previewVideo);
+        const hls = previewHls;
+        if (Hls.Events?.ERROR) {
+            hls.on(Hls.Events.ERROR, (_event, data) => {
+                if (data?.fatal && previewHls === hls) {
+                    degradeProgressPreviewToTimeOnly();
+                }
+            });
+        }
+        hls.loadSource(currentVideoUrl);
+        hls.attachMedia(video);
     } else {
-        previewVideo.src = currentVideoUrl;
+        video.src = currentVideoUrl;
     }
+    return true;
 }
 
 function scheduleProgressPreviewSeek(time) {
@@ -2037,9 +2099,12 @@ function scheduleProgressPreviewSeek(time) {
     }
 
     progressPreviewSeekTimer = setTimeout(() => {
+        progressPreviewSeekTimer = null;
+        const video = previewVideo;
+        if (!video) return;
         try {
-            if (Number.isFinite(time) && Math.abs((previewVideo.currentTime || 0) - time) > 1) {
-                previewVideo.currentTime = Math.max(0, time);
+            if (Number.isFinite(time) && Math.abs((video.currentTime || 0) - time) > 1) {
+                video.currentTime = Math.max(0, time);
             }
         } catch (e) {
         }
@@ -2057,8 +2122,27 @@ function setupProgressPreview() {
     const playerEl = art.template?.$player || document.getElementById('player');
     if (!progressBar || !playerEl) return;
 
+    const mainVideo = art.video;
+    let mainVideoBuffering = false;
+    let latestPreviewTime = 0;
+    const onMainBuffering = () => { mainVideoBuffering = true; };
+    const onMainReady = () => { mainVideoBuffering = false; };
+    const isMainVideoReady = () => Boolean(
+        mainVideo
+        && Number(mainVideo.readyState || 0) >= 2
+        && !mainVideo.seeking
+        && !mainVideoBuffering
+    );
+
+    mainVideo.addEventListener?.('waiting', onMainBuffering);
+    mainVideo.addEventListener?.('stalled', onMainBuffering);
+    mainVideo.addEventListener?.('playing', onMainReady);
+    mainVideo.addEventListener?.('canplay', onMainReady);
+    mainVideo.addEventListener?.('canplaythrough', onMainReady);
+    mainVideo.addEventListener?.('seeked', onMainReady);
+
     progressPreviewEl = document.createElement('div');
-    progressPreviewEl.className = 'progress-preview';
+    progressPreviewEl.className = 'progress-preview is-time-only';
     progressPreviewEl.innerHTML = '<div class="progress-preview-fallback">预览加载中</div><div class="progress-preview-time">00:00</div>';
     playerEl.appendChild(progressPreviewEl);
 
@@ -2075,16 +2159,44 @@ function setupProgressPreview() {
         const rect = progressBar.getBoundingClientRect();
         const duration = Number(art.duration || art.video.duration || 0);
         const previewTime = getProgressPreviewTime(clientX, rect, duration);
+        latestPreviewTime = previewTime;
         const playerRect = playerEl.getBoundingClientRect();
         const offsetX = Math.min(playerRect.width - 80, Math.max(80, clientX - playerRect.left));
 
-        ensureProgressPreviewMedia();
-        scheduleProgressPreviewSeek(previewTime);
-
         if (timeEl) timeEl.textContent = formatTime(previewTime);
-        if (fallbackEl && previewVideo) fallbackEl.textContent = '预览加载中';
         progressPreviewEl.style.left = `${offsetX}px`;
         progressPreviewEl.classList.add('show');
+
+        if (previewVideo && progressPreviewFailedUrl !== currentVideoUrl) {
+            scheduleProgressPreviewSeek(previewTime);
+            return;
+        }
+
+        progressPreviewEl.classList.add('is-time-only');
+        if (progressPreviewFailedUrl === currentVideoUrl || !isMainVideoReady() || navigator.connection?.saveData) {
+            if (progressPreviewStartTimer) {
+                clearTimeout(progressPreviewStartTimer);
+                progressPreviewStartTimer = null;
+            }
+            return;
+        }
+
+        if (progressPreviewStartTimer) {
+            clearTimeout(progressPreviewStartTimer);
+        }
+        progressPreviewStartTimer = setTimeout(() => {
+            progressPreviewStartTimer = null;
+            if (!progressPreviewEl || !progressPreviewEl.classList.contains('show')) return;
+            if (!isMainVideoReady() || navigator.connection?.saveData) {
+                progressPreviewEl.classList.add('is-time-only');
+                return;
+            }
+            if (ensureProgressPreviewMedia(isMainVideoReady)) {
+                if (fallbackEl) fallbackEl.textContent = '预览加载中';
+                progressPreviewEl.classList.remove('is-time-only');
+                scheduleProgressPreviewSeek(latestPreviewTime);
+            }
+        }, 200);
     }
 
     function handlePointerMove(event) {
@@ -2098,6 +2210,14 @@ function setupProgressPreview() {
     }
 
     function hidePreview() {
+        if (progressPreviewStartTimer) {
+            clearTimeout(progressPreviewStartTimer);
+            progressPreviewStartTimer = null;
+        }
+        if (progressPreviewSeekTimer) {
+            clearTimeout(progressPreviewSeekTimer);
+            progressPreviewSeekTimer = null;
+        }
         if (progressPreviewEl) {
             progressPreviewEl.classList.remove('show');
         }
@@ -2106,28 +2226,11 @@ function setupProgressPreview() {
         }
         progressPreviewDestroyTimer = setTimeout(() => {
             progressPreviewDestroyTimer = null;
-            if (previewHls && previewHls.destroy) {
-                try {
-                    previewHls.destroy();
-                } catch (e) {
-                }
-            }
-            previewHls = null;
-            if (previewVideo) {
-                try {
-                    previewVideo.removeAttribute('src');
-                    previewVideo.load();
-                    previewVideo.remove();
-                } catch (e) {
-                }
-                previewVideo = null;
-                if (progressPreviewEl) progressPreviewEl.classList.remove('has-video');
-            }
+            teardownProgressPreviewMedia();
         }, 3000);
     }
 
     progressBar.addEventListener('pointermove', handlePointerMove);
-    progressBar.addEventListener('mousemove', handlePointerMove);
     progressBar.addEventListener('touchmove', handleTouchMove, { passive: true });
     progressBar.addEventListener('pointerleave', hidePreview);
     progressBar.addEventListener('mouseleave', hidePreview);
@@ -2135,8 +2238,13 @@ function setupProgressPreview() {
     progressBar.addEventListener('touchcancel', hidePreview);
 
     progressPreviewCleanup = () => {
+        mainVideo.removeEventListener?.('waiting', onMainBuffering);
+        mainVideo.removeEventListener?.('stalled', onMainBuffering);
+        mainVideo.removeEventListener?.('playing', onMainReady);
+        mainVideo.removeEventListener?.('canplay', onMainReady);
+        mainVideo.removeEventListener?.('canplaythrough', onMainReady);
+        mainVideo.removeEventListener?.('seeked', onMainReady);
         progressBar.removeEventListener('pointermove', handlePointerMove);
-        progressBar.removeEventListener('mousemove', handlePointerMove);
         progressBar.removeEventListener('touchmove', handleTouchMove);
         progressBar.removeEventListener('pointerleave', hidePreview);
         progressBar.removeEventListener('mouseleave', hidePreview);
