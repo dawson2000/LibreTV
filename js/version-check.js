@@ -221,6 +221,7 @@ function addVersionInfoToFooter() {
     if (shouldSkipRemoteVersionCheck()) return;
     versionFooterRendered = true;
     checkForUpdates().then(result => {
+        if (isStealthModeEnabled()) return;
         if (!result) {
             // 如果版本检测失败，显示错误信息
             const versionElement = createErrorVersionElement();
@@ -263,6 +264,7 @@ function addVersionInfoToFooter() {
         // 显示版本元素
         displayVersionElement(versionElement);
     }).catch(error => {
+        if (isStealthModeEnabled()) return;
         console.error('版本检测出错:', error);
         // 创建错误版本信息元素并显示
         const errorElement = createErrorVersionElement(`错误信息: ${error.message}`);
@@ -286,6 +288,23 @@ function displayVersionElement(element) {
     }
 }
 
+async function syncStealthStatusFromSession() {
+    if (isStealthModeEnabled()) return true;
+    if (typeof window === 'undefined' || typeof window.checkSession !== 'function') {
+        return false;
+    }
+    const status = await window.checkSession();
+    if (status && status.error) {
+        return null;
+    }
+    if (status && status.stealth === true) {
+        window.__ENV__ = window.__ENV__ || {};
+        window.__ENV__.STEALTH_MODE = true;
+        return true;
+    }
+    return false;
+}
+
 // 页面加载完成后，等待鉴权完成再请求版本信息（避免未登录或隐身模式下外发 GitHub 请求）
 function initVersionCheck() {
     if (isStealthModeEnabled()) return;
@@ -293,11 +312,16 @@ function initVersionCheck() {
         if (typeof window !== 'undefined' && typeof window.waitForPasswordReady === 'function') {
             await window.waitForPasswordReady();
         }
+        if (isStealthModeEnabled()) return;
         if (shouldSkipRemoteVersionCheck()) {
             const onVerified = () => {
                 document.removeEventListener('passwordVerified', onVerified);
                 document.removeEventListener('authReady', onAuthReady);
-                addVersionInfoToFooter();
+                void (async () => {
+                    const stealthState = await syncStealthStatusFromSession();
+                    if (stealthState !== false || isStealthModeEnabled()) return;
+                    addVersionInfoToFooter();
+                })();
             };
             const onAuthReady = event => {
                 if (event?.detail?.allowed) {

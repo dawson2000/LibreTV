@@ -43,7 +43,9 @@ const YELLOW_TITLE_KEYWORDS = [
 ];
 
 function isYellowContentFilterEnabled() {
-    return localStorage.getItem('yellowFilterEnabled') === 'true';
+    return typeof isYellowFilterEnabled === 'function'
+        ? isYellowFilterEnabled()
+        : localStorage.getItem('yellowFilterEnabled') !== 'false';
 }
 
 function isAdultSourceId(apiId) {
@@ -166,7 +168,7 @@ document.addEventListener('DOMContentLoaded', function () {
     // 设置黄色内容过滤器开关初始状态
     const yellowFilterToggle = document.getElementById('yellowFilterToggle');
     if (yellowFilterToggle) {
-        yellowFilterToggle.checked = localStorage.getItem('yellowFilterEnabled') === 'true';
+        yellowFilterToggle.checked = isYellowContentFilterEnabled();
     }
 
     // 设置广告过滤开关初始状态
@@ -271,8 +273,8 @@ window.setSelectedApiIds = setSelectedApiIds;
 
 // 添加成人API列表
 function addAdultAPI() {
-    // 仅在隐藏设置为false时添加成人API组
-    if (!HIDE_BUILTIN_ADULT_APIS && (localStorage.getItem('yellowFilterEnabled') === 'false')) {
+    // 仅在允许且关闭黄色过滤时添加成人API组
+    if (!HIDE_BUILTIN_ADULT_APIS && !isYellowContentFilterEnabled()) {
         const container = document.getElementById('apiCheckboxes');
 
         // 添加成人API组标题
@@ -658,14 +660,52 @@ function setupEventListeners() {
 
     // 点击外部关闭设置面板（历史面板外部点击由 ui.js 统一处理）
     document.addEventListener('click', function (e) {
-        // 关闭设置面板
         const settingsPanel = document.querySelector('#settingsPanel.show');
-        const settingsButton = document.querySelector('#settingsPanel .close-btn');
-
-        if (settingsPanel && settingsButton &&
-            !settingsPanel.contains(e.target) &&
-            !settingsButton.contains(e.target)) {
+        if (!settingsPanel) return;
+        const settingsButton = document.querySelector('button[onclick="toggleSettings(event)"]');
+        const blocked = typeof window.isPanelOutsideClickBlocked === 'function'
+            ? window.isPanelOutsideClickBlocked(e, settingsPanel, settingsButton)
+            : (() => {
+                const path = typeof e?.composedPath === 'function' ? e.composedPath() : [];
+                if (path.length > 0) {
+                    if (path.includes(settingsPanel) || (settingsButton && path.includes(settingsButton))) {
+                        return true;
+                    }
+                    const topIds = new Set(['modal', 'passwordModal', 'disclaimerModal', 'firstRunGuideModal', 'showImportBoxModal', 'importUrlModal', 'tagManageModal', 'messageBoxModal']);
+                    const isDialog = el => Boolean(
+                        el && typeof el === 'object' && (
+                            (el.id && topIds.has(el.id)) ||
+                            el.classList?.contains?.('first-run-guide') ||
+                            el.getAttribute?.('role') === 'dialog' ||
+                            el.getAttribute?.('aria-modal') === 'true'
+                        )
+                    );
+                    if (path.some(isDialog)) return true;
+                } else if (settingsPanel.contains?.(e?.target) || settingsButton?.contains?.(e?.target)) {
+                    return true;
+                }
+                const topVisible = el => {
+                    if (!el || el.hidden) return false;
+                    if (el.style?.display === 'none') return false;
+                    if (el.style?.display) return true;
+                    return !el.classList?.contains?.('hidden');
+                };
+                for (const id of ['modal', 'passwordModal', 'disclaimerModal', 'firstRunGuideModal', 'showImportBoxModal', 'importUrlModal', 'tagManageModal', 'messageBoxModal']) {
+                    if (topVisible(document.getElementById?.(id))) return true;
+                }
+                const dialogs = document.querySelectorAll?.('[role="dialog"], [aria-modal="true"], .first-run-guide') || [];
+                for (const el of dialogs) {
+                    if (topVisible(el)) return true;
+                }
+                return false;
+            })();
+        if (blocked) return;
+        if (typeof window.closeSettingsPanel === 'function') {
+            window.closeSettingsPanel();
+        } else {
             settingsPanel.classList.remove('show');
+            settingsPanel.setAttribute?.('aria-hidden', 'true');
+            window.closeSettingsPasswordForm?.();
         }
     });
 

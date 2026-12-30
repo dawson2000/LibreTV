@@ -61,7 +61,12 @@ async function checkSession() {
         if (!response.ok) {
             return { error: true, status: response.status };
         }
-        return await response.json();
+        const data = await response.json();
+        if (data && data.stealth === true && typeof window !== 'undefined') {
+            window.__ENV__ = window.__ENV__ || {};
+            window.__ENV__.STEALTH_MODE = true;
+        }
+        return data;
     } catch {
         return { error: true };
     }
@@ -71,6 +76,7 @@ function handleAuthExpired() {
     if (authExpiredHandling) return;
     authExpiredHandling = true;
     try {
+        window.cancelPlayFromHistory?.();
         clearSessionVerified();
         settingsPasswordUnlocked = false;
         closeSettingsPasswordForm();
@@ -237,8 +243,14 @@ async function removeSettingsPassword(currentPassword) {
 
 function lockSettingsPassword() {
     settingsPasswordUnlocked = false;
-    document.getElementById('settingsPanel')?.classList.remove('show');
-    closeSettingsPasswordForm();
+    if (typeof window.closeSettingsPanel === 'function') {
+        window.closeSettingsPanel();
+    } else {
+        const panel = document.getElementById('settingsPanel');
+        panel?.classList?.remove('show');
+        panel?.setAttribute?.('aria-hidden', 'true');
+        closeSettingsPasswordForm();
+    }
     renderSettingsPasswordCard();
 }
 
@@ -410,6 +422,17 @@ async function verifyPassword(password, { emitEvent = true } = {}) {
             body: JSON.stringify({ password })
         });
         if (response.ok) {
+            if (typeof response.json === 'function') {
+                try {
+                    const data = await response.json();
+                    if (data && data.stealth === true && typeof window !== 'undefined') {
+                        window.__ENV__ = window.__ENV__ || {};
+                        window.__ENV__.STEALTH_MODE = true;
+                    }
+                } catch {
+                    // 忽略非 JSON 或空体登录响应
+                }
+            }
             authStatusCheckFailed = false;
             markSessionVerified();
             if (emitEvent) emitAuthReady();
@@ -451,8 +474,22 @@ function isPasswordVerified() {
 
 function clearSensitiveViewsForLogout() {
     window.cancelActiveSearch?.();
-    document.getElementById('settingsPanel')?.classList.remove('show');
-    document.getElementById('historyPanel')?.classList.remove('show');
+    window.cancelPlayFromHistory?.();
+    if (typeof window.closeSettingsPanel === 'function') {
+        window.closeSettingsPanel();
+    } else {
+        const settingsPanel = document.getElementById('settingsPanel');
+        settingsPanel?.classList?.remove('show');
+        settingsPanel?.setAttribute?.('aria-hidden', 'true');
+        closeSettingsPasswordForm();
+    }
+    if (typeof window.closeHistoryPanel === 'function') {
+        window.closeHistoryPanel();
+    } else {
+        const historyPanel = document.getElementById('historyPanel');
+        historyPanel?.classList?.remove('show');
+        historyPanel?.setAttribute?.('aria-hidden', 'true');
+    }
 
     const modal = document.getElementById('modal');
     if (modal) {
@@ -668,6 +705,7 @@ function showPasswordModal() {
             }
         }
 
+        passwordModal.classList?.remove('hidden');
         passwordModal.style.display = 'flex';
 
         if (!isPasswordRequired()) {
@@ -707,6 +745,7 @@ function showSettingsPasswordModal(onSuccess) {
 
     const passwordInput = document.getElementById('passwordInput');
     if (passwordInput) passwordInput.value = '';
+    passwordModal.classList?.remove('hidden');
     passwordModal.style.display = 'flex';
     setTimeout(() => {
         if (passwordInput) passwordInput.focus();
@@ -725,6 +764,7 @@ function hidePasswordModal() {
         if (passwordInput) passwordInput.value = '';
 
         passwordModal.style.display = 'none';
+        passwordModal.classList?.add('hidden');
 
         if (passwordModalMode === 'settings') {
             passwordModalMode = 'site';
@@ -816,6 +856,9 @@ function initPasswordProtection() {
                 authStatusCheckFailed = false;
                 window.__ENV__ = window.__ENV__ || {};
                 window.__ENV__.PASSWORD_PROTECTED = Boolean(status.configured);
+                if (status.stealth === true) {
+                    window.__ENV__.STEALTH_MODE = true;
+                }
 
                 if (!status.configured) {
                     clearSessionVerified();

@@ -1,4 +1,111 @@
 // UI相关函数
+// 侧栏与弹窗通用工具：统一同步 .show 与 aria-hidden，并避免 DOM 重绘或顶层弹窗触发外部误关
+const TOP_DIALOG_IDS = new Set([
+    'modal',
+    'passwordModal',
+    'disclaimerModal',
+    'firstRunGuideModal',
+    'showImportBoxModal',
+    'importUrlModal',
+    'tagManageModal',
+    'messageBoxModal'
+]);
+
+function isDialogElementVisible(el) {
+    if (!el || el.hidden) return false;
+    const inlineDisplay = el.style?.display;
+    if (inlineDisplay === 'none') return false;
+    if (inlineDisplay) return true;
+    return !el.classList?.contains?.('hidden');
+}
+
+function getClickEventPath(e) {
+    if (typeof e?.composedPath === 'function') {
+        const path = e.composedPath();
+        if (Array.isArray(path) && path.length > 0) return path;
+    }
+    const path = [];
+    let node = e?.target || null;
+    while (node) {
+        path.push(node);
+        node = node.parentNode || null;
+    }
+    return path;
+}
+
+function isTopDialogElement(el) {
+    if (!el || typeof el !== 'object') return false;
+    if (el.id && TOP_DIALOG_IDS.has(el.id)) return true;
+    if (el.classList?.contains?.('first-run-guide')) return true;
+    if (typeof el.getAttribute === 'function') {
+        if (el.getAttribute('role') === 'dialog' || el.getAttribute('aria-modal') === 'true') return true;
+    }
+    return false;
+}
+
+function hasVisibleTopDialog() {
+    for (const id of TOP_DIALOG_IDS) {
+        if (isDialogElementVisible(document.getElementById(id))) return true;
+    }
+    const dialogs = document.querySelectorAll?.('[role="dialog"], [aria-modal="true"], .first-run-guide') || [];
+    for (const el of dialogs) {
+        if (isDialogElementVisible(el)) return true;
+    }
+    return false;
+}
+
+function isPanelOutsideClickBlocked(e, panel, triggerButton = null) {
+    const path = getClickEventPath(e);
+    if (path.includes(panel) || (triggerButton && path.includes(triggerButton))) {
+        return true;
+    }
+    if (typeof e?.composedPath !== 'function') {
+        if (panel.contains?.(e?.target) || triggerButton?.contains?.(e?.target)) {
+            return true;
+        }
+    }
+    return path.some(isTopDialogElement) || hasVisibleTopDialog();
+}
+
+function setPanelVisibility(panel, open) {
+    if (!panel) return;
+    panel.classList?.toggle?.('show', Boolean(open));
+    panel.setAttribute?.('aria-hidden', open ? 'false' : 'true');
+}
+
+function closeSettingsPanel() {
+    const panel = document.getElementById('settingsPanel');
+    setPanelVisibility(panel, false);
+    window.closeSettingsPasswordForm?.();
+}
+
+function closeHistoryPanel() {
+    const panel = document.getElementById('historyPanel');
+    setPanelVisibility(panel, false);
+}
+
+function openSettingsPanel() {
+    const panel = document.getElementById('settingsPanel');
+    if (!panel) return;
+    setPanelVisibility(panel, true);
+    window.renderSettingsPasswordCard?.();
+    closeHistoryPanel();
+}
+
+function openHistoryPanel() {
+    const panel = document.getElementById('historyPanel');
+    if (!panel) return;
+    setPanelVisibility(panel, true);
+    loadViewingHistory();
+    closeSettingsPanel();
+}
+
+window.openSettingsPanel = openSettingsPanel;
+window.closeSettingsPanel = closeSettingsPanel;
+window.openHistoryPanel = openHistoryPanel;
+window.closeHistoryPanel = closeHistoryPanel;
+window.isPanelOutsideClickBlocked = isPanelOutsideClickBlocked;
+
 function toggleSettings(e) {
     // 强化的密码保护校验 - 防止绕过
     try {
@@ -22,31 +129,18 @@ function toggleSettings(e) {
     const panel = document.getElementById('settingsPanel');
     if (!panel) return;
     if (panel.classList.contains('show')) {
-        panel.classList.remove('show');
-        window.closeSettingsPasswordForm?.();
+        closeSettingsPanel();
         return;
     }
 
     if (window.hasSettingsPassword?.() && !window.isSettingsPasswordVerified?.()) {
         window.showSettingsPasswordModal?.(() => {
-            panel.classList.add('show');
-            window.renderSettingsPasswordCard?.();
-            const historyPanel = document.getElementById('historyPanel');
-            if (historyPanel && historyPanel.classList.contains('show')) {
-                historyPanel.classList.remove('show');
-            }
+            openSettingsPanel();
         });
         return;
     }
 
-    panel.classList.add('show');
-    window.renderSettingsPasswordCard?.();
-
-    // 如果历史记录面板是打开的，则关闭它
-    const historyPanel = document.getElementById('historyPanel');
-    if (historyPanel && historyPanel.classList.contains('show')) {
-        historyPanel.classList.remove('show');
-    }
+    openSettingsPanel();
 }
 
 // 改进的Toast显示函数 - 支持队列显示多个Toast
@@ -361,19 +455,11 @@ function toggleHistory(e) {
     if (e) e.stopPropagation();
 
     const panel = document.getElementById('historyPanel');
-    if (panel) {
-        panel.classList.toggle('show');
-
-        // 如果打开了历史记录面板，则加载历史数据
-        if (panel.classList.contains('show')) {
-            loadViewingHistory();
-        }
-
-        // 如果设置面板是打开的，则关闭它
-        const settingsPanel = document.getElementById('settingsPanel');
-        if (settingsPanel && settingsPanel.classList.contains('show')) {
-            settingsPanel.classList.remove('show');
-        }
+    if (!panel) return;
+    if (panel.classList.contains('show')) {
+        closeHistoryPanel();
+    } else {
+        openHistoryPanel();
     }
 }
 
@@ -661,6 +747,18 @@ function getSafeHistoryUrl(rawUrl) {
     }
 }
 
+let playFromHistorySeq = 0;
+let playFromHistoryController = null;
+let activePlayFromHistoryKey = '';
+
+function cancelPlayFromHistory() {
+    playFromHistorySeq += 1;
+    playFromHistoryController?.abort?.();
+    playFromHistoryController = null;
+    activePlayFromHistoryKey = '';
+}
+window.cancelPlayFromHistory = cancelPlayFromHistory;
+
 // 从历史记录播放
 async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
     // console.log('[playFromHistory in ui.js] Called with:', { url, title, episodeIndex, playbackPosition }); // Log 1
@@ -669,6 +767,15 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
         showToast('历史记录链接无效，无法播放', 'error');
         return;
     }
+    const requestKey = `${safeHistoryUrl}#${Number(episodeIndex) || 0}`;
+    if (playFromHistoryController && activePlayFromHistoryKey === requestKey) {
+        return;
+    }
+    playFromHistoryController?.abort?.();
+    const seq = ++playFromHistorySeq;
+    const controller = new AbortController();
+    playFromHistoryController = controller;
+    activePlayFromHistoryKey = requestKey;
     try {
         let episodesList = [];
         let historyItem = null; // To store the full history item
@@ -679,14 +786,9 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
         if (historyRaw) {
             const history = JSON.parse(historyRaw);
             historyItem = history.find(item => item.url === url || item.url === safeHistoryUrl);
-            // console.log('[playFromHistory in ui.js] Found historyItem:', historyItem ? JSON.parse(JSON.stringify(historyItem)) : null); // Log 2 (stringify/parse for deep copy)
-            if (historyItem) {
-                // console.log('[playFromHistory in ui.js] historyItem.vod_id:', historyItem.vod_id, 'historyItem.sourceName:', historyItem.sourceName); // Log 3
-            }
 
             if (historyItem && historyItem.episodes && Array.isArray(historyItem.episodes)) {
                 episodesList = historyItem.episodes; // Default to stored episodes
-                // console.log(`从历史记录找到视频 "${title}" 的集数数据 (默认):`, episodesList.length);
             }
         }
 
@@ -695,7 +797,7 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
             // Show loading toast to indicate syncing
             showToast('正在同步最新剧集列表...', 'info');
 
-            // console.log(`[playFromHistory in ui.js] Attempting to fetch details for vod_id: ${historyItem.vod_id}, sourceName: ${historyItem.sourceName}`); // Log 4
+            let timeoutId = null;
             try {
                 // Construct the API URL for detail fetching (include customApi/customDetail for custom_* sources)
                 const timestamp = new Date().getTime();
@@ -724,22 +826,22 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
                 }
                 const apiUrl = `/api/detail?id=${encodeURIComponent(historyItem.vod_id)}${detailParams}&_t=${timestamp}`;
 
-                // Add timeout to the fetch request
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 10000); // 10 second timeout
+                timeoutId = setTimeout(() => controller.abort(), 10000); // 10 second timeout
 
                 const response = await fetch(apiUrl, {
                     signal: controller.signal
                 });
-                clearTimeout(timeoutId);
+                if (seq !== playFromHistorySeq) return;
 
                 if (response.status === 401) {
                     window.handleAuthExpired?.();
+                    return;
                 }
                 if (!response.ok) {
                     throw new Error(`API request failed with status ${response.status}`);
                 }
                 const videoDetails = await response.json();
+                if (seq !== playFromHistorySeq) return;
 
                 if (videoDetails && videoDetails.episodes && videoDetails.episodes.length > 0) {
                     const oldEpisodeCount = episodesList.length;
@@ -756,36 +858,49 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
                         showToast(`已同步最新剧集列表 (${newEpisodeCount}集)`, 'success');
                     }
 
-                    // console.log(`成功获取 "${title}" 最新剧集列表:`, episodesList.length, "集");
-                    // Update the history item in localStorage with the fresh episodes
+                    // 重新读取最新历史记录再局部合并，避免旧快照覆盖/复活并发变更
                     if (historyItem) {
-                        historyItem.episodeNames = videoDetails.episodeNames || [];
-                        historyItem.episodes = [...episodesList]; // Deep copy
-                        historyItem.lastSyncTime = Date.now(); // Add sync timestamp
-                        const history = JSON.parse(historyRaw); // Re-parse to ensure we have the latest version
-                        const idx = history.findIndex(item => item.url === url || item.url === safeHistoryUrl);
-                        if (idx !== -1) {
-                            history[idx] = { ...history[idx], ...historyItem }; // Merge, ensuring other properties are kept
-                            localStorage.setItem('viewingHistory', JSON.stringify(history));
-                            // console.log("观看历史中的剧集列表已更新。");
+                        const freshEpisodeNames = videoDetails.episodeNames || [];
+                        const freshEpisodes = [...episodesList];
+                        const syncTime = Date.now();
+                        historyItem = {
+                            ...historyItem,
+                            episodeNames: freshEpisodeNames,
+                            episodes: freshEpisodes,
+                            lastSyncTime: syncTime
+                        };
+                        const latestRaw = localStorage.getItem('viewingHistory');
+                        const latestHistory = latestRaw ? JSON.parse(latestRaw) : [];
+                        if (Array.isArray(latestHistory)) {
+                            const idx = latestHistory.findIndex(item => item.url === url || item.url === safeHistoryUrl);
+                            if (idx !== -1) {
+                                latestHistory[idx] = {
+                                    ...latestHistory[idx],
+                                    episodeNames: freshEpisodeNames,
+                                    episodes: freshEpisodes,
+                                    lastSyncTime: syncTime
+                                };
+                                localStorage.setItem('viewingHistory', JSON.stringify(latestHistory));
+                            }
                         }
                     }
                 } else {
-                    // console.log(`未能获取 "${title}" 的最新剧集列表，或列表为空。将使用已存储的剧集。`);
                     showToast('未获取到最新剧集信息，使用缓存数据', 'warning');
                 }
             } catch (fetchError) {
-                // console.error(`获取 "${title}" 最新剧集列表失败:`, fetchError, "将使用已存储的剧集。");
+                if (seq !== playFromHistorySeq) return;
                 if (fetchError.name === 'AbortError') {
                     showToast('同步剧集列表超时，使用缓存数据', 'warning');
                 } else {
                     showToast('同步剧集列表失败，使用缓存数据', 'warning');
                 }
+            } finally {
+                if (timeoutId !== null) clearTimeout(timeoutId);
             }
         } else if (historyItem) {
-            // console.log(`历史记录项 "${title}" 缺少 vod_id 或 sourceName，无法刷新剧集列表。将使用已存储的剧集。`);
             showToast('无法同步剧集列表，使用缓存数据', 'info');
         }
+        if (seq !== playFromHistorySeq) return;
 
 
         // 如果在历史记录中没找到，尝试使用上一个会话的集数数据
@@ -858,13 +973,20 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
         if (!safeDestination) {
             throw new Error('目标播放链接无效');
         }
+        if (seq !== playFromHistorySeq) return;
         localStorage.setItem('currentEpisodeNames', JSON.stringify(historyItem?.episodeNames || []));
         window.EpisodeContext?.write({source:sourceNameForUrl, id:idForUrl, episodes:episodesList, episodeNames:historyItem?.episodeNames || []});
         window.location.assign(safeDestination);
     } catch (e) {
+        if (seq !== playFromHistorySeq) return;
         // console.error('从历史记录播放失败:', e);
         const simpleUrl = `player.html?url=${encodeURIComponent(safeHistoryUrl)}&title=${encodeURIComponent(title)}&index=${episodeIndex}`;
         showVideoPlayer(simpleUrl);
+    } finally {
+        if (playFromHistoryController === controller) {
+            playFromHistoryController = null;
+            activePlayFromHistoryKey = '';
+        }
     }
 }
 
@@ -973,12 +1095,9 @@ document.addEventListener('DOMContentLoaded', function() {
         const historyPanel = document.getElementById('historyPanel');
         const historyButton = document.querySelector('button[onclick="toggleHistory(event)"]');
 
-        if (historyPanel && historyButton &&
-            !historyPanel.contains(e.target) &&
-            !historyButton.contains(e.target) &&
-            historyPanel.classList.contains('show')) {
-            historyPanel.classList.remove('show');
-        }
+        if (!historyPanel || !historyPanel.classList.contains('show')) return;
+        if (isPanelOutsideClickBlocked(e, historyPanel, historyButton)) return;
+        closeHistoryPanel();
     });
 });
 
