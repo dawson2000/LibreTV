@@ -88,6 +88,19 @@ function isHtmlPagePath(pathname, decodedPath) {
   return ALLOWED_HTML_PATHS.has(pathname) || isSearchRoute(pathname, decodedPath);
 }
 
+function isAllowedApiPath(pathname, decodedPath) {
+  if (hasUnsafePathSequence(pathname, decodedPath)) {
+    return false;
+  }
+  const matches = value => (
+    value === '/api/auth' ||
+    value.startsWith('/api/auth/') ||
+    value === '/api/v1' ||
+    value.startsWith('/api/v1/')
+  );
+  return matches(pathname) && matches(decodedPath);
+}
+
 function isAllowedRuntimePath(pathname, decodedPath) {
   if (hasUnsafePathSequence(pathname, decodedPath)) {
     return false;
@@ -127,7 +140,7 @@ export async function onRequest(context) {
       } catch {
         return notFoundResponse(request);
       }
-      if (hasUnsafePathSequence(pathname, apiDecoded)) {
+      if (!isAllowedApiPath(pathname, apiDecoded)) {
         return notFoundResponse(request);
       }
       return next();

@@ -52,6 +52,20 @@ function sameOriginUrl(value) {
     }
 }
 
+function safeReturnPageUrl(value) {
+    const safe = sameOriginUrl(value);
+    if (!safe) return '';
+    try {
+        const pathname = new URL(safe).pathname;
+        if (/\/(?:player|watch)(?:\.html)?\/?$/i.test(pathname)) {
+            return '';
+        }
+    } catch (e) {
+        return '';
+    }
+    return safe;
+}
+
 // 改进返回功能
 function goBack(event) {
     // 防止默认链接行为
@@ -69,7 +83,7 @@ function goBack(event) {
     }
     
     // 2. 检查localStorage中保存的lastPageUrl
-    const lastPageUrl = sameOriginUrl(localStorage.getItem('lastPageUrl'));
+    const lastPageUrl = safeReturnPageUrl(localStorage.getItem('lastPageUrl'));
     if (lastPageUrl && lastPageUrl !== window.location.href) {
         window.location.href = lastPageUrl;
         return;
@@ -109,9 +123,10 @@ function goBack(event) {
 
 // 页面加载时保存当前URL到localStorage，作为返回目标
 window.addEventListener('load', function () {
-    // 保存前一页面URL
-    if (document.referrer && document.referrer !== window.location.href) {
-        localStorage.setItem('lastPageUrl', document.referrer);
+    // 保存前一页面URL（仅保留同源且非播放器页面，防止换源后「上一页」跳回失效源）
+    const safeReferrer = safeReturnPageUrl(document.referrer);
+    if (safeReferrer && safeReferrer !== window.location.href) {
+        localStorage.setItem('lastPageUrl', safeReferrer);
     }
 
     // 提取当前URL中的重要参数，以便在需要时能够恢复当前页面
@@ -258,6 +273,30 @@ function clearPlaybackTimers() {
     }
 }
 
+function armLoadingHintTimer() {
+    if (loadingHintTimer) {
+        clearTimeout(loadingHintTimer);
+        loadingHintTimer = null;
+    }
+    // 10秒后如果仍在加载，但不立即显示错误
+    loadingHintTimer = setTimeout(function () {
+        loadingHintTimer = null;
+        // 如果视频已经播放开始，则不显示错误
+        if (art && art.video && art.video.currentTime > 0) {
+            return;
+        }
+
+        const loadingElement = document.getElementById('player-loading');
+        if (loadingElement && loadingElement.style.display !== 'none') {
+            loadingElement.innerHTML = `
+                <div class="loading-spinner"></div>
+                <div>视频加载时间较长，请耐心等待...</div>
+                <div style="font-size: 12px; color: #aaa; margin-top: 10px;">如长时间无响应，请尝试其他视频源</div>
+            `;
+        }
+    }, 10000);
+}
+
 let hlsNetworkRetryTimer = null; // HLS 启动阶段网络错误指数退避重试计时器
 
 function destroyCurrentHls() {
@@ -284,16 +323,38 @@ function isDirectPlayableVideoUrl(url) {
     return window.SourceUtils.isPlayableMediaUrl(url);
 }
 
+function isSameOriginAuthUrl(rawUrl) {
+    const value = String(rawUrl || '').trim();
+    if (!value) return false;
+    const origin = (typeof location !== 'undefined' && location?.origin && location.origin !== 'null')
+        ? location.origin
+        : (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+            ? window.location.origin
+            : '');
+    if (!origin) return false;
+    try {
+        const parsed = new URL(value, origin);
+        if (parsed.origin !== origin || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+            return false;
+        }
+        return parsed.pathname.startsWith('/proxy/') || parsed.pathname === '/proxy'
+            || parsed.pathname.startsWith('/api/') || parsed.pathname === '/api';
+    } catch {
+        return false;
+    }
+}
+
 async function resolvePlayableEpisodeFromDetail(videoId, sourceCode, episodeIndex) {
     const apiParams = getDetailApiParamsForSource(sourceCode);
     if (!videoId || !apiParams) return null;
 
-    const response = await fetch(`/api/detail?id=${encodeURIComponent(videoId)}${apiParams}&_t=${Date.now()}`, {
+    const requestUrl = `/api/detail?id=${encodeURIComponent(videoId)}${apiParams}&_t=${Date.now()}`;
+    const response = await fetch(requestUrl, {
         method: 'GET',
         cache: 'no-cache'
     });
     if (response.status === 401) {
-        window.handleAuthExpired?.();
+        if (isSameOriginAuthUrl(response.url || requestUrl)) window.handleAuthExpired?.();
         return null;
     }
     if (!response.ok) return null;
@@ -1522,6 +1583,14 @@ function clearDanmaku() {
     return danmakuPlugin?.load();
 }
 
+function resetDanmakuState() {
+    danmakuState.controller?.abort();
+    danmakuState.generation++;
+    Object.assign(danmakuState, { key: '', controller: null, result: null, status: '', breaks: [], timing: '', shownAt: 0, lastLazyCheck: 0 });
+    clearDanmaku();
+    danmakuPlugin?.hide?.();
+}
+
 async function showDanmaku({ reset = false } = {}) {
     const plugin = danmakuPlugin;
     if (!plugin) return;
@@ -1607,7 +1676,7 @@ function loadDanmakuForCurrentEpisode() {
         signal: controller.signal,
         // Show what has arrived (around the playback position first) at most every 2 seconds.
         onPartial: partial => {
-            if (controller.signal.aborted || danmakuState.key !== key) return;
+            if (controller.signal.aborted || danmakuState.controller !== controller || danmakuState.key !== key) return;
             const now = performance.now();
             if (danmakuState.result && now - (danmakuState.shownAt || 0) < 2000) return;
             danmakuState.shownAt = now;
@@ -1616,7 +1685,7 @@ function loadDanmakuForCurrentEpisode() {
             showDanmaku();
         }
     }).catch(() => null).then(result => {
-        if (controller.signal.aborted || danmakuState.key !== key) return;
+        if (controller.signal.aborted || danmakuState.controller !== controller || danmakuState.key !== key) return;
         danmakuState.result = result;
         danmakuState.status = result ? `${result.siteName} ${result.raw.length.toLocaleString()} 条` : DANMAKU_NOT_FOUND;
         showDanmaku();
@@ -2180,11 +2249,12 @@ async function initializePageContent() {
                 const params = getDetailApiParamsForSource(sourceCode);
                 const detailGuard = window.SourceSpeed.linkSignals(null, 6500);
                 try {
-                    const response = await fetch(`/api/detail?id=${encodeURIComponent(videoId)}${params}`, { signal: detailGuard.signal });
+                    const detailUrl = `/api/detail?id=${encodeURIComponent(videoId)}${params}`;
+                    const response = await fetch(detailUrl, { signal: detailGuard.signal });
                     if (response.status === 401) {
                         const loadingEl = document.getElementById('player-loading');
                         if (loadingEl) loadingEl.style.display = 'none';
-                        window.handleAuthExpired?.();
+                        if (isSameOriginAuthUrl(response.url || detailUrl)) window.handleAuthExpired?.();
                         pageInitialized = false;
                         return;
                     }
@@ -2568,7 +2638,11 @@ function initPlayer(videoUrl) {
                 let errorDisplayed = false;
                 // 跟踪是否有错误发生
                 let errorCount = 0;
-                const recovery = window.PlayerEnhancements.createPlaybackRecovery();
+                const createRecovery = options => (typeof window.PlayerEnhancements?.createPlaybackRecovery === 'function'
+                    ? window.PlayerEnhancements.createPlaybackRecovery(options)
+                    : { next: () => ({ action: 'giveUp' }), progress() {}, reset() {} });
+                const recovery = createRecovery();
+                const startupRecovery = createRecovery({ maxNetworkRetries: 2, maxMediaRecoveries: 3 });
                 playbackRecovery = recovery;
                 playbackNotice?.hide();
                 // 跟踪视频是否开始播放
@@ -2611,10 +2685,13 @@ function initPlayer(videoUrl) {
 
                 hls.on(Hls.Events.ERROR, function (event, data) {
                     if (data?.response?.code === 401) {
-                        const loadingEl = document.getElementById('player-loading');
-                        if (loadingEl) loadingEl.style.display = 'none';
-                        window.handleAuthExpired?.();
-                        return;
+                        const failedUrl = data?.context?.url || data?.networkDetails?.responseURL || data?.frag?.url || url;
+                        if (isSameOriginAuthUrl(failedUrl)) {
+                            const loadingEl = document.getElementById('player-loading');
+                            if (loadingEl) loadingEl.style.display = 'none';
+                            window.handleAuthExpired?.();
+                            return;
+                        }
                     }
 
                     // 开播后的致命错误：hls.js 已停止加载，必须主动恢复，否则会一直转圈
@@ -2623,8 +2700,8 @@ function initPlayer(videoUrl) {
                         return;
                     }
 
-                    // 处理bufferAppendError
-                    if (data.details === 'bufferAppendError') {
+                    // 处理非致命 bufferAppendError
+                    if (!data.fatal && data.details === 'bufferAppendError') {
                         bufferAppendErrorCount++;
                         // 如果视频已经开始播放，则忽略这个错误
                         if (playbackStarted) {
@@ -2642,40 +2719,36 @@ function initPlayer(videoUrl) {
                         errorCount++;
                         const classifiedError = classifyPlaybackError(data, { url });
                         const statusCode = data?.response?.code;
-                        // 尝试恢复错误
-                        switch (data.type) {
-                            case Hls.ErrorTypes.NETWORK_ERROR:
-                                if (statusCode === 403 || statusCode === 404 || (errorCount > 3 && !errorDisplayed)) {
-                                    if (!errorDisplayed) {
-                                        errorDisplayed = true;
-                                        showError(classifiedError);
-                                    }
-                                } else if (!errorDisplayed) {
-                                    const delay = Math.min(8000, 1000 * 2 ** Math.max(0, errorCount - 1));
-                                    clearTimeout(hlsNetworkRetryTimer);
-                                    hlsNetworkRetryTimer = setTimeout(() => {
-                                        hlsNetworkRetryTimer = null;
-                                        if (currentHls === hls && !playbackStarted && !errorDisplayed) {
-                                            hls.startLoad();
-                                        }
-                                    }, delay);
+                        if (errorDisplayed) return;
+                        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && (statusCode === 401 || statusCode === 403 || statusCode === 404)) {
+                            errorDisplayed = true;
+                            showError(classifiedError);
+                            return;
+                        }
+                        const recoveryType = data.type === Hls.ErrorTypes.NETWORK_ERROR
+                            ? 'networkError'
+                            : data.type === Hls.ErrorTypes.MEDIA_ERROR
+                                ? 'mediaError'
+                                : data.type;
+                        const step = typeof startupRecovery?.next === 'function'
+                            ? startupRecovery.next(recoveryType)
+                            : { action: 'giveUp' };
+                        if (step.action === 'startLoad') {
+                            clearTimeout(hlsNetworkRetryTimer);
+                            hlsNetworkRetryTimer = setTimeout(() => {
+                                hlsNetworkRetryTimer = null;
+                                if (currentHls === hls && !playbackStarted && !errorDisplayed) {
+                                    hls.startLoad();
                                 }
-                                break;
-                            case Hls.ErrorTypes.MEDIA_ERROR:
-                                if (errorCount > 3 && !errorDisplayed) {
-                                    errorDisplayed = true;
-                                    showError(classifiedError);
-                                } else {
-                                    hls.recoverMediaError();
-                                }
-                                break;
-                            default:
-                                // 仅在多次恢复尝试后显示错误
-                                if (errorCount > 3 && !errorDisplayed) {
-                                    errorDisplayed = true;
-                                    showError(classifiedError);
-                                }
-                                break;
+                            }, step.delay);
+                        } else if (step.action === 'recoverMedia') {
+                            hls.recoverMediaError();
+                        } else if (step.action === 'swapAudioCodec') {
+                            hls.swapAudioCodec();
+                            hls.recoverMediaError();
+                        } else {
+                            errorDisplayed = true;
+                            showError(classifiedError);
                         }
                     }
                 });
@@ -2903,23 +2976,7 @@ function initPlayer(videoUrl) {
         }
     });
 
-    // 10秒后如果仍在加载，但不立即显示错误
-    loadingHintTimer = setTimeout(function () {
-        loadingHintTimer = null;
-        // 如果视频已经播放开始，则不显示错误
-        if (art && art.video && art.video.currentTime > 0) {
-            return;
-        }
-
-        const loadingElement = document.getElementById('player-loading');
-        if (loadingElement && loadingElement.style.display !== 'none') {
-            loadingElement.innerHTML = `
-                <div class="loading-spinner"></div>
-                <div>视频加载时间较长，请耐心等待...</div>
-                <div style="font-size: 12px; color: #aaa; margin-top: 10px;">如长时间无响应，请尝试其他视频源</div>
-            `;
-        }
-    }, 10000);
+    armLoadingHintTimer();
 }
 
 // 自定义M3U8 Loader用于过滤广告（不直接修改调用方 callbacks 对象）
@@ -3238,6 +3295,8 @@ function playEpisode(index) {
     }
     autoplayMutedNoticeShown = false;
     nextEpisodeCard?.reset();
+    playbackNotice?.hide();
+    resetDanmakuState();
     resetEpisodePlaybackState();
     clearPlaybackTimers();
     destroyProgressPreview();
@@ -3259,6 +3318,7 @@ function playEpisode(index) {
             art.type = nextType;
         }
         art.switch = url;
+        armLoadingHintTimer();
         tryStartPlayback();
     }
     // 正在投屏时，电视跟着播放新的一集
@@ -3950,14 +4010,15 @@ async function testVideoSourceSpeed(sourceKey, vodId, signal) {
         const detailGuard = window.SourceSpeed.linkSignals(signal, 8000);
         let data;
         try {
-            const response = await fetch(`/api/detail?id=${encodeURIComponent(vodId)}${apiParams}${cacheBuster}`, {
+            const detailUrl = `/api/detail?id=${encodeURIComponent(vodId)}${apiParams}${cacheBuster}`;
+            const response = await fetch(detailUrl, {
                 method: 'GET',
                 cache: 'no-cache',
                 signal: detailGuard.signal
             });
 
             if (response.status === 401) {
-                window.handleAuthExpired?.();
+                if (isSameOriginAuthUrl(response.url || detailUrl)) window.handleAuthExpired?.();
                 return { kbps: -1, error: '需要登录验证' };
             }
             if (!response.ok) {
@@ -4115,9 +4176,10 @@ async function switchToResource(sourceKey, vodId) {
         // Add a timestamp to prevent caching
         const timestamp = new Date().getTime();
         const cacheBuster = `&_t=${timestamp}`;
-        const response = await fetch(`/api/detail?id=${encodeURIComponent(vodId)}${apiParams}${cacheBuster}`);
+        const detailUrl = `/api/detail?id=${encodeURIComponent(vodId)}${apiParams}${cacheBuster}`;
+        const response = await fetch(detailUrl);
         if (response.status === 401) {
-            window.handleAuthExpired?.();
+            if (isSameOriginAuthUrl(response.url || detailUrl)) window.handleAuthExpired?.();
             hideLoading();
             return;
         }
@@ -4165,6 +4227,15 @@ async function switchToResource(sourceKey, vodId) {
         searchParams.set('title', currentVideoTitle);
         const currentParams = new URLSearchParams(location.search);
         for (const key of ['year', 'kind']) if (currentParams.get(key)) searchParams.set(key, currentParams.get(key));
+        let inheritedReturnUrl = safeReturnPageUrl(currentParams.get('returnUrl'));
+        if (!inheritedReturnUrl) {
+            try {
+                inheritedReturnUrl = safeReturnPageUrl(localStorage.getItem('lastPageUrl'));
+            } catch (e) {
+                inheritedReturnUrl = '';
+            }
+        }
+        if (inheritedReturnUrl) searchParams.set('returnUrl', inheritedReturnUrl);
         searchParams.set('episodeName', data.episodeNames?.[targetIndex] || '');
         if (!sameEpisode && currentParams.get('kind') !== 'movie') searchParams.delete('position');
         destination.search = searchParams.toString();

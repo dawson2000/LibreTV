@@ -58,6 +58,17 @@
         );
     }
 
+    function isYellowFilterOn() {
+        if (typeof window.isYellowFilterEnabled === 'function') {
+            return window.isYellowFilterEnabled();
+        }
+        try {
+            return localStorage.getItem('yellowFilterEnabled') !== 'false';
+        } catch {
+            return true;
+        }
+    }
+
     function dayOf(time) {
         const date = new Date(time);
         return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
@@ -464,7 +475,7 @@
     }
 
     function autopilotTargets() {
-        const filtered = localStorage.getItem('yellowFilterEnabled') === 'true';
+        const filtered = isYellowFilterOn();
         const selected = currentSelected();
         const builtIn = Object.keys(sites()).filter(id => !sites()[id].adult || (!filtered && selected.includes(id)));
         const custom = selected.filter(id => id.startsWith('custom_'));
@@ -666,11 +677,16 @@
             if (picked.length < MIN_PLAYABLE) take(searchable.filter(filter), limit, families, picked);
             return picked;
         };
-        const normal = pickGroup(false, pick);
+        const probedNormal = known.some(id => !siteMap[id].adult);
+        const probedAdult = known.some(id => Boolean(siteMap[id].adult));
+        const normal = probedNormal ? pickGroup(false, pick) : selected.filter(id => siteMap[id] && !siteMap[id].adult);
         const hadAdult = selected.some(id => siteMap[id]?.adult);
-        const adult = hadAdult ? pickGroup(true, adultPick) : [];
+        const adult = hadAdult
+            ? (probedAdult ? pickGroup(true, adultPick) : selected.filter(id => siteMap[id]?.adult))
+            : [];
         const custom = selected.filter(id => id.startsWith('custom_'));
-        if (!normal.length) return { selected: [...selected], added: [], removed: [], changed: false };
+        if (probedNormal && !normal.length) return { selected: [...selected], added: [], removed: [], changed: false };
+        if (!probedNormal && !probedAdult) return { selected: [...selected], added: [], removed: [], changed: false };
         const next = [...normal, ...adult, ...custom];
         const added = next.filter(id => !selected.includes(id));
         const removed = selected.filter(id => !next.includes(id));
@@ -783,11 +799,13 @@
     }
 
     function benchmarkTargetIds() {
-        const adultAllowed = localStorage.getItem('yellowFilterEnabled') === 'false';
+        const adultAllowed = !isYellowFilterOn();
         return Object.keys(sites()).filter(id => !sites()[id].adult || adultAllowed);
     }
 
     let benchmarkRunning = null;
+    let benchmarkRunningMode = null;
+    let benchmarkAbortController = null;
     let benchmarkProgress = null;
     let benchmarkButtonAttached = false;
     const benchmarkProgressListeners = new Set();
@@ -802,7 +820,7 @@
     async function benchmark({ ids = benchmarkTargetIds(), onProgress, signal, light = savingData() } = {}) {
         const results = {};
         let done = 0;
-        onProgress?.({ done: 0, total: ids.length });
+        if (!signal?.aborted) onProgress?.({ done: 0, total: ids.length });
         await utils().mapWithConcurrency(ids, BENCHMARK_SEARCH_CONCURRENCY, async id => {
             if (signal?.aborted) return;
             try {
@@ -810,6 +828,7 @@
             } catch {
                 return;
             }
+            if (signal?.aborted) return;
             done++;
             onProgress?.({ done, total: ids.length, id, result: results[id] });
         });
@@ -827,27 +846,39 @@
             benchmarkProgressListeners.add(onProgress);
         }
         try {
-            if (benchmarkRunning) {
+            while (benchmarkRunning) {
+                if (mode === 'manual' && benchmarkRunningMode === 'weekly') {
+                    const prevRun = benchmarkRunning;
+                    benchmarkAbortController?.abort();
+                    try { await prevRun; } catch { /* ignore */ }
+                    continue;
+                }
                 if (benchmarkProgress) {
                     try { onProgress?.(benchmarkProgress); } catch { /* ignore */ }
                 }
                 return await benchmarkRunning;
             }
             if (isAuthBlocked()) {
-                return { selected: currentSelected(), added: [], removed: [], changed: false, results: {}, light: savingData() };
+                return { selected: currentSelected(), added: [], removed: [], changed: false, mode, results: {}, light: savingData() };
             }
             if (mode === 'manual' && autopilotController) {
                 autopilotController.abort();
             }
-            benchmarkRunning = withSharedProbeLock('benchmark', async () => {
-                if (isAuthBlocked()) {
-                    return { selected: currentSelected(), added: [], removed: [], changed: false, results: {}, light: savingData() };
+            const controller = new AbortController();
+            benchmarkRunningMode = mode;
+            benchmarkAbortController = controller;
+            const runPromise = withSharedProbeLock('benchmark', async () => {
+                if (isAuthBlocked() || controller.signal.aborted) {
+                    return { selected: currentSelected(), added: [], removed: [], changed: false, swaps: [], aborted: controller.signal.aborted, mode, results: {}, light: savingData() };
                 }
                 const before = currentSelected();
-                const { results, light } = await benchmark({ onProgress: emitBenchmarkProgress });
+                const { results, light } = await benchmark({ signal: controller.signal, onProgress: emitBenchmarkProgress });
+                if (controller.signal.aborted) {
+                    return { selected: [...before], added: [], removed: [], changed: false, swaps: [], aborted: true, mode, results, light };
+                }
                 const siteMap = sites();
                 if (isOutageResults(results, siteMap)) {
-                    const outageOutcome = { selected: [...before], added: [], removed: [], changed: false, swaps: [], outage: true };
+                    const outageOutcome = { selected: [...before], added: [], removed: [], changed: false, swaps: [], outage: true, mode };
                     renderBenchmarkNotice(outageOutcome, mode);
                     return { ...outageOutcome, results, light };
                 }
@@ -856,9 +887,9 @@
                 if (mode === 'weekly') {
                     const kept = readJson(AUTOPILOT_STATE_KEY, {})?.kept || {};
                     const { selected, swaps } = weeklySwaps({ results, siteMap, selected: before, kept });
-                    outcome = { selected, added: swaps.map(s => s.to), removed: swaps.map(s => s.from), changed: swaps.length > 0, swaps };
+                    outcome = { selected, added: swaps.map(s => s.to), removed: swaps.map(s => s.from), changed: swaps.length > 0, swaps, mode };
                 } else {
-                    outcome = choose({ results, siteMap, selected: before });
+                    outcome = { ...choose({ results, siteMap, selected: before }), mode };
                 }
                 store.undo = outcome.changed
                     ? { selected: before, at: Date.now(), added: outcome.added, removed: outcome.removed }
@@ -868,11 +899,16 @@
                 renderBenchmarkNotice(outcome, mode);
                 return { ...outcome, results, light };
             });
+            benchmarkRunning = runPromise;
             try {
-                return await benchmarkRunning;
+                return await runPromise;
             } finally {
-                benchmarkRunning = null;
-                benchmarkProgress = null;
+                if (benchmarkRunning === runPromise) {
+                    benchmarkRunning = null;
+                    benchmarkRunningMode = null;
+                    benchmarkAbortController = null;
+                    benchmarkProgress = null;
+                }
             }
         } finally {
             if (typeof onProgress === 'function') {

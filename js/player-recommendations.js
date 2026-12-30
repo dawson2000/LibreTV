@@ -259,7 +259,9 @@
         let chosen;
         try { chosen = JSON.parse(localStorage.getItem('selectedAPIs') || 'null'); } catch { chosen = null; }
         const ids = [source, ...(Array.isArray(chosen) ? chosen : window.DEFAULT_SELECTED_APIS || [])];
-        const filtered = localStorage.getItem('yellowFilterEnabled') === 'true';
+        const filtered = typeof window.isYellowFilterEnabled === 'function'
+            ? window.isYellowFilterEnabled()
+            : (() => { try { return localStorage.getItem('yellowFilterEnabled') !== 'false'; } catch { return true; } })();
         return [...new Set(ids.filter(Boolean))].filter(id => {
             const context = window.getApiSearchContext(id);
             const isAdult = window.API_SITES?.[id]?.adult ||

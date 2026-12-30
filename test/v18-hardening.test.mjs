@@ -790,7 +790,7 @@ test('v1.8.0 Cloudflare Functions enforce security headers, concurrent 429, KV c
       return new Response('ok');
     };
 
-    // CACHE_TTL=10 (<60) falls back to 86400; #EXT-X-MEDIA preserved & rewritten against finalUrl; data: URI untouched
+    // CACHE_TTL=10 (<60) falls back to 86400 while M3U8 is capped at <= 60s (>= MIN_CACHE_TTL 60); #EXT-X-MEDIA preserved & rewritten against finalUrl; data: URI untouched
     const m3u8First = await proxyOnRequest({
       request: new Request(`https://tv.example/proxy/${encodeURIComponent('https://172.67.1.2/start.m3u8')}`, { headers: { Cookie: cookie } }),
       env: { PASSWORD: 'pw', SESSION_SECRET: 'cf-sec-1', LIBRETV_PROXY_KV: proxyKv, CACHE_TTL: '10' },
@@ -804,10 +804,10 @@ test('v1.8.0 Cloudflare Functions enforce security headers, concurrent 429, KV c
     assert.ok(body1.includes('/proxy/https%3A%2F%2Fcdn.example%2Fsub%2Fdir%2Fvideo%2Fv.m3u8'));
     assert.ok(body1.includes('URI="data:text/plain;base64,AAAA"'));
 
-    // Inspect KV entry: SHA-256 key, stripped content-encoding & content-length, finalUrl persisted, TTL >= 60
+    // Inspect KV entry: SHA-256 key, stripped content-encoding & content-length, finalUrl persisted, M3U8 TTL == 60 (>= 60 min & <= 60 M3U8 cap)
     assert.equal(kvPuts.length, 1);
     assert.match(kvPuts[0].k, /^proxy_raw:[a-f0-9]{64}$/);
-    assert.equal(kvPuts[0].opts.expirationTtl, 86400);
+    assert.equal(kvPuts[0].opts.expirationTtl, 60);
     const stored = JSON.parse(kvPuts[0].v);
     assert.equal(stored.finalUrl, 'https://cdn.example/sub/dir/master.m3u8');
     const storedHeaders = JSON.parse(stored.headers);

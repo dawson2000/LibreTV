@@ -16,11 +16,15 @@ import {
     HSTS_HEADER,
     PERMISSIONS_POLICY,
     PROXY_CONTENT_SECURITY_POLICY,
+    buildProxyCacheControl,
     getMediaType,
     getTargetReferer,
     isActiveContentMediaType,
+    isLikelyApiUrl,
     isNoStoreContentType,
-    normalizePrivateCacheControl
+    isUpstreamAuthStatus,
+    parseMaxAgeSeconds,
+    resolveKvCacheTtl
 } from '../../server-api/proxy-headers.mjs';
 import { isValidPublicUrl, stripUrlCredentialsAndHash } from '../../server-api/ssrf.mjs';
 
@@ -47,6 +51,7 @@ const PROBE_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_KV_BYTES = 2 * 1024 * 1024;
 const MIN_CACHE_TTL = 60;
+const M3U8_MAX_CACHE_TTL = 60;
 const DEFAULT_CACHE_TTL = 86400;
 const ENCODER = new TextEncoder();
 
@@ -64,10 +69,33 @@ function isWithinKvLimit(text) {
     return typeof text === 'string' && ENCODER.encode(text).byteLength <= MAX_KV_BYTES;
 }
 
-function isUncacheableInKv(upstreamHeaders, contentType) {
-    if (isNoStoreContentType(contentType)) return true;
+function isUncacheableInKv(upstreamHeaders, contentType, finalUrl = '') {
+    if (isNoStoreContentType(contentType) || isLikelyApiUrl(finalUrl)) return true;
     const cacheControl = upstreamHeaders?.get?.('cache-control') || '';
-    return /\b(?:no-store|private)\b/i.test(cacheControl);
+    return resolveKvCacheTtl(cacheControl, { maxTtl: DEFAULT_CACHE_TTL, minTtl: MIN_CACHE_TTL }) < MIN_CACHE_TTL;
+}
+
+function pickStricterCacheControl(first, second) {
+    const a = String(first || '').trim();
+    const b = String(second || '').trim();
+    if (!a) return b;
+    if (!b) return a;
+    if (/\bno-store\b/i.test(a) || /\bno-store\b/i.test(b)) return 'no-store';
+    if (/\bno-cache\b/i.test(a) || /\bno-cache\b/i.test(b)) return 'no-cache';
+    const parts = [];
+    const maxA = parseMaxAgeSeconds(a);
+    const maxB = parseMaxAgeSeconds(b);
+    if (maxA !== null && maxB !== null) {
+        parts.push(`max-age=${Math.min(maxA, maxB)}`);
+    } else if (maxA !== null) {
+        parts.push(`max-age=${maxA}`);
+    } else if (maxB !== null) {
+        parts.push(`max-age=${maxB}`);
+    }
+    if (/\bmust-revalidate\b/i.test(a) || /\bmust-revalidate\b/i.test(b)) {
+        parts.push('must-revalidate');
+    }
+    return parts.length ? parts.join(', ') : a;
 }
 
 function isBlockedTargetUrl(urlStr) {
@@ -211,6 +239,7 @@ export async function onRequest(context) {
     const DEBUG_ENABLED = (env.DEBUG === 'true');
     const rawCacheTtl = parseInt(env.CACHE_TTL || String(DEFAULT_CACHE_TTL), 10);
     const CACHE_TTL = Number.isFinite(rawCacheTtl) && rawCacheTtl >= MIN_CACHE_TTL ? rawCacheTtl : DEFAULT_CACHE_TTL;
+    const M3U8_CACHE_TTL = Math.min(CACHE_TTL, M3U8_MAX_CACHE_TTL);
     const rawMaxRecursion = parseInt(env.MAX_RECURSION || '5', 10);
     const MAX_RECURSION = Number.isFinite(rawMaxRecursion) && rawMaxRecursion >= 0 ? rawMaxRecursion : 5;
     let USER_AGENTS = [
@@ -261,29 +290,44 @@ export async function onRequest(context) {
         }
     }
 
-    function hardenProxyHeaders(headers, status = 200) {
+    function hardenProxyHeaders(headers, status = 200, { finalUrl = '', isM3u8 = false, range = false, probe = false } = {}) {
         const incomingCacheControl = headers.get('cache-control');
         const incomingContentLength = headers.get('content-length');
+        const rawContentType = headers.get('content-type') || '';
         for (const name of DROPPED_PROXY_HEADERS) {
             headers.delete(name);
         }
         if (incomingContentLength !== null) {
             headers.set('content-length', incomingContentLength);
         }
-        if (isActiveContentMediaType(headers.get('content-type') || '')) {
+        if (isActiveContentMediaType(rawContentType)) {
             headers.set('content-type', 'text/plain; charset=utf-8');
         }
-        if (status >= 400 || isNoStoreContentType(headers.get('content-type') || '')) {
-            headers.set('Cache-Control', 'no-store');
-        } else if (incomingCacheControl !== null) {
-            headers.set('Cache-Control', normalizePrivateCacheControl(incomingCacheControl, 'no-store'));
-        }
+        headers.set('Cache-Control', buildProxyCacheControl(incomingCacheControl, {
+            statusCode: status,
+            contentType: rawContentType,
+            finalUrl,
+            probe,
+            range,
+            fallback: isM3u8 ? `private, max-age=${M3U8_CACHE_TTL}` : 'private, no-cache',
+            maxAgeCap: isM3u8 ? M3U8_CACHE_TTL : CACHE_TTL
+        }));
         applyProxySecurityHeaders(headers, request);
         return headers;
     }
 
-    function createResponse(body, status = 200, headers = {}) {
-        const responseHeaders = hardenProxyHeaders(new Headers(headers), status);
+    function createResponse(body, status = 200, headers = {}, options = {}) {
+        if (isUpstreamAuthStatus(status)) {
+            if (body && typeof body.cancel === 'function') {
+                body.cancel().catch(() => {});
+            }
+            const safeHeaders = hardenProxyHeaders(new Headers({
+                'Content-Type': 'text/plain; charset=utf-8',
+                'Cache-Control': 'no-store'
+            }), 502);
+            return new Response(isHead ? null : '上游资源请求失败', { status: 502, headers: safeHeaders });
+        }
+        const responseHeaders = hardenProxyHeaders(new Headers(headers), status, options);
         if (isHead) {
             if (body && typeof body.cancel === 'function') {
                 body.cancel().catch(() => {});
@@ -293,11 +337,14 @@ export async function onRequest(context) {
         return new Response(body, { status, headers: responseHeaders });
     }
 
-    function createM3u8Response(content) {
-        return createResponse(content, 200, {
-            'Content-Type': 'application/vnd.apple.mpegurl',
-            'Cache-Control': `private, max-age=${CACHE_TTL}`
-        });
+    function createM3u8Response(content, upstreamCacheControl = '', finalUrl = '') {
+        const headers = {
+            'Content-Type': 'application/vnd.apple.mpegurl'
+        };
+        if (upstreamCacheControl) {
+            headers['Cache-Control'] = upstreamCacheControl;
+        }
+        return createResponse(content, 200, headers, { finalUrl, isM3u8: true });
     }
 
     function getRandomUserAgent() {
@@ -535,7 +582,7 @@ export async function onRequest(context) {
         return output.join('\n');
     }
 
-    async function processM3u8Content(targetUrl, content, recursionDepth = 0, env) {
+    async function processM3u8Content(targetUrl, content, recursionDepth = 0, env, upstreamCacheControl = '') {
         if (!isM3u8Payload(content)) {
             const err = new Error('上游响应不是有效的 M3U8 播放列表');
             err.status = 502;
@@ -543,13 +590,13 @@ export async function onRequest(context) {
         }
         if (/#EXT-X-STREAM-INF/i.test(content) || /#EXT-X-MEDIA:/i.test(content)) {
             logDebug(`检测到主播放列表: ${targetUrl}`);
-            return await processMasterPlaylist(targetUrl, content, recursionDepth, env);
+            return await processMasterPlaylist(targetUrl, content, recursionDepth, env, upstreamCacheControl);
         }
         logDebug(`检测到媒体播放列表: ${targetUrl}`);
-        return processMediaPlaylist(targetUrl, content);
+        return { content: processMediaPlaylist(targetUrl, content), cacheControl: upstreamCacheControl };
     }
 
-    async function processMasterPlaylist(playlistUrl, content, recursionDepth, env) {
+    async function processMasterPlaylist(playlistUrl, content, recursionDepth, env, upstreamCacheControl = '') {
         if (recursionDepth > MAX_RECURSION) {
             throw new Error(`处理主列表时递归层数过多 (${MAX_RECURSION})`);
         }
@@ -557,7 +604,7 @@ export async function onRequest(context) {
         // 存在独立音轨/字幕轨道时保留主列表结构，逐行重写 URI= 与变体地址，避免丢音轨/字幕。
         if (/#EXT-X-MEDIA:/i.test(content)) {
             logDebug(`主列表含 #EXT-X-MEDIA 轨道，保留主列表并重写 URI: ${playlistUrl}`);
-            return processMediaPlaylist(playlistUrl, content);
+            return { content: processMediaPlaylist(playlistUrl, content), cacheControl: upstreamCacheControl };
         }
 
         const lines = content.replace(/^\uFEFF/, '').split(/\r?\n/);
@@ -606,18 +653,18 @@ export async function onRequest(context) {
 
         if (!bestVariantUrl) {
             logDebug(`在主列表 ${playlistUrl} 中未找到任何有效的子播放列表 URL，按媒体列表处理原始内容。`);
-            return processMediaPlaylist(playlistUrl, content);
+            return { content: processMediaPlaylist(playlistUrl, content), cacheControl: upstreamCacheControl };
         }
 
         const cacheKey = await kvCacheKey('m3u8_processed', bestVariantUrl);
-        const kvNamespace = env.LIBRETV_PROXY_KV || null;
+        const kvNamespace = !isLikelyApiUrl(bestVariantUrl) ? (env.LIBRETV_PROXY_KV || null) : null;
 
         if (kvNamespace) {
             try {
                 const cachedContent = await kvNamespace.get(cacheKey);
                 if (cachedContent) {
                     logDebug(`[缓存命中] 主列表的子列表: ${bestVariantUrl}`);
-                    return cachedContent;
+                    return { content: cachedContent, cacheControl: upstreamCacheControl };
                 }
             } catch (kvError) {
                 logDebug(`从 KV 读取缓存失败 (${cacheKey}): ${kvError.message}`);
@@ -637,7 +684,7 @@ export async function onRequest(context) {
         if (variantIsBinary || variantStreamed || typeof variantContent !== 'string') {
             await variantContent?.cancel?.().catch(() => {});
             logDebug(`子列表 ${variantFinalUrl} 返回二进制内容，回退重写主列表。`);
-            return processMediaPlaylist(playlistUrl, content);
+            return { content: processMediaPlaylist(playlistUrl, content), cacheControl: upstreamCacheControl };
         }
 
         if (!isM3u8Payload(variantContent)) {
@@ -647,11 +694,25 @@ export async function onRequest(context) {
             throw err;
         }
 
-        const processedVariant = await processM3u8Content(variantFinalUrl, variantContent, recursionDepth + 1, env);
+        const variantCacheControl = variantResponseHeaders?.get?.('cache-control') || '';
+        const combinedCacheControl = pickStricterCacheControl(upstreamCacheControl, variantCacheControl);
+        const processedVariant = await processM3u8Content(
+            variantFinalUrl,
+            variantContent,
+            recursionDepth + 1,
+            env,
+            combinedCacheControl
+        );
 
-        if (kvNamespace && !isUncacheableInKv(variantResponseHeaders, variantContentType) && isWithinKvLimit(processedVariant)) {
+        const variantKvTtl = resolveKvCacheTtl(variantCacheControl, { maxTtl: M3U8_CACHE_TTL, minTtl: MIN_CACHE_TTL });
+        if (
+            kvNamespace &&
+            !isUncacheableInKv(variantResponseHeaders, variantContentType, variantFinalUrl) &&
+            variantKvTtl >= MIN_CACHE_TTL &&
+            isWithinKvLimit(processedVariant.content)
+        ) {
             scheduleCacheWrite(
-                kvNamespace.put(cacheKey, processedVariant, { expirationTtl: CACHE_TTL }),
+                kvNamespace.put(cacheKey, processedVariant.content, { expirationTtl: variantKvTtl }),
                 cacheKey
             );
             logDebug(`已将处理后的子列表写入缓存: ${bestVariantUrl}`);
@@ -686,6 +747,12 @@ export async function onRequest(context) {
                 'Range': range
             });
             const { response: upstream, cleanup } = await safeFetch(targetUrl, probeHeaders, isHead ? 'HEAD' : 'GET');
+            if (isUpstreamAuthStatus(upstream.status)) {
+                cleanup();
+                await upstream.body?.cancel?.().catch(() => {});
+                logDebug(`测速探针上游返回 ${upstream.status}，映射为 502: ${targetUrl}`);
+                return createResponse('上游资源请求失败', 502, { 'Cache-Control': 'no-store' });
+            }
             const responseHeaders = new Headers({
                 'Content-Type': upstream.headers.get('Content-Type') || 'application/octet-stream',
                 'Cache-Control': 'no-store'
@@ -695,17 +762,17 @@ export async function onRequest(context) {
             if (isHead) {
                 cleanup();
                 await upstream.body?.cancel?.().catch(() => {});
-                return createResponse(null, upstream.status, responseHeaders);
+                return createResponse(null, upstream.status, responseHeaders, { probe: true });
             }
             const cappedBody = limitStreamBytes(upstream.body, PROBE_MAX_BYTES);
-            return createResponse(cappedBody, upstream.status, responseHeaders);
+            return createResponse(cappedBody, upstream.status, responseHeaders, { probe: true });
         }
 
         const rangeHeader = request.headers.get('Range') || '';
         logDebug(`收到代理请求: ${targetUrl}`);
 
         const cacheKey = await kvCacheKey('proxy_raw', targetUrl);
-        const kvNamespace = !rangeHeader && !isHead ? (env.LIBRETV_PROXY_KV || null) : null;
+        const kvNamespace = !rangeHeader && !isHead && !isLikelyApiUrl(targetUrl) ? (env.LIBRETV_PROXY_KV || null) : null;
 
         if (kvNamespace) {
             try {
@@ -715,22 +782,26 @@ export async function onRequest(context) {
                     const cachedData = JSON.parse(cachedDataJson);
                     const content = cachedData.body;
                     const cachedFinalUrl = cachedData.finalUrl || targetUrl;
+                    const cachedCacheControl = typeof cachedData.cacheControl === 'string' ? cachedData.cacheControl : '';
                     let headers = {};
                     try { headers = JSON.parse(cachedData.headers); } catch {}
                     const contentType = headers['content-type'] || headers['Content-Type'] || '';
 
-                    if (isM3u8Payload(content)) {
-                        const processedM3u8 = await processM3u8Content(cachedFinalUrl, content, 0, env);
-                        return createM3u8Response(processedM3u8);
+                    if (!isLikelyApiUrl(cachedFinalUrl) && !isNoStoreContentType(contentType)) {
+                        if (isM3u8Payload(content)) {
+                            const processedM3u8 = await processM3u8Content(cachedFinalUrl, content, 0, env, cachedCacheControl);
+                            return createM3u8Response(processedM3u8.content, processedM3u8.cacheControl, cachedFinalUrl);
+                        }
+                        const cachedHeaders = new Headers(headers);
+                        cachedHeaders.delete('content-encoding');
+                        cachedHeaders.delete('content-length');
+                        if (cachedCacheControl) {
+                            cachedHeaders.set('Cache-Control', cachedCacheControl);
+                        } else {
+                            cachedHeaders.delete('Cache-Control');
+                        }
+                        return createResponse(content, 200, cachedHeaders, { finalUrl: cachedFinalUrl });
                     }
-                    const cachedHeaders = new Headers(headers);
-                    cachedHeaders.delete('content-encoding');
-                    cachedHeaders.delete('content-length');
-                    cachedHeaders.set(
-                        'Cache-Control',
-                        isNoStoreContentType(contentType) ? 'no-store' : `private, max-age=${CACHE_TTL}`
-                    );
-                    return createResponse(content, 200, cachedHeaders);
                 }
             } catch (kvError) {
                 logDebug(`从 KV 读取或解析缓存失败 (${cacheKey}): ${kvError.message}`);
@@ -738,6 +809,7 @@ export async function onRequest(context) {
         }
 
         const { content, contentType, responseHeaders, isBinary, streamDirectly, status, finalUrl } = await fetchContentWithType(targetUrl, rangeHeader, isHead ? 'HEAD' : 'GET');
+        const upstreamCacheControl = responseHeaders.get('cache-control') || '';
 
         const textM3u8Candidate = !isHead && !isBinary && !streamDirectly && !rangeHeader;
         const payloadIsM3u8 = textM3u8Candidate && isM3u8Payload(content);
@@ -746,7 +818,16 @@ export async function onRequest(context) {
             return createResponse('上游资源请求失败', 502, { 'Cache-Control': 'no-store' });
         }
 
-        if (!isHead && !rangeHeader && status === 200 && !isBinary && kvNamespace && !isUncacheableInKv(responseHeaders, contentType)) {
+        const kvMaxTtl = payloadIsM3u8 ? M3U8_CACHE_TTL : CACHE_TTL;
+        const kvTtl = resolveKvCacheTtl(upstreamCacheControl, { maxTtl: kvMaxTtl, minTtl: MIN_CACHE_TTL });
+        if (
+            !isHead &&
+            !rangeHeader &&
+            status === 200 &&
+            !isBinary && kvNamespace &&
+            !isUncacheableInKv(responseHeaders, contentType, finalUrl) &&
+            kvTtl >= MIN_CACHE_TTL
+        ) {
             const headersToCache = {};
             responseHeaders.forEach((value, key) => {
                 const lowerKey = key.toLowerCase();
@@ -754,13 +835,18 @@ export async function onRequest(context) {
                     headersToCache[lowerKey] = value;
                 }
             });
-            const serialized = JSON.stringify({ body: content, finalUrl, headers: JSON.stringify(headersToCache) });
+            const serialized = JSON.stringify({
+                body: content,
+                finalUrl,
+                cacheControl: upstreamCacheControl,
+                headers: JSON.stringify(headersToCache)
+            });
             if (isWithinKvLimit(serialized)) {
                 scheduleCacheWrite(
-                    kvNamespace.put(cacheKey, serialized, { expirationTtl: CACHE_TTL }),
+                    kvNamespace.put(cacheKey, serialized, { expirationTtl: kvTtl }),
                     cacheKey
                 );
-                logDebug(`已将原始内容写入缓存: ${targetUrl}`);
+                logDebug(`已将原始内容写入缓存 (TTL=${kvTtl}s): ${targetUrl}`);
             } else {
                 logDebug(`响应体超过 KV 缓存上限，跳过写入: ${targetUrl}`);
             }
@@ -768,20 +854,18 @@ export async function onRequest(context) {
 
         if (payloadIsM3u8) {
             logDebug(`内容是 M3U8，开始处理: ${finalUrl}`);
-            const processedM3u8 = await processM3u8Content(finalUrl, content, 0, env);
-            return createM3u8Response(processedM3u8);
+            const processedM3u8 = await processM3u8Content(finalUrl, content, 0, env, upstreamCacheControl);
+            return createM3u8Response(processedM3u8.content, processedM3u8.cacheControl, finalUrl);
         }
 
         logDebug(`内容不是 M3U8 (类型: ${contentType})，直接返回: ${finalUrl}`);
         const finalHeaders = new Headers(responseHeaders);
-        const shouldNoStore = status !== 200 || Boolean(rangeHeader) || isNoStoreContentType(contentType);
-        finalHeaders.set('Cache-Control', shouldNoStore ? 'no-store' : `private, max-age=${CACHE_TTL}`);
         const hasEncoding = finalHeaders.has('content-encoding');
         finalHeaders.delete('Content-Encoding');
         if (!streamDirectly || hasEncoding) {
             finalHeaders.delete('Content-Length');
         }
-        return createResponse(content, status, finalHeaders);
+        return createResponse(content, status, finalHeaders, { finalUrl, range: Boolean(rangeHeader) });
     } catch (error) {
         if (error?.status === 403) {
             return createResponse('禁止访问私有或本地网络地址', 403, { 'Cache-Control': 'no-store' });

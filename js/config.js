@@ -22,7 +22,7 @@ const SITE_CONFIG = {
     url: '',
     description: '免费在线视频搜索与观看平台',
     logo: 'image/logo.png',
-    version: '1.9.2'
+    version: '1.9.3'
 };
 
 const DEFAULT_SELECTED_APIS = ['ysgc', 'ffzy', 'bfzy', 'jszy', 'wujin'];
@@ -182,6 +182,14 @@ function setSelectedSourceIds(sourceIds) {
     return false;
 }
 
+function isYellowFilterEnabled(storage = (typeof localStorage !== 'undefined' ? localStorage : null)) {
+    try {
+        return storage?.getItem('yellowFilterEnabled') !== 'false';
+    } catch {
+        return true;
+    }
+}
+
 async function mapWithConcurrency(items, limit, mapper, onResult) {
     const list = Array.from(items || []);
     if (list.length === 0) return [];
@@ -231,6 +239,7 @@ window.setImageProxyFallback = setImageProxyFallback;
 window.setImagePlaceholder = setImagePlaceholder;
 window.getCustomApiInfo = getCustomApiInfo;
 window.getDetailApiParamsForSource = getDetailApiParamsForSource;
+window.isYellowFilterEnabled = isYellowFilterEnabled;
 window.SourceUtils = SourceUtils;
 
 

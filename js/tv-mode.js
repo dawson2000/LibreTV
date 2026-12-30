@@ -231,14 +231,18 @@
         if (typeof episodeDrawer !== 'undefined' && episodeDrawer?.isOpen) { episodeDrawer.close(); return true; }
         const cast = document.querySelector('.cast-panel-backdrop:not([hidden])');
         if (cast) { cast.hidden = true; return true; }
-        for (const id of ['importUrlModal', 'showImportBoxModal', 'tagManageModal', 'messageBoxModal']) {
+        const messageBoxModal = document.getElementById('messageBoxModal');
+        if (messageBoxModal && visible(messageBoxModal)) { messageBoxModal.remove(); return true; }
+        const passwordModal = document.getElementById('passwordModal');
+        if (passwordModal && visible(passwordModal)) {
+            if (window.getPasswordModalMode?.() === 'settings') {
+                window.hidePasswordModal?.();
+            }
+            return true;
+        }
+        for (const id of ['importUrlModal', 'showImportBoxModal', 'tagManageModal']) {
             const overlay = document.getElementById(id);
             if (overlay && visible(overlay)) { overlay.remove(); return true; }
-        }
-        const passwordModal = document.getElementById('passwordModal');
-        if (passwordModal && visible(passwordModal) && window.getPasswordModalMode?.() === 'settings') {
-            window.hidePasswordModal?.();
-            return true;
         }
         const firstRunGuide = document.querySelector('.first-run-guide');
         if (firstRunGuide && visible(firstRunGuide)) {
@@ -251,9 +255,26 @@
         const disclaimer = document.getElementById('disclaimerModal');
         if (disclaimer && visible(disclaimer)) { disclaimer.style.display = 'none'; return true; }
         const settings = document.querySelector('#settingsPanel.show');
-        if (settings) { settings.classList.remove('show'); return true; }
+        if (settings) {
+            if (typeof window.closeSettingsPanel === 'function') {
+                window.closeSettingsPanel();
+            } else {
+                settings.classList.remove('show');
+                settings.setAttribute('aria-hidden', 'true');
+                window.closeSettingsPasswordForm?.();
+            }
+            return true;
+        }
         const history = document.querySelector('#historyPanel.show');
-        if (history) { history.classList.remove('show'); return true; }
+        if (history) {
+            if (typeof window.closeHistoryPanel === 'function') {
+                window.closeHistoryPanel();
+            } else {
+                history.classList.remove('show');
+                history.setAttribute('aria-hidden', 'true');
+            }
+            return true;
+        }
         if (p?.fullscreenWeb) { p.fullscreenWeb = false; return true; }
         if (p?.fullscreen) { p.fullscreen = false; return true; }
         return false;
