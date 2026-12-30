@@ -1590,8 +1590,7 @@ html body.lt-player-page #player {
     box-shadow: 0 30px 80px -30px rgba(0, 0, 0, 0.95), 0 0 0 1px var(--lt-line), 0 0 90px -40px rgba(139, 92, 246, 0.7);
 }
 
-html body.lt-player-page .player-placeholder,
-html body.lt-player-page .player-loading-container {
+html body.lt-player-page .player-placeholder {
     background-color: #0d0d18 !important;
     border-radius: 18px !important;
 }

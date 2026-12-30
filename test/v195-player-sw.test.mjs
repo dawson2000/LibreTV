@@ -8,8 +8,9 @@ const rootDir = path.resolve(import.meta.dirname, '..');
 const read = file => readFile(path.join(rootDir, file), 'utf8');
 
 test('v1.9.5 #126.11 service-worker slims precache, tolerates single install failure, and avoids cross-version JS/CSS fallback', async () => {
+  const versionTxt = (await read('VERSION.txt')).trim();
   const swSource = await read('service-worker.js');
-  assert.match(swSource, /^const APP_VERSION = '202612301845';/m);
+  assert.match(swSource, new RegExp(`^const APP_VERSION = '${versionTxt}';`, 'm'));
 
   const listeners = new Map();
   const stores = new Map();
@@ -87,7 +88,7 @@ test('v1.9.5 #126.11 service-worker slims precache, tolerates single install fai
   listeners.get('install')({ waitUntil: p => { installPromise = p; } });
   await installPromise;
   assert.equal(skipWaitingCalled, true);
-  const shellStore = getStore('libretv-shell-202612301845');
+  const shellStore = getStore(`libretv-shell-${versionTxt}`);
   assert.ok(shellStore.has('/offline.html'));
   assert.ok(shellStore.has('/manifest.json'));
   assert.ok(shellStore.has('/image/icon-192.png'));
