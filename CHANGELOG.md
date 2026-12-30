@@ -2,6 +2,15 @@
 
 All notable changes to this maintained LibreTV fork are documented here.
 
+## 1.9.3 - 2026-12-30
+
+### 修复
+
+- **代理、鉴权、缓存与独立 API 可靠性**：Node 与 Cloudflare Pages 代理（`server.mjs`、`functions/proxy/[[path]].js`、`server-api/proxy-headers.mjs`）统一将上游 `401`/`407` 映射为 `502`（不透传、不重试）；CF 代理 API 请求强制 `no-store` 并跳过 KV，取消无条件 `max-age=86400`，M3U8 响应头与 KV TTL 限制 `<= 60s`；Node 代理同步绑定上游流事件并在背压挂设 `PROXY_IDLE_TIMEOUT` 销毁保护；`functions/_middleware.js` 收敛仅放行 `/api/auth` 与 `/api/v1`，`functions/api/v1/[[path]].js` 补全安全响应头；`TRUST_PROXY` 支持 `private` 及 IP/CIDR 列表（`net.BlockList`）与多跳 XFF 剥离，`GET /api/auth/status` 仅在 `stealthMode && authenticated` 返回 `stealth: true`；`server-api/catalog.mjs` 与 `server-api/api.mjs` 修复主层过滤后为空未补查备源、宽限计时与换源吞错问题。
+- **首页、设置、认证与 TV 遥控体验**：`js/ui.js`、`js/password.js`、`js/tv-mode.js`、`js/app.js` 统一同步面板 `.show` 与 `aria-hidden`，修复 `#passwordModal` 显隐与 TV 返回键层级穿透；关闭 `#settingsPanel` 统一清空设置密码明文，外部点击改用 `composedPath()` 防止误关；`playFromHistory` 增加序号、`AbortController` 与防连点，写回前重读合并历史且 `/api/detail` 返回 `401` 时仅触发 `handleAuthExpired()` 不跳转；`js/version-check.js` 在隐身节点下补查会话并抑制版本请求与徽章。
+- **播放器与选源核心**：`js/player.js` 与 `js/player-download.js` 仅对同源 `/proxy/` 或 `/api/` 的 `401` 触发登出，`safeReturnPageUrl` 过滤回跳地址并透传 `returnUrl`，非 WebKit `art.switch` 切集重置提示/弹幕与加载超时，启动期致命 HLS 错误复用 `createPlaybackRecovery` 并修复 `bufferAppendError` 重复恢复；`js/config.js`、`js/source-health.js`、`js/source-availability.js`、`js/quick-play.js`、`js/player-recommendations.js` 与 `js/app.js` 统一接入 `isYellowFilterEnabled()`，`choose()` 保留未探测分组，手动 `optimize` 中止并等待在途 `weekly` 后重跑。
+- 新增 `test/v193-backend.test.mjs`、`test/v193-web-ui.test.mjs`、`test/v193-player-sources.test.mjs` 回归测试，并同步更新 `test/v18-hardening.test.mjs`、`test/v182-hardening.test.mjs` 与 `test/libretv-defaults.test.mjs`。
+
 ## 1.9.2 - 2026-12-30
 
 ### 变更

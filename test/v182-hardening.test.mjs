@@ -441,8 +441,7 @@ test('v1.8.2 config-manager.js and ui.js sanitize history URLs and block XSS/ope
   assert.match(fetchedUrls[0], /customApi=https%3A%2F%2Fcustom\.example%2Fapi/);
   assert.match(fetchedUrls[0], /customDetail=https%3A%2F%2Fcustom\.example%2Fdetail/);
   assert.equal(authExpired, 1, '401 detail fetch in playFromHistory must call handleAuthExpired');
-  assert.equal(assigned.length, 1);
-  assert.match(assigned[0], /^https:\/\/tv\.example\/player\.html\?/);
+  assert.equal(assigned.length, 0, '401 detail fetch in playFromHistory must not navigate to player.html');
 });
 
 // ---------------------------------------------------------------------------

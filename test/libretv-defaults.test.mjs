@@ -1322,17 +1322,18 @@ test('release metadata is bumped for this update', async () => {
 
   const changelog = await readProjectFile('CHANGELOG.md');
 
-  assert.equal(packageJson.version, '1.9.2');
+  assert.equal(packageJson.version, '1.9.3');
   assert.equal(packageJson.engines?.node, '>=20');
-  assert.equal(lockJson.version, '1.9.2');
-  assert.equal(lockJson.packages[''].version, '1.9.2');
-  assert.match(config, /version:\s*'1\.9\.2'/);
-  assert.match(serviceWorker, /const APP_VERSION = '202612291710'/);
-  assert.equal(versionTxt, '202612291710');
+  assert.equal(lockJson.version, '1.9.3');
+  assert.equal(lockJson.packages[''].version, '1.9.3');
+  assert.match(config, /version:\s*'1\.9\.3'/);
+  assert.match(serviceWorker, /const APP_VERSION = '202612301825'/);
+  assert.equal(versionTxt, '202612301825');
   assert.match(serviceWorker, /'\/js\/player-recommendations\.js'/);
   assert.match(serviceWorker, /'\/js\/mobile-fullscreen\.js'/);
   assert.match(serviceWorker, /'\/css\/theme\.css'/);
   assert.match(serviceWorker, /'\/js\/source-speed\.js'/);
+  assert.match(changelog, /## 1\.9\.3 - 2026-12-30[\s\S]*?playFromHistory/);
   assert.match(changelog, /## 1\.9\.2 - 2026-12-30[\s\S]*?settingsPasswordV1/);
   assert.match(changelog, /## 1\.9\.1 - 2026-12-30[\s\S]*?ADMINPASSWORD/);
   assert.match(changelog, /## 1\.9\.0 - 2026-12-30[\s\S]*?http-utils\.mjs/);
