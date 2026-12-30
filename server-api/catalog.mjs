@@ -206,8 +206,24 @@ function awaitWithSignal(entry, url, inFlight, signal) {
   });
 }
 
-async function querySource(source, params, fetchText, signal) {
+async function fetchSourceList(url, source, fetchText, signal) {
+  const { body } = await fetchText(url, { timeout: SOURCE_TIMEOUT, accept: 'application/json', signal });
+  const data = JSON.parse(body);
+  if (!Array.isArray(data?.list)) throw new Error('资源站返回的数据格式无效');
+  const list = data.list.filter(item => item?.vod_id && !blocked(item)).map(item => ({ ...item, source }));
+  // 不缓存空结果 []，避免上游瞬时抖动把「暂无结果」缓存 5 分钟
+  if (list.length > 0) {
+    const estimatedBytes = typeof body === 'string' ? body.length * 2 : 0;
+    cache.set(url, list, estimatedBytes);
+  }
+  return list;
+}
+
+export async function querySource(source, params, fetchText, signal, { bypassCache = false } = {}) {
   const url = `${SITES[source].api}?${new URLSearchParams({ ac: 'videolist', ...params })}`;
+  if (bypassCache) {
+    return fetchSourceList(url, source, fetchText, signal);
+  }
   const hit = cache.get(url);
   if (hit) return hit;
 
@@ -216,18 +232,7 @@ async function querySource(source, params, fetchText, signal) {
   if (!entry) {
     const controller = new AbortController();
     entry = { controller, waiters: 0, settled: false, promise: null };
-    entry.promise = (async () => {
-      const { body } = await fetchText(url, { timeout: SOURCE_TIMEOUT, accept: 'application/json', signal: controller.signal });
-      const data = JSON.parse(body);
-      if (!Array.isArray(data?.list)) throw new Error('资源站返回的数据格式无效');
-      const list = data.list.filter(item => item?.vod_id && !blocked(item)).map(item => ({ ...item, source }));
-      // 不缓存空结果 []，避免上游瞬时抖动把「暂无结果」缓存 5 分钟
-      if (list.length > 0) {
-        const estimatedBytes = typeof body === 'string' ? body.length * 2 : 0;
-        cache.set(url, list, estimatedBytes);
-      }
-      return list;
-    })().finally(() => {
+    entry.promise = fetchSourceList(url, source, fetchText, controller.signal).finally(() => {
       entry.settled = true;
       if (inFlight.get(url) === entry) inFlight.delete(url);
     });
@@ -240,13 +245,13 @@ async function querySource(source, params, fetchText, signal) {
 
 // 哪些资源站能连上，取决于服务器在哪里。按实测耗时从快到慢排，
 // 每一家先放最快的一个进 first，同一家的其余镜像放进 then 当备用线路。
-export async function probeSourceTiers(fetchText, signal) {
+export async function probeSourceTiers(fetchText, signal, { bypassCache = true } = {}) {
   const usable = [];
   await Promise.all(Object.keys(SITES).map(async source => {
     if (signal?.aborted) return;
     const started = performance.now();
     try {
-      if ((await querySource(source, { wd: '庆余年' }, fetchText, signal)).length) {
+      if ((await querySource(source, { wd: '庆余年' }, fetchText, signal, { bypassCache })).length) {
         usable.push({ source, ms: performance.now() - started });
       }
     } catch { /* 连不上就不用 */ }

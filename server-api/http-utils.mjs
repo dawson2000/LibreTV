@@ -89,6 +89,17 @@ export function combineSignal(timeoutOrSignal, outerSignal) {
   };
 }
 
+export function appendVaryValue(existing, token) {
+  const value = String(token || '').trim();
+  const raw = Array.isArray(existing) ? existing.join(', ') : String(existing || '');
+  const parts = raw.split(',').map(part => part.trim()).filter(Boolean);
+  if (!value) return parts.join(', ');
+  if (!parts.some(part => part.toLowerCase() === value.toLowerCase())) {
+    parts.push(value);
+  }
+  return parts.join(', ');
+}
+
 export function buildApiCorsHeaders(rawCorsOrigin = '') {
   const origin = String(rawCorsOrigin ?? '').trim() || '*';
   const headers = {
@@ -96,6 +107,22 @@ export function buildApiCorsHeaders(rawCorsOrigin = '') {
     'Access-Control-Allow-Methods': 'GET, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key'
   };
+  if (origin !== '*') {
+    headers.Vary = 'Origin';
+  }
+  return headers;
+}
+
+export function buildProxyCorsHeaders(rawCorsOrigin = '', { preflight = false } = {}) {
+  const origin = String(rawCorsOrigin ?? '').trim();
+  if (!origin) return {};
+  const headers = {
+    'Access-Control-Allow-Origin': origin
+  };
+  if (preflight) {
+    headers['Access-Control-Allow-Methods'] = 'GET, HEAD, OPTIONS';
+    headers['Access-Control-Allow-Headers'] = 'Range, Content-Type';
+  }
   if (origin !== '*') {
     headers.Vary = 'Origin';
   }
@@ -137,37 +164,71 @@ export function isHttpsWebRequest(request, parsedUrl = null) {
   return isHttpsUrl || forwardedProto === 'https';
 }
 
-export async function readResponseTextWithLimit(response, maxBytes, { message = '内容过大', status } = {}) {
+export async function readBodyTextWithLimit(messageLike, maxBytes, { message = '内容过大', status, signal } = {}) {
   const makeError = () => {
     const err = new Error(message);
     if (status !== undefined) err.status = status;
     return err;
   };
+  const makeAbortError = () => {
+    if (signal?.reason instanceof Error) return signal.reason;
+    return createTimeoutError();
+  };
 
-  const rawLength = response.headers?.get?.('content-length');
+  if (signal?.aborted) {
+    await messageLike.body?.cancel?.(message).catch(() => {});
+    throw makeAbortError();
+  }
+
+  const rawLength = messageLike.headers?.get?.('content-length');
   if (rawLength !== null && rawLength !== undefined && String(rawLength).trim() !== '') {
     const declaredLength = Number(rawLength);
     if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
-      await response.body?.cancel?.(message).catch(() => {});
+      await messageLike.body?.cancel?.(message).catch(() => {});
       throw makeError();
     }
   }
 
-  if (!response.body || typeof response.body.getReader !== 'function') {
-    const text = await response.text();
+  if (!messageLike.body || typeof messageLike.body.getReader !== 'function') {
+    const text = await messageLike.text();
+    if (signal?.aborted) throw makeAbortError();
     if (ENCODER.encode(text).byteLength > maxBytes) {
       throw makeError();
     }
     return text;
   }
 
-  const reader = response.body.getReader();
+  const reader = messageLike.body.getReader();
   const decoder = new TextDecoder('utf-8');
   let total = 0;
   let text = '';
+  let onAbort = null;
+  const abortPromise = signal
+    ? new Promise((_, reject) => {
+        onAbort = () => {
+          reject(makeAbortError());
+          reader.cancel(message).catch(() => {});
+        };
+        if (signal.aborted) {
+          onAbort();
+        } else {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      })
+    : null;
+  // 避免未捕获的 rejection（例如读完后外层才 abort）
+  abortPromise?.catch(() => {});
+
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const readPromise = reader.read();
+      if (abortPromise) readPromise.catch(() => {});
+      const { done, value } = abortPromise
+        ? await Promise.race([readPromise, abortPromise])
+        : await readPromise;
+      if (signal?.aborted) {
+        throw makeAbortError();
+      }
       if (done) break;
       total += value.byteLength;
       if (total > maxBytes) {
@@ -176,9 +237,17 @@ export async function readResponseTextWithLimit(response, maxBytes, { message = 
       }
       text += decoder.decode(value, { stream: true });
     }
+    if (signal?.aborted) {
+      throw makeAbortError();
+    }
     text += decoder.decode();
     return text;
   } finally {
+    if (signal && onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
     reader.releaseLock();
   }
 }
+
+export const readResponseTextWithLimit = readBodyTextWithLimit;
