@@ -5,6 +5,7 @@ let settingsPasswordUnlocked = false;
 let passwordModalMode = 'site';
 let pendingSettingsCallback = null;
 let settingsPasswordFormMode = 'add';
+let settingsPasswordSubmitting = false;
 let authExpiredHandling = false;
 const SETTINGS_PASSWORD_STORAGE_KEY = 'settingsPasswordV1';
 const SETTINGS_PASSWORD_SALT_RE = /^[a-f0-9]{16,64}$/i;
@@ -211,16 +212,23 @@ async function setSettingsPassword(newPassword, currentPassword = '') {
             return { ok: false, error: '当前设置密码错误' };
         }
     }
+    let salt;
+    let hash;
     try {
-        const salt = generateSettingsSalt();
-        const hash = (await sha256(`${salt}:${newPassword}`)).toLowerCase();
+        salt = generateSettingsSalt();
+        hash = (await sha256(`${salt}:${newPassword}`)).toLowerCase();
+    } catch (error) {
+        console.error('计算设置密码哈希失败:', error);
+        return { ok: false, error: '加密组件加载失败，无法保存设置密码（请检查网络或使用 HTTPS 访问）' };
+    }
+    try {
         localStorage.setItem(SETTINGS_PASSWORD_STORAGE_KEY, JSON.stringify({ v: 1, salt, hash }));
-        settingsPasswordUnlocked = true;
-        renderSettingsPasswordCard();
-        return { ok: true };
     } catch {
         return { ok: false, error: '本地存储不可用，无法保存设置密码' };
     }
+    settingsPasswordUnlocked = true;
+    renderSettingsPasswordCard();
+    return { ok: true };
 }
 
 async function removeSettingsPassword(currentPassword) {
@@ -250,6 +258,29 @@ function lockSettingsPassword() {
         panel?.classList?.remove('show');
         panel?.setAttribute?.('aria-hidden', 'true');
         closeSettingsPasswordForm();
+    }
+    renderSettingsPasswordCard();
+}
+
+function syncSettingsPasswordFromStorage(event) {
+    if (event && event.key !== null && event.key !== SETTINGS_PASSWORD_STORAGE_KEY) {
+        return;
+    }
+    const configured = hasSettingsPassword();
+    settingsPasswordUnlocked = false;
+    closeSettingsPasswordForm();
+    if (configured) {
+        const panel = document.getElementById('settingsPanel');
+        if (panel?.classList?.contains?.('show')) {
+            if (typeof window.closeSettingsPanel === 'function') {
+                window.closeSettingsPanel();
+            } else {
+                panel.classList.remove('show');
+                panel.setAttribute?.('aria-hidden', 'true');
+            }
+        }
+    } else if (passwordModalMode === 'settings') {
+        hidePasswordModal();
     }
     renderSettingsPasswordCard();
 }
@@ -330,6 +361,7 @@ function closeSettingsPasswordForm() {
 
 async function submitSettingsPasswordForm(event) {
     event?.preventDefault?.();
+    if (settingsPasswordSubmitting) return;
     const currentVal = document.getElementById('settingsPasswordCurrent')?.value || '';
     const newVal = document.getElementById('settingsPasswordNew')?.value || '';
     const confirmVal = document.getElementById('settingsPasswordConfirm')?.value || '';
@@ -345,11 +377,28 @@ async function submitSettingsPasswordForm(event) {
         return;
     }
 
+    const saveBtn = document.getElementById('settingsPasswordSaveBtn');
+    const prevBtnText = saveBtn?.textContent || '';
+    settingsPasswordSubmitting = true;
+    if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.setAttribute?.('aria-busy', 'true');
+        saveBtn.textContent = '处理中...';
+    }
     let result;
-    if (settingsPasswordFormMode === 'remove') {
-        result = await removeSettingsPassword(currentVal);
-    } else {
-        result = await setSettingsPassword(newVal, currentVal);
+    try {
+        if (settingsPasswordFormMode === 'remove') {
+            result = await removeSettingsPassword(currentVal);
+        } else {
+            result = await setSettingsPassword(newVal, currentVal);
+        }
+    } finally {
+        settingsPasswordSubmitting = false;
+        if (saveBtn) {
+            saveBtn.disabled = false;
+            saveBtn.removeAttribute?.('aria-busy');
+            saveBtn.textContent = prevBtnText;
+        }
     }
 
     if (!result.ok) {
@@ -900,6 +949,10 @@ window.showSettingsPasswordModal = showSettingsPasswordModal;
 window.hidePasswordModal = hidePasswordModal;
 window.handlePasswordSubmit = handlePasswordSubmit;
 window.initPasswordProtection = initPasswordProtection;
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('storage', syncSettingsPasswordFromStorage);
+}
 
 document.addEventListener('DOMContentLoaded', function () {
     renderSettingsPasswordCard();

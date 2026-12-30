@@ -247,150 +247,82 @@ async function handleApiRequest(url) {
     }
 }
 
-// 处理自定义API的特殊详情页
-async function handleCustomApiSpecialDetail(id, customApi) {
+// 特殊详情页 HTML 抓取与解析（内置源与自定义 API 共用）
+async function fetchSpecialSourceDetail(id, { baseUrl, sourceName, sourceCode, errorPrefix, logPrefix }) {
+    const detailUrl = `${baseUrl}/index.php/vod/detail/id/${id}.html`;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
     try {
-        // 构建详情页URL
-        const detailUrl = `${customApi}/index.php/vod/detail/id/${id}.html`;
-        
-        // 添加超时处理
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 10000);
-        
-        const proxiedUrl = PROXY_URL + encodeURIComponent(detailUrl);
-            
-        // 获取详情页HTML
-        const response = await fetch(proxiedUrl, {
+        const response = await fetch(PROXY_URL + encodeURIComponent(detailUrl), {
             headers: {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
             },
             signal: controller.signal
         });
-        
         clearTimeout(timeoutId);
-        
-        if (response.status === 401) {
-            window.handleAuthExpired?.();
-        }
-        if (!response.ok) {
-            throw new Error(`自定义API详情页请求失败: ${response.status}`);
-        }
-        
-        // 获取HTML内容
-        const html = await response.text();
-        
-        // 使用通用模式提取m3u8链接
-        const generalPattern = /\$(https?:\/\/[^"'\s]+?\.m3u8)/g;
-        let matches = html.match(generalPattern) || [];
-        
-        // 处理链接
-        matches = matches.map(link => {
-            link = link.substring(1, link.length);
-            const parenIndex = link.indexOf('(');
-            return parenIndex > 0 ? link.substring(0, parenIndex) : link;
-        });
-        
-        // 提取基本信息
-        const titleMatch = html.match(/<h1[^>]*>([^<]+)<\/h1>/);
-        const titleText = titleMatch ? titleMatch[1].trim() : '';
-        
-        const descMatch = html.match(/<div[^>]*class=["']sketch["'][^>]*>([\s\S]*?)<\/div>/);
-        const descText = descMatch ? descMatch[1].replace(/<[^>]+>/g, ' ').trim() : '';
-        
-        return JSON.stringify({
-            code: 200,
-            episodes: matches,
-            detailUrl: detailUrl,
-            videoInfo: {
-                title: titleText,
-                desc: descText,
-                source_name: '自定义源',
-                source_code: 'custom'
-            }
-        });
-    } catch (error) {
-        console.error(`自定义API详情获取失败:`, error);
-        throw error;
-    }
-}
 
-// 通用特殊源详情处理函数
-async function handleSpecialSourceDetail(id, sourceCode) {
-    try {
-        // 构建详情页URL（使用配置中的detail URL而不是api URL）
-        const detailUrl = `${API_SITES[sourceCode].detail}/index.php/vod/detail/id/${id}.html`;
-        
-        // 添加超时处理
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 10000);
-        
-        const proxiedUrl = PROXY_URL + encodeURIComponent(detailUrl);
-            
-        // 获取详情页HTML
-        const response = await fetch(proxiedUrl, {
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-            },
-            signal: controller.signal
-        });
-        
-        clearTimeout(timeoutId);
-        
         if (response.status === 401) {
             window.handleAuthExpired?.();
         }
         if (!response.ok) {
-            throw new Error(`详情页请求失败: ${response.status}`);
+            throw new Error(`${errorPrefix}: ${response.status}`);
         }
-        
-        // 获取HTML内容
+
         const html = await response.text();
-        
-        // 根据不同源类型使用不同的正则表达式
         let matches = [];
-        
         if (sourceCode === 'ffzy') {
-            // 非凡影视使用特定的正则表达式
             const ffzyPattern = /\$(https?:\/\/[^"'\s]+?\/\d{8}\/\d+_[a-f0-9]+\/index\.m3u8)/g;
             matches = html.match(ffzyPattern) || [];
         }
-        
-        // 如果没有找到链接或者是其他源类型，尝试一个更通用的模式
         if (matches.length === 0) {
             const generalPattern = /\$(https?:\/\/[^"'\s]+?\.m3u8)/g;
             matches = html.match(generalPattern) || [];
         }
-        // 去重处理，避免一个播放源多集显示
-        matches = [...new Set(matches)];
-        // 处理链接
-        matches = matches.map(link => {
-            link = link.substring(1, link.length);
+        matches = [...new Set(matches)].map(link => {
+            link = link.substring(1);
             const parenIndex = link.indexOf('(');
             return parenIndex > 0 ? link.substring(0, parenIndex) : link;
         });
-        
-        // 提取可能存在的标题、简介等基本信息
+
         const titleMatch = html.match(/<h1[^>]*>([^<]+)<\/h1>/);
-        const titleText = titleMatch ? titleMatch[1].trim() : '';
-        
         const descMatch = html.match(/<div[^>]*class=["']sketch["'][^>]*>([\s\S]*?)<\/div>/);
-        const descText = descMatch ? descMatch[1].replace(/<[^>]+>/g, ' ').trim() : '';
-        
         return JSON.stringify({
             code: 200,
             episodes: matches,
-            detailUrl: detailUrl,
+            detailUrl,
             videoInfo: {
-                title: titleText,
-                desc: descText,
-                source_name: API_SITES[sourceCode].name,
+                title: titleMatch ? titleMatch[1].trim() : '',
+                desc: descMatch ? descMatch[1].replace(/<[^>]+>/g, ' ').trim() : '',
+                source_name: sourceName,
                 source_code: sourceCode
             }
         });
     } catch (error) {
-        console.error(`${API_SITES[sourceCode].name}详情获取失败:`, error);
+        clearTimeout(timeoutId);
+        console.error(`${logPrefix}详情获取失败:`, error);
         throw error;
     }
+}
+
+function handleCustomApiSpecialDetail(id, customApi) {
+    return fetchSpecialSourceDetail(id, {
+        baseUrl: customApi,
+        sourceName: '自定义源',
+        sourceCode: 'custom',
+        errorPrefix: '自定义API详情页请求失败',
+        logPrefix: '自定义API'
+    });
+}
+
+function handleSpecialSourceDetail(id, sourceCode) {
+    const site = API_SITES[sourceCode];
+    return fetchSpecialSourceDetail(id, {
+        baseUrl: site.detail,
+        sourceName: site.name,
+        sourceCode,
+        errorPrefix: '详情页请求失败',
+        logPrefix: site.name
+    });
 }
 
 // 拦截API请求

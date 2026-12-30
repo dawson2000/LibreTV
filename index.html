@@ -111,7 +111,6 @@
                 <!-- API信息显示 -->
                 <div class="text-xs text-gray-500 flex justify-between items-center">
                     <span>已选API数量：<span id="selectedApiCount" class="text-white font-semibold">0</span></span>
-                    <span id="siteStatus" class="ml-2"></span>
                 </div>
             </div>
 
@@ -200,7 +199,8 @@
             <!-- 设置密码（本设备生效，默认未设置） -->
             <div class="lt-card">
                 <label class="lt-card-title">设置密码</label>
-                <p id="settingsPasswordStatus" class="text-xs text-gray-500 mb-3">当前未设置密码（仅本设备生效）</p>
+                <p id="settingsPasswordStatus" class="text-xs text-gray-500 mb-1">当前未设置密码（仅本设备生效）</p>
+                <p class="text-xs text-gray-500 mb-3">忘记设置密码时，清除本站本地存储即可重置（不影响主站登录密码）。</p>
                 <div class="flex flex-wrap gap-2">
                     <button type="button" id="settingsPasswordAddBtn" onclick="openSettingsPasswordForm('add')" class="lt-btn lt-btn-sm lt-btn-primary">添加设置密码</button>
                     <button type="button" id="settingsPasswordChangeBtn" onclick="openSettingsPasswordForm('change')" class="lt-btn lt-btn-sm hidden">修改密码</button>
