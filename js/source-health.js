@@ -572,6 +572,66 @@
 
     let autopilotController = null;
 
+    function applyAutopilotResults(results) {
+        if (!results.length || isOutage(results)) return null;
+        const day = dayOf(Date.now());
+        let history = readJson(HISTORY_KEY, {});
+        for (const [id, result] of results) history = addEntry(history, id, { day, ...result });
+        for (const id of Object.keys(history)) if (!sites()[id] && !id.startsWith('custom_')) delete history[id];
+        writeJson(HISTORY_KEY, history);
+
+        const fresh = readJson(AUTOPILOT_STATE_KEY, {});
+        const outcome = decide({ history, selected: currentSelected(), siteMap: sites(), state: fresh });
+        fresh.lastRunAt = Date.now();
+        fresh.disabled = fresh.disabled || {};
+        if (outcome.disable.length || outcome.enable.length) {
+            const disabledSet = new Set(outcome.disable.map(item => item.id));
+            const next = currentSelected().filter(id => !disabledSet.has(id));
+            for (const id of outcome.enable) {
+                if (!next.includes(id)) next.push(id);
+            }
+            applySelection(next);
+        }
+        for (const item of outcome.disable) {
+            fresh.disabled[item.id] = { at: Date.now(), reason: item.reason, replacement: item.replacement };
+        }
+        const newSuggestions = outcome.suggestions.filter(id => !(fresh.suggestions || []).includes(id));
+        fresh.suggestions = outcome.suggestions;
+        writeJson(AUTOPILOT_STATE_KEY, fresh);
+
+        if (typeof window.showToast === 'function') {
+            for (const item of outcome.disable) {
+                window.showToast(`已自动停用「${sourceName(item.id)}」：${item.reason}${item.replacement ? `，改用同源的「${sourceName(item.replacement)}」` : ''}`, 'warning');
+            }
+            if (newSuggestions.length) {
+                window.showToast(`发现可用的资源站「${newSuggestions.map(sourceName).join('」「')}」，可在设置中启用`, 'info');
+            }
+        }
+        renderHealthDots();
+        renderAutopilotNotice();
+        return { history, ...outcome };
+    }
+
+    function syncHistoryFromBenchmark(benchmarkResults) {
+        if (!benchmarkResults || typeof benchmarkResults !== 'object') return false;
+        const entries = [];
+        for (const [id, result] of Object.entries(benchmarkResults)) {
+            if (!result || result.reason === '配置无效') continue;
+            if (!sites()[id] && !id.startsWith('custom_')) continue;
+            const latencyMs = Math.round(Number(result.searchMs || result.latencyMs || 0));
+            if (result.ok || result.searchOk) {
+                entries.push([id, { status: 'ok', reason: '', latencyMs }]);
+            } else if (result.healthStatus === 'forbidden') {
+                entries.push([id, { status: 'forbidden', reason: '已关闭关键词搜索', latencyMs }]);
+            } else if (result.reason === UNREACHABLE) {
+                entries.push([id, { status: 'failed', reason: UNREACHABLE, latencyMs }]);
+            } else {
+                entries.push([id, { status: 'failed', reason: result.reason || '搜索无结果', latencyMs }]);
+            }
+        }
+        return Boolean(applyAutopilotResults(entries));
+    }
+
     async function runAutopilot({ force = false } = {}) {
         const initialState = readJson(AUTOPILOT_STATE_KEY, {});
         if (!force && Date.now() - (initialState.lastRunAt || 0) < AUTOPILOT_INTERVAL_MS) return null;
@@ -586,8 +646,6 @@
             autopilotController = controller;
             try {
                 const targets = autopilotTargets();
-                const day = dayOf(Date.now());
-                let history = readJson(HISTORY_KEY, {});
                 const results = [];
                 await utils().mapWithConcurrency(targets, AUTOPILOT_CONCURRENCY, async id => {
                     if (controller.signal.aborted) return;
@@ -595,41 +653,8 @@
                     if (controller.signal.aborted) return;
                     if (result) results.push([id, result]);
                 });
-                if (controller.signal.aborted || !results.length || isOutage(results)) return null;
-                for (const [id, result] of results) history = addEntry(history, id, { day, ...result });
-                for (const id of Object.keys(history)) if (!sites()[id] && !id.startsWith('custom_')) delete history[id];
-                writeJson(HISTORY_KEY, history);
-
-                const fresh = readJson(AUTOPILOT_STATE_KEY, {});
-                const outcome = decide({ history, selected: currentSelected(), siteMap: sites(), state: fresh });
-                fresh.lastRunAt = Date.now();
-                fresh.disabled = fresh.disabled || {};
-                if (outcome.disable.length || outcome.enable.length) {
-                    const disabledSet = new Set(outcome.disable.map(item => item.id));
-                    const next = currentSelected().filter(id => !disabledSet.has(id));
-                    for (const id of outcome.enable) {
-                        if (!next.includes(id)) next.push(id);
-                    }
-                    applySelection(next);
-                }
-                for (const item of outcome.disable) {
-                    fresh.disabled[item.id] = { at: Date.now(), reason: item.reason, replacement: item.replacement };
-                }
-                const newSuggestions = outcome.suggestions.filter(id => !(fresh.suggestions || []).includes(id));
-                fresh.suggestions = outcome.suggestions;
-                writeJson(AUTOPILOT_STATE_KEY, fresh);
-
-                if (typeof window.showToast === 'function') {
-                    for (const item of outcome.disable) {
-                        window.showToast(`已自动停用「${sourceName(item.id)}」：${item.reason}${item.replacement ? `，改用同源的「${sourceName(item.replacement)}」` : ''}`, 'warning');
-                    }
-                    if (newSuggestions.length) {
-                        window.showToast(`发现可用的资源站「${newSuggestions.map(sourceName).join('」「')}」，可在设置中启用`, 'info');
-                    }
-                }
-                renderHealthDots();
-                renderAutopilotNotice();
-                return { history, ...outcome };
+                if (controller.signal.aborted) return null;
+                return applyAutopilotResults(results);
             } finally {
                 if (autopilotController === controller) autopilotController = null;
             }
@@ -760,6 +785,7 @@
         if (!context) return { ok: false, reason: '配置无效', at: Date.now() };
         let episodeUrl = '';
         let searchMs = 0;
+        let lastForbidden = false;
         try {
             const queries = sites()[id]?.adult ? [null] : BENCHMARK_PROBE_QUERIES;
             for (const query of queries) {
@@ -782,12 +808,17 @@
                     if (episodeUrl) break;
                 }
                 if (episodeUrl) break;
+                lastForbidden = FORBIDDEN.test(String(data?.msg || ''));
             }
         } catch (error) {
             if (signal?.aborted) throw error;
             return { ok: false, reason: UNREACHABLE, at: Date.now() };
         }
-        if (!episodeUrl) return { ok: false, reason: '搜不到可播放的视频', searchMs, at: Date.now() };
+        if (!episodeUrl) {
+            return lastForbidden
+                ? { ok: false, reason: '已关闭关键词搜索', healthStatus: 'forbidden', searchMs, at: Date.now() }
+                : { ok: false, reason: '搜不到可播放的视频', searchMs, at: Date.now() };
+        }
         if (light || !window.SourceSpeed?.probeEpisodeUrl) return { ok: true, searchOk: true, searchMs, kbps: 0, at: Date.now() };
         try {
             const speed = await window.SourceSpeed.probeEpisodeUrl(episodeUrl, { signal, quick: true });
@@ -1007,12 +1038,21 @@
             if (navigator.onLine === false || isAuthBlocked()) return;
             const store = readJson(BENCHMARK_STORE_KEY, null);
             const benchmarkTask = !store?.at
-                ? optimize({ mode: 'first-run' }).catch(error => console.warn('自动优选失败:', error))
+                ? optimize({ mode: 'first-run' }).catch(error => {
+                    console.warn('自动优选失败:', error);
+                    return null;
+                })
                 : Date.now() - store.at > WEEK_MS
-                    ? optimize({ mode: 'weekly' }).catch(error => console.warn('每周测速失败:', error))
+                    ? optimize({ mode: 'weekly' }).catch(error => {
+                        console.warn('每周测速失败:', error);
+                        return null;
+                    })
                     : Promise.resolve(null);
-            void benchmarkTask.finally(() => {
+            void benchmarkTask.then(outcome => {
                 if (navigator.onLine === false || isAuthBlocked()) return;
+                if (outcome && !outcome.aborted && !outcome.outage && syncHistoryFromBenchmark(outcome.results)) {
+                    return;
+                }
                 void runAutopilot().catch(error => console.warn('资源站自动体检失败:', error));
             });
         }, FIRST_RUN_DELAY_MS);
