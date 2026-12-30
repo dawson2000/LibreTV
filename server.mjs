@@ -1,5 +1,6 @@
 import http from 'node:http';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { handleApi } from './server-api/api.mjs';
@@ -19,9 +20,10 @@ import {
   HSTS_HEADER,
   PERMISSIONS_POLICY,
   PROXY_CONTENT_SECURITY_POLICY,
+  buildProxyCacheControl,
   getTargetReferer,
   isActiveContentMediaType,
-  normalizePrivateCacheControl
+  isUpstreamAuthStatus
 } from './server-api/proxy-headers.mjs';
 import {
   SESSION_COOKIE_NAME,
@@ -96,12 +98,83 @@ function parseBooleanEnv(raw) {
   return ['1', 'true', 'yes', 'on'].includes(String(raw ?? '').trim().toLowerCase());
 }
 
+function normalizeIpAddress(raw) {
+  let ip = String(raw || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const zoneIndex = ip.indexOf('%');
+  if (zoneIndex !== -1) ip = ip.slice(0, zoneIndex);
+  if (ip.startsWith('::ffff:')) {
+    const mapped = ip.slice(7);
+    if (net.isIPv4(mapped)) return mapped;
+  }
+  return ip;
+}
+
+function addLoopbackSubnets(blockList) {
+  blockList.addSubnet('127.0.0.0', 8, 'ipv4');
+  blockList.addAddress('::1', 'ipv6');
+}
+
+function addPrivateSubnets(blockList) {
+  addLoopbackSubnets(blockList);
+  blockList.addSubnet('10.0.0.0', 8, 'ipv4');
+  blockList.addSubnet('172.16.0.0', 12, 'ipv4');
+  blockList.addSubnet('192.168.0.0', 16, 'ipv4');
+  blockList.addSubnet('fc00::', 7, 'ipv6');
+  blockList.addSubnet('fe80::', 10, 'ipv6');
+}
+
 function parseTrustProxySetting(raw) {
   const value = String(raw ?? '').trim().toLowerCase();
-  if (!value) return 'auto';
-  if (['1', 'true', 'yes', 'on'].includes(value)) return 'always';
-  if (['0', 'false', 'no', 'off'].includes(value)) return 'never';
-  return 'auto';
+  if (!value || value === 'auto') return { mode: 'loopback', list: null };
+  if (['1', 'true', 'yes', 'on', '*'].includes(value)) return { mode: 'always', list: null };
+  if (['0', 'false', 'no', 'off'].includes(value)) return { mode: 'never', list: null };
+
+  const blockList = new net.BlockList();
+  let count = 0;
+  for (const rawEntry of value.split(',')) {
+    const entry = rawEntry.trim();
+    if (!entry) continue;
+    if (entry === 'loopback') {
+      addLoopbackSubnets(blockList);
+      count++;
+      continue;
+    }
+    if (entry === 'private') {
+      addPrivateSubnets(blockList);
+      count++;
+      continue;
+    }
+    const slash = entry.indexOf('/');
+    if (slash !== -1) {
+      const ipPart = normalizeIpAddress(entry.slice(0, slash));
+      const prefixStr = entry.slice(slash + 1).trim();
+      if (!/^\d+$/.test(prefixStr)) continue;
+      const prefix = Number(prefixStr);
+      const family = net.isIP(ipPart);
+      if (family === 4 && prefix >= 0 && prefix <= 32) {
+        blockList.addSubnet(ipPart, prefix, 'ipv4');
+        count++;
+      } else if (family === 6 && prefix >= 0 && prefix <= 128) {
+        blockList.addSubnet(ipPart, prefix, 'ipv6');
+        count++;
+      }
+      continue;
+    }
+    const ipPart = normalizeIpAddress(entry);
+    const family = net.isIP(ipPart);
+    if (family === 4) {
+      blockList.addAddress(ipPart, 'ipv4');
+      count++;
+    } else if (family === 6) {
+      blockList.addAddress(ipPart, 'ipv6');
+      count++;
+    }
+  }
+  if (count === 0) {
+    console.warn(`警告: TRUST_PROXY 配置无效，已回退为拒绝转发头`);
+    return { mode: 'never', list: null };
+  }
+  return { mode: 'list', list: blockList };
 }
 
 function parseCookieSecureSetting(raw) {
@@ -226,12 +299,26 @@ const proxyRateLimiter = createRateLimiter({
 const inFlightLogins = new Map();
 let activeApiV1Requests = 0;
 
-// 仅在显式开启 TRUST_PROXY 或来自本机回环反代连接时信任转发头，避免公网直连伪造
+// 仅在显式开启 TRUST_PROXY（1/true/private/IP 或 CIDR 列表）或来自本机回环反代连接时信任转发头，避免公网直连伪造
+function isTrustedProxyAddress(remoteAddress, setting = config.trustProxy) {
+  if (setting.mode === 'always') return true;
+  if (setting.mode === 'never') return false;
+  const raw = String(remoteAddress || '').trim().toLowerCase();
+  const normalized = normalizeIpAddress(raw);
+  if (!normalized) return false;
+  if (setting.mode === 'loopback') {
+    return LOOPBACK_ADDRESSES.has(raw) ||
+      normalized === '::1' ||
+      (net.isIPv4(normalized) && normalized.startsWith('127.'));
+  }
+  const family = net.isIP(normalized);
+  if (family === 4) return setting.list.check(normalized, 'ipv4');
+  if (family === 6) return setting.list.check(normalized, 'ipv6');
+  return false;
+}
+
 function isTrustedProxy(req) {
-  if (config.trustProxy === 'always') return true;
-  if (config.trustProxy === 'never') return false;
-  const remote = String(req.socket?.remoteAddress || '').trim().toLowerCase();
-  return LOOPBACK_ADDRESSES.has(remote);
+  return isTrustedProxyAddress(req.socket?.remoteAddress);
 }
 
 function getClientIp(req) {
@@ -239,6 +326,14 @@ function getClientIp(req) {
     const xff = String(req.headers['x-forwarded-for'] || '').trim();
     if (xff) {
       const parts = xff.split(',').map(part => part.trim()).filter(Boolean);
+      if (config.trustProxy.mode === 'list') {
+        for (let i = parts.length - 1; i >= 0; i--) {
+          const candidate = normalizeIpAddress(parts[i]);
+          if (candidate && !isTrustedProxyAddress(candidate)) {
+            return candidate;
+          }
+        }
+      }
       const rightmost = parts[parts.length - 1];
       if (rightmost) return rightmost.startsWith('::ffff:') ? rightmost.slice(7) : rightmost;
     }
@@ -479,15 +574,6 @@ function readJsonBody(req, limitBytes = AUTH_BODY_LIMIT_BYTES, timeoutMs = AUTH_
   });
 }
 
-function isLikelyApiUrl(urlString) {
-  try {
-    const pathname = new URL(urlString).pathname.toLowerCase();
-    return pathname.includes('/api') || pathname.includes('provide/vod');
-  } catch {
-    return false;
-  }
-}
-
 function parseDeclaredContentLength(rawHeader) {
   const value = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
   if (value === undefined || value === null) return null;
@@ -495,22 +581,6 @@ function parseDeclaredContentLength(rawHeader) {
   if (!/^\d+$/.test(trimmed)) return null;
   const parsed = Number(trimmed);
   return Number.isSafeInteger(parsed) ? parsed : null;
-}
-
-function buildProxyCacheControl(upstreamCacheControl, { statusCode, mediaType, probe, finalUrl }) {
-  if (probe || !statusCode || statusCode < 200 || statusCode >= 400) {
-    return 'no-store';
-  }
-  const isJsonOrApi = (
-    mediaType === 'application/json' ||
-    mediaType.endsWith('+json') ||
-    mediaType === 'text/json' ||
-    isLikelyApiUrl(finalUrl)
-  );
-  if (isJsonOrApi) {
-    return 'no-store';
-  }
-  return normalizePrivateCacheControl(upstreamCacheControl, 'private, no-cache');
 }
 
 function proxyResponseHeaders(upstreamHeaders, {
@@ -529,7 +599,6 @@ function proxyResponseHeaders(upstreamHeaders, {
   }
 
   const rawContentType = String(headers['content-type'] || '');
-  const mediaType = rawContentType.split(';')[0].trim().toLowerCase();
   if (isActiveContentMediaType(rawContentType)) {
     headers['content-type'] = 'text/plain; charset=utf-8';
   }
@@ -546,9 +615,10 @@ function proxyResponseHeaders(upstreamHeaders, {
 
   headers['cache-control'] = buildProxyCacheControl(upstreamHeaders?.['cache-control'], {
     statusCode,
-    mediaType,
+    contentType: rawContentType,
     probe,
-    finalUrl
+    finalUrl,
+    fallback: 'private, no-cache'
   });
   headers['x-content-type-options'] = 'nosniff';
   headers['content-security-policy'] = PROXY_CONTENT_SECURITY_POLICY;
@@ -573,11 +643,6 @@ function shouldRetryProxyError(error, statusCode, signal) {
 
 function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisconnected, registerCleanup }) {
   const { response: upstreamRes, destroyTransport, statusCode, finalUrl } = upstream;
-  const { stream: activeStream, decoders, codings, unsupported } = buildDecoderChain(
-    upstreamRes,
-    upstreamRes.headers?.['content-encoding']
-  );
-  const isCompressed = codings.length > 0;
   const maxBytes = probe ? Math.min(config.proxyMaxBytes, PROBE_MAX_BYTES) : config.proxyMaxBytes;
 
   let finished = false;
@@ -586,6 +651,9 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
   let streamedBytes = 0;
   let pausedForBackpressure = false;
   let idleTimer = null;
+  let drainTimer = null;
+  let decoders = [];
+  let onDrain = null;
 
   const clearIdleTimer = () => {
     if (idleTimer) {
@@ -594,10 +662,24 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
     }
   };
 
+  const clearDrainTimer = () => {
+    if (drainTimer) {
+      clearTimeout(drainTimer);
+      drainTimer = null;
+    }
+  };
+
+  const swallowUpstreamError = () => {};
+
   const destroyAll = () => {
     clearIdleTimer();
+    clearDrainTimer();
+    if (onDrain) res.removeListener('drain', onDrain);
     for (const decoder of decoders) {
       if (!decoder.destroyed) decoder.destroy();
+    }
+    if (upstreamRes.listenerCount('error') === 0) {
+      upstreamRes.on('error', swallowUpstreamError);
     }
     if (!upstreamRes.destroyed) upstreamRes.destroy();
     destroyTransport();
@@ -606,9 +688,44 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
   registerCleanup(destroyAll);
 
   if (isDisconnected() || controller.signal.aborted) {
+    finished = true;
     destroyAll();
     return;
   }
+
+  // 绝不向浏览器透传第三方上游 401/407，避免触发前端全站登出
+  if (isUpstreamAuthStatus(statusCode)) {
+    finished = true;
+    controller.abort();
+    destroyAll();
+    if (!res.headersSent) {
+      sendText(req, res, 502, errorText('上游资源鉴权失败', 'Bad Gateway'), { 'Cache-Control': 'no-store' });
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+    return;
+  }
+
+  // 在同步阶段立即检查上游流是否已中止或销毁，防止漏掉早于绑定触发的事件
+  if (upstreamRes.aborted || (upstreamRes.destroyed && !upstreamRes.complete) || upstreamRes.errored) {
+    finished = true;
+    controller.abort();
+    destroyAll();
+    if (!res.headersSent) {
+      sendText(req, res, 502, errorText('上游响应流中断', 'Bad Gateway'), { 'Cache-Control': 'no-store' });
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+    return;
+  }
+
+  const chain = buildDecoderChain(
+    upstreamRes,
+    upstreamRes.headers?.['content-encoding']
+  );
+  const { stream: activeStream, codings, unsupported } = chain;
+  decoders = chain.decoders;
+  const isCompressed = codings.length > 0;
 
   if (unsupported) {
     finished = true;
@@ -682,16 +799,40 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
     }
   };
 
+  const handleBackpressureTimeout = () => {
+    if (finished || exceeded) return;
+    finished = true;
+    controller.abort();
+    destroyAll();
+    if (!res.destroyed) {
+      res.destroy();
+    }
+  };
+
   const armIdleTimer = () => {
     clearIdleTimer();
     if (finished || exceeded || pausedForBackpressure || isDisconnected() || controller.signal.aborted) {
       return;
     }
     idleTimer = setTimeout(() => {
+      idleTimer = null;
       if (finished || exceeded || pausedForBackpressure) return;
       handleStreamError();
     }, config.proxyIdleTimeout);
     idleTimer.unref?.();
+  };
+
+  const armDrainTimer = () => {
+    clearDrainTimer();
+    if (finished || exceeded || !pausedForBackpressure || isDisconnected() || controller.signal.aborted) {
+      return;
+    }
+    drainTimer = setTimeout(() => {
+      drainTimer = null;
+      if (finished || exceeded || !pausedForBackpressure) return;
+      handleBackpressureTimeout();
+    }, config.proxyIdleTimeout);
+    drainTimer.unref?.();
   };
 
   upstreamRes.on('error', handleStreamError);
@@ -716,7 +857,8 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
     return;
   }
 
-  const onDrain = () => {
+  onDrain = () => {
+    clearDrainTimer();
     pausedForBackpressure = false;
     if (!finished && !exceeded && !isDisconnected() && !controller.signal.aborted) {
       armIdleTimer();
@@ -743,7 +885,6 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
       const remaining = maxBytes - streamedBytes;
       if (remaining <= 0) {
         finished = true;
-        res.removeListener('drain', onDrain);
         writeResponseHeaders();
         res.end();
         controller.abort();
@@ -754,7 +895,6 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
         const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
         streamedBytes += slice.length;
         finished = true;
-        res.removeListener('drain', onDrain);
         writeResponseHeaders();
         if (slice.length > 0) res.write(slice);
         res.end();
@@ -770,11 +910,15 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
     }
     writeResponseHeaders();
     if (!res.write(chunk)) {
+      const wasPaused = pausedForBackpressure;
       pausedForBackpressure = true;
       clearIdleTimer();
       activeStream.pause();
-      res.once('drain', onDrain);
-    } else {
+      if (!wasPaused) {
+        armDrainTimer();
+        res.once('drain', onDrain);
+      }
+    } else if (!pausedForBackpressure) {
       armIdleTimer();
     }
   });
@@ -785,7 +929,6 @@ function streamUpstreamResponse(upstream, { req, res, controller, probe, isDisco
       return;
     }
     finished = true;
-    res.removeListener('drain', onDrain);
     writeResponseHeaders();
     res.end();
     destroyAll();
@@ -1118,7 +1261,7 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
 
     const executeRequest = async () => {
       try {
-        const upstream = await fetchUpstreamWithRedirects(sanitizedTargetUrl, {
+        const result = await fetchUpstreamWithRedirects(sanitizedTargetUrl, {
           method: req.method,
           headersBuilder: currentUrl => {
             const headers = {
@@ -1136,18 +1279,39 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
           },
           timeout: config.timeout,
           signal: controller.signal,
-          registerCleanup
+          registerCleanup,
+          onFinalResponse: upstream => {
+            if (
+              upstream.statusCode >= 500 &&
+              upstream.statusCode < 600 &&
+              retries < maxRetries &&
+              shouldRetryProxyError(null, upstream.statusCode, controller.signal)
+            ) {
+              upstream.response.on('error', () => {});
+              upstream.response.resume();
+              upstream.response.destroy();
+              upstream.destroyTransport();
+              return { retry: true };
+            }
+            // 在收到上游最终响应的同一同步阶段立即绑定流事件并流式转发，消除跨 await 竞态
+            streamUpstreamResponse(upstream, {
+              req,
+              res,
+              controller,
+              probe,
+              isDisconnected: () => clientDisconnected,
+              registerCleanup
+            });
+            return { handled: true };
+          }
         });
 
-        if (upstream.statusCode >= 500 && upstream.statusCode < 600 && retries < maxRetries && shouldRetryProxyError(null, upstream.statusCode, controller.signal)) {
-          upstream.response.resume();
-          upstream.response.destroy();
-          upstream.destroyTransport();
+        if (result?.retry) {
           retries++;
           log(`重试请求 (${retries}/${maxRetries}): ${sanitizeUrlForLog(targetUrl)}`);
           return executeRequest();
         }
-        return upstream;
+        return result;
       } catch (error) {
         if (retries < maxRetries && shouldRetryProxyError(error, 0, controller.signal)) {
           retries++;
@@ -1158,15 +1322,7 @@ async function handleProxyRoute(req, res, rawPathname, searchParams) {
       }
     };
 
-    const upstream = await executeRequest();
-    streamUpstreamResponse(upstream, {
-      req,
-      res,
-      controller,
-      probe,
-      isDisconnected: () => clientDisconnected,
-      registerCleanup
-    });
+    await executeRequest();
   } catch (error) {
     if (clientDisconnected || controller.signal.aborted || isAbortError(error, controller.signal)) {
       return;
@@ -1359,7 +1515,10 @@ async function handleRequest(req, res) {
     }
     const configured = Boolean(canonicalHash);
     const authenticated = configured ? await hasValidSession(req) : false;
-    sendJson(req, res, 200, { configured, authenticated }, { 'Cache-Control': 'no-store' });
+    const payload = config.stealthMode && authenticated
+      ? { configured, authenticated, stealth: true }
+      : { configured, authenticated };
+    sendJson(req, res, 200, payload, { 'Cache-Control': 'no-store' });
     return;
   }
 

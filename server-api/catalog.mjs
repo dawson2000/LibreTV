@@ -293,7 +293,7 @@ async function queryAll(codes, title, fetchText, outerSignal) {
     try {
       const list = (await querySource(source, { wd: searchTerm(title) }, fetchText, controller.signal)).filter(item => !notFeature(item));
       if (!controller.signal.aborted) items.push(...list);
-      if (!timer && !controller.signal.aborted && list.some(item => normalizeTitle(item.vod_name) === wanted)) {
+      if (!timer && !controller.signal.aborted && list.some(item => episodesOf(item).length > 0 && normalizeTitle(item.vod_name) === wanted)) {
         timer = setTimeout(() => {
           controller.abort();
           finish();
@@ -313,22 +313,61 @@ async function queryAll(codes, title, fetchText, outerSignal) {
   return { items: [...items], failed };
 }
 
+function matchesSearchCriteria(groups, { kind = null, year = null, yearSlack = 0, excluded = null, hasCandidate = null } = {}) {
+  const excludedSet = excluded instanceof Set
+    ? excluded
+    : (Array.isArray(excluded) ? new Set(excluded) : null);
+
+  let candidates = groups.map(group => ({ group, info: summarize(group) }));
+  if (kind) {
+    candidates = candidates.filter(({ info }) => info.kind === kind);
+  }
+  if (year) {
+    const within = slack => candidates.filter(({ group }) => group.some(item => {
+      const itemYear = Number(SearchFilter.yearOf(item));
+      return itemYear && Math.abs(itemYear - year) <= slack;
+    }));
+    const same = within(0);
+    candidates = same.length || !yearSlack ? same : within(yearSlack);
+  }
+  if (excludedSet && excludedSet.size > 0) {
+    candidates = candidates.filter(({ group }) => group.some(item => !excludedSet.has(idOf(item))));
+  }
+  if (!candidates.length) return false;
+  if (typeof hasCandidate === 'function') {
+    return Boolean(hasCandidate(groups));
+  }
+  return true;
+}
+
 // 返回合并后的片目。所有源都连不上时抛错，和「没有这部片」区分开
-export async function searchTitles(title, fetchText, signal) {
+export async function searchTitles(title, fetchText, signal, options = {}) {
   const query = normalizeTitle(title);
   if (!query) return [];
   const snapshot = { first: [...sources.first], then: [...sources.then] };
-  const relevant = items => items.filter(item => [item.vod_name, item.vod_sub].some(name => normalizeTitle(name).includes(query)));
-  let { items, failed } = await queryAll(snapshot.first, title, fetchText, signal);
-  let found = relevant(items);
-  if (!found.length && !signal?.aborted) {
-    const more = await queryAll(snapshot.then, title, fetchText, signal);
-    found = relevant(more.items);
-    if (!found.length && failed + more.failed === snapshot.first.length + snapshot.then.length) {
+  const relevantPlayable = items => items.filter(item =>
+    episodesOf(item).length > 0 &&
+    [item.vod_name, item.vod_sub].some(name => normalizeTitle(name).includes(query))
+  );
+  const buildGroups = items => SearchFilter.apply(groupItems(items, snapshot), title).map(entry => entry.group);
+
+  const firstRes = await queryAll(snapshot.first, title, fetchText, signal);
+  const firstFound = relevantPlayable(firstRes.items);
+  let groups = buildGroups(firstFound);
+
+  const hasUsable = groups.length > 0 && matchesSearchCriteria(groups, options);
+  if (!hasUsable && !signal?.aborted) {
+    const more = snapshot.then.length > 0
+      ? await queryAll(snapshot.then, title, fetchText, signal)
+      : { items: [], failed: 0 };
+    const combined = [...firstFound, ...relevantPlayable(more.items)];
+    groups = buildGroups(combined);
+    const totalSources = snapshot.first.length + snapshot.then.length;
+    if (!groups.length && totalSources > 0 && firstRes.failed + more.failed === totalSources) {
       throw Object.assign(new Error('所有资源站都没有响应'), { code: 'upstream_unavailable' });
     }
   }
-  return SearchFilter.apply(groupItems(found, snapshot), title).map(entry => entry.group);
+  return groups;
 }
 
 const kindFamily = item => {

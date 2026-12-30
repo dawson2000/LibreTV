@@ -49,6 +49,12 @@ export const PERMISSIONS_POLICY = 'camera=(), microphone=(), geolocation=()';
 export const PROXY_CONTENT_SECURITY_POLICY = "sandbox; default-src 'none'";
 export const ACTIVE_CONTENT_MEDIA_TYPE_RE = /(?:html|xml|javascript|ecmascript)/i;
 export const NO_STORE_CONTENT_TYPE_RE = /json|xml|text\/event-stream/i;
+export const UPSTREAM_AUTH_STATUSES = Object.freeze(new Set([401, 407]));
+const MAX_AGE_DIRECTIVE_RE = /^max-age\s*=\s*"?(\d+)"?$/i;
+
+export function isUpstreamAuthStatus(status) {
+  return UPSTREAM_AUTH_STATUSES.has(Number(status));
+}
 
 export function getMediaType(contentType) {
   return String(contentType || '').split(';')[0].trim().toLowerCase();
@@ -63,7 +69,37 @@ export function isNoStoreContentType(contentType) {
   return NO_STORE_CONTENT_TYPE_RE.test(getMediaType(contentType));
 }
 
-export function normalizePrivateCacheControl(value, fallback = 'private, no-cache') {
+export function isLikelyApiUrl(urlString) {
+  if (!urlString) return false;
+  try {
+    const parsed = urlString instanceof URL ? urlString : new URL(String(urlString));
+    const pathname = parsed.pathname.toLowerCase();
+    if (pathname.includes('/api') || pathname.includes('provide/vod')) {
+      return true;
+    }
+    const ac = (parsed.searchParams.get('ac') || '').trim().toLowerCase();
+    return ac === 'videolist' || ac === 'detail';
+  } catch {
+    return false;
+  }
+}
+
+export function parseMaxAgeSeconds(cacheControl) {
+  const raw = Array.isArray(cacheControl) ? cacheControl.join(', ') : String(cacheControl || '').trim();
+  if (!raw) return null;
+  let minValue = null;
+  for (const part of raw.split(',')) {
+    const match = MAX_AGE_DIRECTIVE_RE.exec(part.trim());
+    if (!match) continue;
+    const secs = Number(match[1]);
+    if (Number.isSafeInteger(secs) && secs >= 0) {
+      minValue = minValue === null ? secs : Math.min(minValue, secs);
+    }
+  }
+  return minValue;
+}
+
+export function normalizePrivateCacheControl(value, fallback = 'private, no-cache', { maxAgeCap } = {}) {
   const raw = Array.isArray(value) ? value.join(', ') : String(value || '').trim();
   if (!raw) return fallback;
   const directives = raw
@@ -73,6 +109,8 @@ export function normalizePrivateCacheControl(value, fallback = 'private, no-cach
   if (directives.some(d => d.toLowerCase() === 'no-store')) {
     return 'no-store';
   }
+  const hasCap = typeof maxAgeCap === 'number' && Number.isFinite(maxAgeCap) && maxAgeCap >= 0;
+  const capSecs = hasCap ? Math.floor(maxAgeCap) : null;
   const safeDirectives = [];
   for (const directive of directives) {
     const lower = directive.toLowerCase();
@@ -85,12 +123,61 @@ export function normalizePrivateCacheControl(value, fallback = 'private, no-cach
     ) {
       continue;
     }
+    const maxAgeMatch = MAX_AGE_DIRECTIVE_RE.exec(directive);
+    if (maxAgeMatch && capSecs !== null) {
+      const secs = Number(maxAgeMatch[1]);
+      if (Number.isSafeInteger(secs) && secs > capSecs) {
+        safeDirectives.push(`max-age=${capSecs}`);
+        continue;
+      }
+    }
     safeDirectives.push(directive);
   }
   if (safeDirectives.length === 0) {
     return fallback;
   }
   return `private, ${safeDirectives.join(', ')}`;
+}
+
+export function buildProxyCacheControl(upstreamCacheControl, {
+  statusCode = 200,
+  contentType = '',
+  mediaType = '',
+  finalUrl = '',
+  probe = false,
+  range = false,
+  fallback = 'private, no-cache',
+  maxAgeCap = null
+} = {}) {
+  if (probe || range || !statusCode || statusCode < 200 || statusCode >= 400) {
+    return 'no-store';
+  }
+  const resolvedType = contentType || mediaType;
+  if (isNoStoreContentType(resolvedType) || isLikelyApiUrl(finalUrl)) {
+    return 'no-store';
+  }
+  return normalizePrivateCacheControl(upstreamCacheControl, fallback, { maxAgeCap });
+}
+
+export function resolveKvCacheTtl(upstreamCacheControl, { maxTtl = 86400, minTtl = 60 } = {}) {
+  const cap = Number.isFinite(maxTtl) ? Math.floor(maxTtl) : 0;
+  const floor = Number.isFinite(minTtl) && minTtl > 0 ? Math.floor(minTtl) : 60;
+  if (cap < floor) return 0;
+  const raw = Array.isArray(upstreamCacheControl)
+    ? upstreamCacheControl.join(', ')
+    : String(upstreamCacheControl || '').trim();
+  if (raw && /\b(?:no-store|no-cache|private)\b/i.test(raw)) {
+    return 0;
+  }
+  const maxAge = parseMaxAgeSeconds(raw);
+  if (maxAge !== null) {
+    if (maxAge < floor) return 0;
+    return Math.min(maxAge, cap);
+  }
+  if (raw && /\bmust-revalidate\b/i.test(raw)) {
+    return 0;
+  }
+  return cap;
 }
 
 export function getTargetReferer(targetUrl) {

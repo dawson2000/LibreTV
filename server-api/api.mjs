@@ -128,9 +128,19 @@ function readParams(route, query, apiKey = '') {
 
 const upstream = error => new ApiError(502, 'upstream_unavailable', '资源站暂时没有响应', '稍后重试一次；仍失败就告诉用户片源暂时不可用', { detail: String(error?.message || '').slice(0, 120) });
 
-async function findGroups(title, params, fetchText, yearSlack = 0, signal) {
+async function findGroups(title, params, fetchText, yearSlack = 0, signal, options = {}) {
   let groups;
-  try { groups = await catalog.searchTitles(title, fetchText, signal); } catch (error) { throw upstream(error); }
+  try {
+    groups = await catalog.searchTitles(title, fetchText, signal, {
+      kind: params.kind || null,
+      year: params.year || null,
+      yearSlack,
+      excluded: options.excluded || null,
+      hasCandidate: options.hasCandidate || null
+    });
+  } catch (error) {
+    throw upstream(error);
+  }
   const found = groups.map(group => ({ group, info: catalog.summarize(group) })).filter(({ info }) => !params.kind || info.kind === params.kind);
   if (!params.year) return found;
   const within = slack => found.filter(({ group }) => group.some(item => {
@@ -165,8 +175,8 @@ async function detail(params, { fetchText, signal }) {
 
 const queryPath = (path, params) => `/api/v1${path}?${new URLSearchParams(Object.entries(params).filter(([, value]) => value !== null && value !== undefined && value !== ''))}`;
 
-async function resolveLinesByTitle({ title, year, kind, episode }, fetchText, signal) {
-  const found = await findGroups(title, { year, kind }, fetchText, 1, signal); // 豆瓣和资源站登记的年份常差一年
+async function resolveLinesByTitle({ title, year, kind, episode, excluded }, fetchText, signal) {
+  const found = await findGroups(title, { year, kind }, fetchText, 1, signal, { excluded }); // 豆瓣和资源站登记的年份常差一年
   if (!found.length) throw new ApiError(404, 'not_found', `没有找到《${title}》`, '检查片名，或去掉年份和类别再试；也可以先用 search 搜片名的一部分');
   const name = catalog.normalizeTitle(title);
   // 依次看：片名完全相同；没说第几季就当第一季；别名相同
@@ -215,7 +225,8 @@ async function play(params, { fetchText, signal }) {
           title: params.fallback_title,
           year: params.fallback_year,
           kind: params.fallback_kind,
-          episode: fallbackEpisode
+          episode: fallbackEpisode,
+          excluded
         }, fetchText, signal)).filter(line => !excluded.has(catalog.idOf(line.item)));
         if (!fallbackLines.length) throw new ApiError(404, 'no_more_lines', '没有其他线路了', '去掉 exclude 可以从第一条线路重新开始');
         return playback(await firstPlayable(fallbackLines, params, fetchText, signal), params, excluded);
@@ -242,17 +253,34 @@ async function play(params, { fetchText, signal }) {
       }
     }
 
-    const found = await findGroups(own.vod_name, {}, fetchText, 0, signal).catch(() => []);
-    const group = findMatchingGroup(found, params.id, own);
-    const wanted = episodes[at].name;
-    const lines = [];
-    for (const item of group) {
-      const candidateId = catalog.idOf(item);
-      if (candidateId === params.id || excluded.has(candidateId)) continue;
-      const list = catalog.episodesOf(item);
-      const same = episodes.length === 1 && list.length === 1 ? 0 : catalog.findEpisode(list, wanted || String(at + 1));
-      if (list[same]) lines.push({ item, episodes: list, at: same });
-    }
+    const extractAlternativeLines = candidateGroups => {
+      const group = findMatchingGroup(candidateGroups, params.id, own);
+      const wanted = episodes[at].name;
+      const altLines = [];
+      for (const item of group) {
+        const candidateId = catalog.idOf(item);
+        if (candidateId === params.id || excluded.has(candidateId)) continue;
+        const list = catalog.episodesOf(item);
+        const same = episodes.length === 1 && list.length === 1 ? 0 : catalog.findEpisode(list, wanted || String(at + 1));
+        if (list[same]) altLines.push({ item, episodes: list, at: same });
+      }
+      return altLines;
+    };
+
+    const switchExcluded = new Set(excluded);
+    switchExcluded.add(params.id);
+    const switchOptions = {
+      excluded: switchExcluded,
+      hasCandidate: rawGroups => extractAlternativeLines(rawGroups.map(group => ({ group, info: catalog.summarize(group) }))).length > 0
+    };
+
+    const found = excluded.has(params.id)
+      ? await findGroups(own.vod_name, {}, fetchText, 0, signal, switchOptions)
+      : await findGroups(own.vod_name, {}, fetchText, 0, signal, switchOptions).catch(error => {
+        if (signal?.aborted) throw error;
+        return [];
+      });
+    const lines = extractAlternativeLines(found);
 
     if (lines.length) {
       const chosen = await firstPlayable(lines, params, fetchText, signal);
@@ -280,7 +308,8 @@ async function play(params, { fetchText, signal }) {
     title: params.title,
     year: params.year,
     kind: params.kind,
-    episode: params.episode
+    episode: params.episode,
+    excluded
   }, fetchText, signal)).filter(line => !excluded.has(catalog.idOf(line.item)));
   if (!lines.length) throw new ApiError(404, 'no_more_lines', '没有其他线路了', '去掉 exclude 可以从第一条线路重新开始');
   return playback(await firstPlayable(lines, params, fetchText, signal), params, excluded);
