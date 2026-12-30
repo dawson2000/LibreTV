@@ -15,6 +15,8 @@ let customAPIs = readStoredArray('customAPIs', []); // 存储自定义API列表
 let currentEpisodeIndex = 0;
 // 添加当前视频的所有集数
 let currentEpisodes = [];
+let currentEpisodeNames = [];
+let currentVideoMeta = { year: '', kind: '' };
 // 添加当前视频的标题
 let currentVideoTitle = '';
 let currentSearchResults = [];
@@ -1128,7 +1130,21 @@ function movieSourceName(sourceCode) {
     return sourceCode;
 }
 
-function renderMovieSourcePanel(session) {
+function normalizeVideoMeta(yearValue = '', typeValue = '') {
+    const rawYear = String(yearValue || '').match(/(?:19|20)\d{2}/)?.[0] || '';
+    const rawKind = /片|电影|movie/i.test(String(typeValue || ''))
+        ? 'movie'
+        : /剧|tv|series/i.test(String(typeValue || ''))
+            ? 'tv'
+            : '';
+    if (window.QuickPlay?.logic?.identity) {
+        const info = window.QuickPlay.logic.identity({ vod_year: yearValue, type_name: typeValue });
+        return { year: info.year || rawYear, kind: info.kind || rawKind };
+    }
+    return { year: rawYear, kind: rawKind };
+}
+
+function getBestMovieSourceIndex(session) {
     let bestIndex = -1;
     let bestScore = 0;
     session.entries.forEach((entry, index) => {
@@ -1138,24 +1154,34 @@ function renderMovieSourcePanel(session) {
             bestIndex = index;
         }
     });
+    return bestIndex;
+}
+
+function describeMovieSourceEntry(entry) {
+    let status = '测速中…';
+    let statusClass = 'pending';
+    let title = '';
+    if (entry.status === 'ok') {
+        const described = window.SourceSpeed.describeResult(entry.speed);
+        status = described.label;
+        title = described.title;
+        statusClass = { smooth: 'good', ok: 'medium', slow: 'poor' }[entry.speed.verdict] || 'good';
+    } else if (entry.status === 'missing') {
+        status = '无同名影片';
+        statusClass = 'unavailable';
+    } else if (entry.status === 'error') {
+        status = entry.error || '测速失败';
+        statusClass = 'unmeasured';
+    }
+    return { status, statusClass, title };
+}
+
+function renderMovieSourcePanel(session) {
+    const bestIndex = getBestMovieSourceIndex(session);
     const options = session.entries.map((entry, index) => {
-        let status = '测速中…';
-        let statusClass = 'pending';
-        let title = '';
-        if (entry.status === 'ok') {
-            const described = window.SourceSpeed.describeResult(entry.speed);
-            status = described.label;
-            title = described.title;
-            statusClass = { smooth: 'good', ok: 'medium', slow: 'poor' }[entry.speed.verdict] || 'good';
-        } else if (entry.status === 'missing') {
-            status = '无同名影片';
-            statusClass = 'unavailable';
-        } else if (entry.status === 'error') {
-            status = entry.error || '测速失败';
-            statusClass = 'unmeasured';
-        }
+        const { status, statusClass, title } = describeMovieSourceEntry(entry);
         const isBest = index === bestIndex;
-        return `<button type="button" class="source-probe-option ${index === session.selectedIndex ? 'is-active' : ''} ${isBest ? 'is-best' : ''}"
+        return `<button type="button" data-source-code="${escapeHtmlAttr(entry.sourceCode)}" class="source-probe-option ${index === session.selectedIndex ? 'is-active' : ''} ${isBest ? 'is-best' : ''}"
                     onclick="selectMovieSource(${index})" ${entry.vodId ? '' : 'disabled'} ${title ? `title="${escapeHtmlAttr(title)}"` : ''}>
                     <span class="source-probe-name">${escapeHtmlAttr(entry.name)}${isBest ? '<span class="source-probe-best">推荐</span>' : ''}</span>
                     <span class="source-probe-status ${statusClass}">${escapeHtmlAttr(status)}</span>
@@ -1169,10 +1195,104 @@ function renderMovieSourcePanel(session) {
             </section>`;
 }
 
+function applyMovieSourceButtonState(btn, entry, index, isActive, isBest) {
+    const { status, statusClass, title } = describeMovieSourceEntry(entry);
+    btn.disabled = !entry.vodId;
+    btn.classList?.add?.('source-probe-option');
+    btn.classList?.toggle?.('is-active', isActive);
+    btn.classList?.toggle?.('is-best', isBest);
+    const nextOnclick = `selectMovieSource(${index})`;
+    if (btn.getAttribute?.('onclick') !== nextOnclick) {
+        btn.setAttribute?.('onclick', nextOnclick);
+    }
+    if (title) {
+        if (btn.getAttribute?.('title') !== title) btn.setAttribute?.('title', title);
+    } else if (btn.getAttribute?.('title')) {
+        btn.removeAttribute?.('title');
+    }
+
+    let nameEl = btn.querySelector?.('.source-probe-name');
+    if (!nameEl) {
+        nameEl = document.createElement('span');
+        nameEl.className = 'source-probe-name';
+        btn.appendChild(nameEl);
+    }
+    const existingBadge = nameEl.querySelector?.('.source-probe-best');
+    const firstNode = nameEl.firstChild;
+    if (firstNode && firstNode.nodeType === 3) {
+        if (firstNode.nodeValue !== entry.name) firstNode.nodeValue = entry.name;
+    } else if (typeof document.createTextNode === 'function') {
+        const labelNode = document.createTextNode(entry.name);
+        if (existingBadge) nameEl.insertBefore(labelNode, existingBadge);
+        else nameEl.appendChild(labelNode);
+    } else if (!existingBadge) {
+        nameEl.textContent = entry.name;
+    }
+    if (isBest && !existingBadge) {
+        const badge = document.createElement('span');
+        badge.className = 'source-probe-best';
+        badge.textContent = '推荐';
+        nameEl.appendChild(badge);
+    } else if (!isBest && existingBadge) {
+        existingBadge.remove();
+    }
+
+    let statusEl = btn.querySelector?.('.source-probe-status');
+    if (!statusEl) {
+        statusEl = document.createElement('span');
+        btn.appendChild(statusEl);
+    }
+    const nextStatusClass = `source-probe-status ${statusClass}`;
+    if (statusEl.className !== nextStatusClass) statusEl.className = nextStatusClass;
+    if (statusEl.textContent !== status) statusEl.textContent = status;
+}
+
 function refreshMovieSourcePanel(session) {
     if (activeMovieSourceSession !== session) return;
     const panel = document.getElementById('movieSourcePanel');
-    if (panel) panel.outerHTML = renderMovieSourcePanel(session);
+    if (!panel) {
+        const modalContent = document.getElementById('modalContent');
+        if (modalContent?.insertAdjacentHTML) {
+            modalContent.insertAdjacentHTML('afterbegin', renderMovieSourcePanel(session));
+        }
+        return;
+    }
+    const optionsWrap = panel.querySelector?.('.source-probe-options');
+    if (!optionsWrap) return;
+
+    const bestIndex = getBestMovieSourceIndex(session);
+    const existingByCode = new Map();
+    for (const btn of optionsWrap.querySelectorAll?.('button[data-source-code]') || []) {
+        const code = btn.dataset?.sourceCode ?? btn.getAttribute?.('data-source-code');
+        if (code !== null && code !== undefined && code !== '') {
+            existingByCode.set(code, btn);
+        }
+    }
+
+    session.entries.forEach((entry, index) => {
+        let btn = existingByCode.get(entry.sourceCode);
+        if (btn) {
+            existingByCode.delete(entry.sourceCode);
+        } else {
+            btn = document.createElement('button');
+            btn.type = 'button';
+            btn.dataset.sourceCode = entry.sourceCode;
+            btn.setAttribute?.('data-source-code', entry.sourceCode);
+        }
+        applyMovieSourceButtonState(btn, entry, index, index === session.selectedIndex, index === bestIndex);
+        const currentAtSlot = optionsWrap.children?.[index] || null;
+        if (currentAtSlot !== btn) {
+            if (typeof optionsWrap.insertBefore === 'function') {
+                optionsWrap.insertBefore(btn, currentAtSlot);
+            } else {
+                optionsWrap.appendChild?.(btn);
+            }
+        }
+    });
+
+    for (const staleBtn of existingByCode.values()) {
+        staleBtn.remove?.();
+    }
 }
 
 function movieDetailParams(sourceCode) {
@@ -1186,14 +1306,25 @@ function movieDetailParams(sourceCode) {
 
 function loadMovieSourceDetail(session, entry) {
     if (!entry.detailPromise) {
-        const params = movieDetailParams(entry.sourceCode);
-        entry.detailPromise = fetch(`/api/detail?id=${encodeURIComponent(entry.vodId)}${params}&_t=${Date.now()}`, {
+        let params;
+        try {
+            params = movieDetailParams(entry.sourceCode);
+        } catch (error) {
+            return Promise.reject(error);
+        }
+        const promise = fetch(`/api/detail?id=${encodeURIComponent(entry.vodId)}${params}&_t=${Date.now()}`, {
             signal: session.controller.signal
         }).then(async response => {
             if (response.status === 401) window.handleAuthExpired?.();
             if (!response.ok) throw new Error(`详情请求失败 (${response.status})`);
             return response.json();
+        }).catch(error => {
+            if (entry.detailPromise === promise) {
+                entry.detailPromise = null;
+            }
+            throw error;
         });
+        entry.detailPromise = promise;
     }
     return entry.detailPromise;
 }
@@ -1341,6 +1472,10 @@ async function showDetails(id, vod_name, sourceCode) {
     const { session, isNew } = createMovieSourceSession(id, vod_name, sourceCode);
     const entry = session.entries[session.selectedIndex];
     const requestId = ++movieDetailRequestId;
+    const originalItem = currentSearchResults.find(item =>
+        item.source_code === sourceCode && String(item.vod_id) === String(id));
+    currentEpisodeNames = [];
+    currentVideoMeta = normalizeVideoMeta(session.year || originalItem?.vod_year || '', originalItem?.type_name || '');
     const modal = document.getElementById('modal');
     const modalTitle = document.getElementById('modalTitle');
     const modalContent = document.getElementById('modalContent');
@@ -1389,8 +1524,15 @@ async function showDetails(id, vod_name, sourceCode) {
             }
 
             currentEpisodes = data.episodes;
-            localStorage.setItem('currentEpisodeNames', JSON.stringify(data.episodeNames || []));
-            window.EpisodeContext?.write({source:sourceCode, id, episodes:data.episodes, episodeNames:data.episodeNames || []});
+            currentEpisodeNames = Array.isArray(data.episodeNames) ? data.episodeNames : [];
+            const detailMeta = normalizeVideoMeta(data.videoInfo?.year || '', data.videoInfo?.type || '');
+            const searchMeta = normalizeVideoMeta(session.year || originalItem?.vod_year || '', originalItem?.type_name || '');
+            currentVideoMeta = {
+                year: detailMeta.year || searchMeta.year || '',
+                kind: detailMeta.kind || searchMeta.kind || ''
+            };
+            localStorage.setItem('currentEpisodeNames', JSON.stringify(currentEpisodeNames));
+            window.EpisodeContext?.write({source:sourceCode, id, episodes:data.episodes, episodeNames:currentEpisodeNames});
             currentEpisodeIndex = 0;
 
             detailBody.innerHTML = `
@@ -1432,7 +1574,7 @@ async function showDetails(id, vod_name, sourceCode) {
 }
 
 // 播放视频：直接跳转到 player.html，避免 watch.html 中间跳转延迟
-function playVideo(url, vod_name, sourceCode, episodeIndex = 0, vodId = '') {
+function playVideo(url, vod_name, sourceCode, episodeIndex = 0, vodId = '', meta = null) {
     // 强化的密码保护校验
     try {
         if (window.ensurePasswordProtection) {
@@ -1457,6 +1599,20 @@ function playVideo(url, vod_name, sourceCode, episodeIndex = 0, vodId = '') {
     playerUrlObj.searchParams.set('index', String(episodeIndex));
     playerUrlObj.searchParams.set('title', vod_name || '');
     playerUrlObj.searchParams.set('returnUrl', currentPath);
+
+    const metaInfo = meta && typeof meta === 'object' ? meta : {};
+    const resolvedYear = metaInfo.year !== undefined
+        ? (normalizeVideoMeta(metaInfo.year, '').year || String(metaInfo.year || '').trim())
+        : (currentVideoMeta?.year || '');
+    const resolvedKind = metaInfo.kind !== undefined
+        ? String(metaInfo.kind || '').trim()
+        : (currentVideoMeta?.kind || '');
+    const resolvedEpisodeName = metaInfo.episodeName !== undefined
+        ? String(metaInfo.episodeName || '').trim()
+        : String(currentEpisodeNames?.[episodeIndex] || '').trim();
+    if (resolvedYear) playerUrlObj.searchParams.set('year', resolvedYear);
+    if (resolvedKind) playerUrlObj.searchParams.set('kind', resolvedKind);
+    if (resolvedEpisodeName) playerUrlObj.searchParams.set('episodeName', resolvedEpisodeName);
 
     // 保存当前状态到localStorage
     try {

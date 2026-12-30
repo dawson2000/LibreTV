@@ -449,9 +449,63 @@ body {
     transform: translateY(-2px);
 }
 
+.history-item:focus-visible {
+    outline: 2px solid rgba(139, 92, 246, 0.7);
+    outline-offset: 2px;
+}
+
 .history-info {
-    padding: 10px;
+    padding: 10px 2rem 10px 10px;
     min-height: 70px;
+}
+
+/* 触屏/窄屏/TV 默认可见的操作按钮（如历史记录与豆瓣标签删除按钮），仅在支持悬停的桌面隐藏 */
+.touch-visible-action {
+    opacity: 0.72;
+    transition: opacity 0.2s ease;
+}
+
+.touch-visible-action:hover,
+.touch-visible-action:focus,
+.touch-visible-action:focus-visible {
+    opacity: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .touch-visible-action {
+        opacity: 0;
+    }
+
+    .group:hover .touch-visible-action,
+    .group:focus-within .touch-visible-action,
+    .touch-visible-action:focus,
+    .touch-visible-action:focus-visible {
+        opacity: 1;
+    }
+}
+
+@media (max-width: 640px) {
+    .touch-visible-action {
+        opacity: 0.72;
+    }
+
+    .touch-visible-action:hover,
+    .touch-visible-action:focus,
+    .touch-visible-action:focus-visible {
+        opacity: 1;
+    }
+}
+
+html.tv-mode .touch-visible-action,
+body.tv-mode .touch-visible-action {
+    opacity: 0.85;
+}
+
+html.tv-mode .touch-visible-action:focus,
+html.tv-mode .touch-visible-action:focus-visible,
+body.tv-mode .touch-visible-action:focus,
+body.tv-mode .touch-visible-action:focus-visible {
+    opacity: 1;
 }
 
 .history-title {

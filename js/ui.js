@@ -647,10 +647,14 @@ function loadViewingHistory() {
 
         // 构建历史记录项HTML，添加删除按钮，需要放在position:relative的容器中
         return `
-            <div class="history-item cursor-pointer relative group" onclick="playFromHistory(${inlineJsArg(item.url)}, ${inlineJsArg(item.title)}, ${Number(item.episodeIndex) || 0}, ${Number(item.playbackPosition) || 0})">
-                <button onclick="event.stopPropagation(); deleteHistoryItem(${inlineJsArg(safeURL)})"
-                        class="absolute right-2 top-2 opacity-0 group-hover:opacity-100 transition-opacity duration-200 text-gray-400 hover:text-red-400 p-1 rounded-full hover:bg-gray-800 z-10"
-                        title="删除记录">
+            <div class="history-item cursor-pointer relative group" role="button" tabindex="0"
+                 onclick="playFromHistory(${inlineJsArg(item.url)}, ${inlineJsArg(item.title)}, ${Number(item.episodeIndex) || 0}, ${Number(item.playbackPosition) || 0})"
+                 onkeydown="if (event.target === this && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); playFromHistory(${inlineJsArg(item.url)}, ${inlineJsArg(item.title)}, ${Number(item.episodeIndex) || 0}, ${Number(item.playbackPosition) || 0}); }">
+                <button type="button" onclick="event.stopPropagation(); deleteHistoryItem(${inlineJsArg(safeURL)})"
+                        onkeydown="event.stopPropagation()"
+                        class="touch-visible-action absolute right-2 top-2 text-gray-400 hover:text-red-400 p-1 rounded-full hover:bg-gray-800 z-10"
+                        title="删除记录"
+                        aria-label="删除记录 ${safeTitle}">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
                     </svg>
